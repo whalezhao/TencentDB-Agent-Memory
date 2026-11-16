@@ -218,7 +218,18 @@ ${PERSONA_TRIGGER_YAML}
   # 此处保持同值仅为可读性；插件/SDK 形态才读这个字段。
   storeBackend: ${MEMORY_CORE_STORE_MODE}
   embedding:
-    provider: none
+    enabled: true
+    provider: "${MEMORY_CORE_EMBEDDING_PROVIDER:-none}"
+    baseUrl: "${MEMORY_CORE_EMBEDDING_BASE_URL:-}"
+    apiKey: "${MEMORY_CORE_EMBEDDING_API_KEY:-}"
+    model: "${MEMORY_CORE_EMBEDDING_MODEL:-}"
+    dimensions: ${MEMORY_CORE_EMBEDDING_DIMENSIONS:-1024}
+    sendDimensions: ${MEMORY_CORE_EMBEDDING_SEND_DIMENSIONS:-false}
+    maxInputChars: ${MEMORY_CORE_EMBEDDING_MAX_INPUT_CHARS:-5000}
+    timeoutMs: ${MEMORY_CORE_EMBEDDING_TIMEOUT_MS:-10000}
+    recallTimeoutMs: ${MEMORY_CORE_EMBEDDING_RECALL_TIMEOUT_MS:-4000}
+    captureTimeoutMs: ${MEMORY_CORE_EMBEDDING_CAPTURE_TIMEOUT_MS:-20000}
+    conflictRecallTopK: ${MEMORY_CORE_EMBEDDING_CONFLICT_TOP_K:-5}
 
 # ── Skill 模块 ──
 skill:
@@ -251,6 +262,7 @@ $DOCKER run -d --name "$CONTAINER" \
   -e TDAI_GATEWAY_HOST=0.0.0.0 \
   -e TDAI_GATEWAY_API_KEY="$MEMORY_CORE_GATEWAY_API_KEY" \
   -e TDAI_DATA_DIR=/data/tdai-memory \
+  -e TDAI_LLM_STREAM="${MEMORY_LLM_STREAM:-false}" \
   -e STORE_MODE="$MEMORY_CORE_STORE_MODE" \
   ${JEV_ENV_ARGS[@]+"${JEV_ENV_ARGS[@]}"} \
   ${MONGO_ENV_ARGS[@]+"${MONGO_ENV_ARGS[@]}"} \

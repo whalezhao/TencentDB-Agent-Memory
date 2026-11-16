@@ -73,6 +73,62 @@ fi
 
 bool() { [[ "$1" == "1" ]] && echo "true" || echo "false"; }
 
+# ── 可选增强段（全部由 .env 驱动）──
+# 这几段以前只能手改 config.yaml，重跑本脚本就被清空，症状很隐蔽：
+# injection.externalGatewayUrl 缺失 → proxy 把容器网卡 IP（172.18.0.5）写进注入块，
+# 其他 docker 网络里的客户端拿到 <skill_tools>/<tdai_memory_tools> 一律超时。
+truthy() { [[ "${1:-}" == "1" || "${1:-}" == "true" ]] && echo true || echo false; }
+if [[ -n "${MEMORY_HUB_PROXY_PUBLIC_URL:-}" ]]; then
+  INJECTION_GATEWAY_LINE="  externalGatewayUrl: \"${MEMORY_HUB_PROXY_PUBLIC_URL}\""
+else
+  INJECTION_GATEWAY_LINE=""
+  warn "MEMORY_HUB_PROXY_PUBLIC_URL 未设置：注入块将使用容器网卡 IP，跨网络客户端会超时"
+fi
+EXTRA_SECTIONS=""
+if [[ "${PROXY_REDIS_ENABLED:-0}" == "1" ]]; then
+  EXTRA_SECTIONS+="redis:
+  enabled: true
+  host: \"${PROXY_REDIS_HOST:-redis}\"
+  port: ${PROXY_REDIS_PORT:-6379}
+  password: \"${PROXY_REDIS_PASSWORD:-}\"
+  db: ${PROXY_REDIS_DB:-0}
+  ttlSeconds: ${PROXY_REDIS_TTL_SECONDS:-1800}
+"
+else
+  EXTRA_SECTIONS+="redis:
+  enabled: false
+"
+fi
+if [[ "${PROXY_SKILL_SELECTION:-0}" == "1" && -n "${PROXY_JEV_ENDPOINT:-}" ]]; then
+  EXTRA_SECTIONS+="selection:
+  strategies:
+    jev:
+      provider: jev
+      endpoint: \"${PROXY_JEV_ENDPOINT}\"
+      apiKey: \"${PROXY_JEV_API_KEY:-${TYPESAFE_API_KEY:-}}\"
+      model: \"${PROXY_JEV_MODEL:-}\"
+      timeoutMs: ${PROXY_JEV_TIMEOUT_MS:-${MEMORY_CORE_JEV_TIMEOUT_MS:-15000}}
+      minConfidence: 0
+skillRuntime:
+  selection:
+    enabled: true
+    strategy: jev
+    maxCandidates: ${PROXY_SKILL_MAX_CANDIDATES:-20}
+    contextCharBudget: ${PROXY_SKILL_CONTEXT_CHARS:-6000}
+    contentCharBudget: ${PROXY_SKILL_CONTENT_CHARS:-24000}
+    useConversationQuery: true
+"
+fi
+if [[ "$(truthy "${PROXY_CLICKHOUSE_ENABLED:-${KNOWLEDGE_CLICKHOUSE_ENABLED:-false}}")" == "true" ]]; then
+  EXTRA_SECTIONS+="clickhouse:
+  enabled: true
+  url: \"${PROXY_CLICKHOUSE_URL:-${KNOWLEDGE_CLICKHOUSE_URL:-http://tdai-clickhouse:8123}}\"
+  database: \"${PROXY_CLICKHOUSE_DATABASE:-${KNOWLEDGE_CLICKHOUSE_DATABASE:-context_proxy}}\"
+  user: \"${PROXY_CLICKHOUSE_USER:-${KNOWLEDGE_CLICKHOUSE_USER:-default}}\"
+  password: \"${PROXY_CLICKHOUSE_PASSWORD:-${KNOWLEDGE_CLICKHOUSE_PASSWORD:-}}\"
+"
+fi
+
 info "生成 proxy config → $CONFIG_FILE  (auth=$(bool $PROXY_ENABLE_AUTH) session-init=$(bool $PROXY_ENABLE_SESSION_INIT) tdai=$(bool $PROXY_ENABLE_TDAI))"
 cat > "$CONFIG_FILE" <<YAML
 # 由 start-proxy.sh 自动生成 —— 每次启动覆盖，请不要手动改。
@@ -140,13 +196,12 @@ costGuard:
 # knowledge 依赖 memory-hub 起来，否则 hook 内部会降级为空块。
 injection:
   enabled: true
+${INJECTION_GATEWAY_LINE}
   injectors:
     - skill
     - knowledge
     - tdai-memory
-
-redis:
-  enabled: false
+${EXTRA_SECTIONS}
 YAML
 
 info "启动 proxy (image=$PROXY_IMAGE, port=$PROXY_PORT)"
