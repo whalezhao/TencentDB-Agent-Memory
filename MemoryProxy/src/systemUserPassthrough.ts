@@ -78,6 +78,9 @@ const SKIP_REQUEST_HEADERS = new Set([
   "content-length",
   "transfer-encoding",
   "connection",
+  // 自定义上游直连的控制头（p-url/p-api-key），绝不透传上游
+  "p-url",
+  "p-api-key",
 ]);
 
 /** Response headers that would confuse the client if forwarded verbatim. */
