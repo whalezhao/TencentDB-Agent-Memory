@@ -52,6 +52,19 @@ const HISTORY_IMPORT_SCRIPT = 'tsx agents/asset-import.ts --source <agent> --age
 const HISTORY_SOURCES = 'claude-code, codebuddy, codex, workbuddy, dsh, hermes, openclaw';
 const KEY_PLACEHOLDER = '<your-team-memory-api-key>';
 
+/** 自定义头上游直连：curl 示例（Anthropic 协议；端点随当前实例与模式变化）。 */
+function headerOverrideCurl(base: string, instanceId: string, mode: ProxyMode) {
+  return [
+    `curl -X POST ${proxyEndpoint(base, 'claude', instanceId, mode)}/v1/messages \\`,
+    `  -H "x-api-key: ${KEY_PLACEHOLDER}" \\`,
+    '  -H "anthropic-version: 2023-06-01" \\',
+    '  -H "p-url: https://api.deepseek.com/anthropic" \\',
+    '  -H "p-api-key: sk-xxxxxxxx" \\',
+    '  -H "content-type: application/json" \\',
+    `  -d '{"model":"<upstream-model-id>","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}'`,
+  ].join('\n');
+}
+
 /** 接入地址：{base}/{agent}/{instanceId}(/analyse)，与 Proxy 白名单形态一致。
  * 注意 Claude Code 的代理路由段是 `claude-code`（见 MemoryProxy whitelist.ts 的
  * AGENT_PREFIX_RE 与 setup-proxy.sh），而本页 IDE 标识为 `claude`，需归一化。 */
@@ -281,6 +294,7 @@ export function GuidePage() {
   const [instanceId, setInstanceId] = useState('default');
   const [urlHint, setUrlHint] = useState(t('guide.proxyHint.reading'));
   const [manualOpen, setManualOpen] = useState(false);
+  const [headerOverrideOpen, setHeaderOverrideOpen] = useState(false);
   const [manualIdeId, setManualIdeId] = useState<ManualIdeId>('claude');
   const [modelId, setModelId] = useState('claude-sonnet-4-5');
 
@@ -583,6 +597,43 @@ export function GuidePage() {
                       ))}
                     </ul>
                   )}
+                </div>
+              )}
+              {/* 进阶：自定义头上游直连（p-url + p-api-key），可选项，默认收起 */}
+              <div className="guide-manual-entry">
+                <button
+                  type="button"
+                  onClick={() => setHeaderOverrideOpen((open) => !open)}
+                  aria-expanded={headerOverrideOpen}
+                >
+                  {headerOverrideOpen
+                    ? t('guide.headerOverride.collapse')
+                    : t('guide.headerOverride.expand')}
+                </button>
+              </div>
+              {headerOverrideOpen && (
+                <div className="guide-manual-panel">
+                  <h3>{t('guide.headerOverride.title')}</h3>
+                  <p className="guide-run-hint">{t('guide.headerOverride.desc')}</p>
+                  <div className="guide-code-card">
+                    <header>
+                      <div>
+                        <h3>{t('guide.headerOverride.curlTitle')}</h3>
+                      </div>
+                      <CopyButton
+                        value={headerOverrideCurl(proxyBase || proxyFallback, instanceId, proxyMode)}
+                        label={t('guide.copyConfig')}
+                      />
+                    </header>
+                    <pre>{headerOverrideCurl(proxyBase || proxyFallback, instanceId, proxyMode)}</pre>
+                  </div>
+                  <ul className="guide-manual-notes">
+                    <li>{t('guide.headerOverride.note.0')}</li>
+                    <li>{t('guide.headerOverride.note.1')}</li>
+                    <li>{t('guide.headerOverride.note.2')}</li>
+                    <li>{t('guide.headerOverride.note.3')}</li>
+                    <li>{t('guide.headerOverride.note.4')}</li>
+                  </ul>
                 </div>
               )}
             </>

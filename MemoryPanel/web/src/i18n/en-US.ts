@@ -1799,6 +1799,20 @@ export const enUS = {
   'guide.manual.note.openclaw.0': 'Header preselect required: team-id / agent-id / task-id / conversation-id',
   'guide.manual.note.openclaw.1': 'x-conversation-id identifies the current session — change it for each new conversation',
   'guide.manual.note.openclaw.2': 'x-task-id is required in the current version; use "no-task" when there is none',
+  'guide.headerOverride.expand': 'Advanced: route a single request to another model upstream via custom headers',
+  'guide.headerOverride.collapse': 'Hide custom upstream headers',
+  'guide.headerOverride.title': 'Custom-header upstream override (p-url + p-api-key)',
+  'guide.headerOverride.desc':
+    'When a request carries both p-url (upstream base URL) and p-api-key (upstream auth key), the proxy replaces the default upstream with them on the final LLM call; with only one header, an invalid URL, or none, everything behaves as before. The p-api-key value becomes the upstream auth header: x-api-key for the Anthropic protocol, Authorization Bearer for OpenAI.',
+  'guide.headerOverride.curlTitle': 'curl example (Anthropic protocol)',
+  'guide.headerOverride.note.0':
+    'Set model to a name the target upstream knows — the proxy does not map model names (e.g. DeepSeek direct only accepts deepseek-flash / deepseek-v4-flash / deepseek-v4-pro).',
+  'guide.headerOverride.note.1':
+    'The two p-* headers are never forwarded upstream; proxy-side auth (x-api-key / Authorization) is unaffected.',
+  'guide.headerOverride.note.2': 'The header override takes precedence over instance-level upstream overrides; requests carrying the headers follow the headers.',
+  'guide.headerOverride.note.3':
+    'Currently covers the Anthropic Messages and OpenAI Chat Completions paths; /codex (Responses) and direct paths are not supported yet.',
+  'guide.headerOverride.note.4': 'Responses without a usage field are not recorded in usage_logs.',
 
   // ===== Analytics (Observability) =====
   'menu.analytics': 'Observability',

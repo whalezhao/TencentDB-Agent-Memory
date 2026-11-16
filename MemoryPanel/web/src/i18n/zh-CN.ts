@@ -1767,6 +1767,20 @@ export const zhCN = {
   'guide.manual.note.openclaw.0': '需 Header 预选：team-id / agent-id / task-id / conversation-id',
   'guide.manual.note.openclaw.1': 'x-conversation-id 标识当前会话，每次新对话需手动更换',
   'guide.manual.note.openclaw.2': 'x-task-id 当前版本必填，无 Task 可填 no-task',
+  'guide.headerOverride.expand': '进阶：用自定义头把单个请求指到其他模型上游',
+  'guide.headerOverride.collapse': '收起自定义头上游说明',
+  'guide.headerOverride.title': '自定义头上游直连（p-url + p-api-key）',
+  'guide.headerOverride.desc':
+    '请求头里同时携带 p-url（上游 base 地址）与 p-api-key（上游鉴权 key）时，proxy 在最终调用大模型那一步会用它们的值替换默认上游；只带一个、URL 非法或不带时，一切照旧。p-api-key 的值会成为上游的鉴权头：Anthropic 协议为 x-api-key，OpenAI 协议为 Authorization Bearer。',
+  'guide.headerOverride.curlTitle': 'curl 示例（Anthropic 协议）',
+  'guide.headerOverride.note.0':
+    'model 填目标上游自己认识的模型名，proxy 不做模型名映射（如 DeepSeek 直连只认 deepseek-flash / deepseek-v4-flash / deepseek-v4-pro）。',
+  'guide.headerOverride.note.1':
+    '两个 p-* 头任何情况下都不会透传给上游；与 proxy 自身的访问鉴权（x-api-key / Authorization）互不影响。',
+  'guide.headerOverride.note.2': '头覆盖优先于 instance 级上游覆盖，带头的请求以头为准。',
+  'guide.headerOverride.note.3':
+    '目前支持 Anthropic Messages 与 OpenAI Chat Completions 两条路径；/codex（Responses）与直连路径暂不支持。',
+  'guide.headerOverride.note.4': '上游响应缺少 usage 字段时，该次请求不计入 usage_logs 记账。',
 
   // ===== Analytics（可观测） =====
   'menu.analytics': '线上调用情况',
