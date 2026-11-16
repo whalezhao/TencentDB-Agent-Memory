@@ -10,7 +10,11 @@ function collectExternalDependencies(): string[] {
 }
 
 export default defineConfig({
-  entry: ["./src/server.ts", "./src/mcp/server.ts"],
+  entry: {
+    server: "./src/server.ts",
+    "mcp/server": "./src/mcp/server.ts",
+    "codegraph-build-worker": "./src/engines/code/build-worker.ts",
+  },
   outDir: "./dist",
   format: "esm",
   platform: "node",
