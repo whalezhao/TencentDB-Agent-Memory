@@ -1,3 +1,7 @@
+# npm 源默认走官方 registry。内网构建加速：
+#   docker build --build-arg NPM_REGISTRY=registry.npmmirror.com .
+ARG NPM_REGISTRY=registry.npmjs.org
+
 FROM node:22-slim AS base
 
 # apt 源默认走 Debian 官方，公网可直接构建。内网构建加速：
@@ -18,19 +22,29 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # base 里升到 11，三个 builder stage 全部继承。
 RUN npm install -g npm@11 --no-audit --no-fund
 
+# npm 源（写入 /root/.npmrc，后续 stage 的文件系统继承）
+ARG NPM_REGISTRY
+RUN npm config set registry "https://${NPM_REGISTRY}"
+
 WORKDIR /app
 
 FROM base AS panel-ui-builder
 WORKDIR /build/panel-web
 COPY panel/web/package*.json ./
-RUN npm ci --no-audit --no-fund
+# lockfile 里的 resolved 指向官方 registry，换成镜像源后再装（默认值即官方，等价无操作）
+ARG NPM_REGISTRY
+RUN sed -i "s|https://registry.npmjs.org|https://${NPM_REGISTRY}|g" package-lock.json \
+    && npm ci --no-audit --no-fund
 COPY panel/web/ ./
 RUN npm run build
 
 FROM base AS panel-builder
 WORKDIR /build/panel
 COPY panel/package*.json ./
-RUN npm ci --no-audit --no-fund
+# lockfile 里的 resolved 指向官方 registry，换成镜像源后再装（默认值即官方，等价无操作）
+ARG NPM_REGISTRY
+RUN sed -i "s|https://registry.npmjs.org|https://${NPM_REGISTRY}|g" package-lock.json \
+    && npm ci --no-audit --no-fund
 COPY panel/ ./
 COPY --from=panel-ui-builder /build/panel-web/dist ./web/dist
 RUN npm run build
@@ -38,7 +52,10 @@ RUN npm run build
 FROM base AS knowledge-builder
 WORKDIR /build/knowledge
 COPY knowledge/package*.json ./
-RUN npm ci --no-audit --no-fund
+# lockfile 里的 resolved 指向官方 registry，换成镜像源后再装（默认值即官方，等价无操作）
+ARG NPM_REGISTRY
+RUN sed -i "s|https://registry.npmjs.org|https://${NPM_REGISTRY}|g" package-lock.json \
+    && npm ci --no-audit --no-fund
 COPY knowledge/ ./
 RUN npm run build
 
