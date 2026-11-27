@@ -16,6 +16,7 @@
 import simpleGit, { CleanOptions, ResetMode, type SimpleGit } from "simple-git";
 import type { ISourceFetcher, FetchResult, SourceType, GitFetchOptions } from "./types.js";
 import { isSshUrl, parseSshHost, buildSshCommand } from "./ssh-options.js";
+import { allowInsecureGitHttp } from "../code-source/clone-url.js";
 
 /**
  * 放行 `GIT_SSH_COMMAND`（simple-git ≥3.36 的 CVE 防护要求显式声明）。
@@ -171,7 +172,7 @@ export class GitSourceFetcher implements ISourceFetcher {
     // 其它协议（file://、ftp://、git:// 明文协议等）一律拒绝。
     if (!this.isAllowedProtocol(sourceUrl)) {
       throw new Error(
-        "repo_url must use https:// , git@host:path or ssh:// scheme",
+        "repo_url must use https:// , git@host:path or ssh:// scheme (http:// requires KNOWLEDGE_GIT_ALLOW_HTTP=1)",
       );
     }
     const host = this.extractHost(sourceUrl);
@@ -291,10 +292,11 @@ export class GitSourceFetcher implements ISourceFetcher {
     return git.env({ GIT_SSH_COMMAND: buildSshCommand(opts.ssh) });
   }
 
-  /** 协议白名单：https / ssh（scp 写法与 ssh:// 标准写法）。 */
+  /** 协议白名单：https / ssh（scp 写法与 ssh:// 标准写法）；http 仅在显式开关下放行。 */
   private isAllowedProtocol(url: string): boolean {
     const v = (url ?? "").trim();
-    return v.startsWith("https://") || isSshUrl(v);
+    if (v.startsWith("https://") || isSshUrl(v)) return true;
+    return v.startsWith("http://") && allowInsecureGitHttp();
   }
 
   private async headCommit(localPath: string): Promise<string | null> {
