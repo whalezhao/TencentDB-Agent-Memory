@@ -109,6 +109,7 @@ for v in "${HUB_EXTRA_VARS[@]}"; do
 done
 
 $DOCKER run -d --name "$CONTAINER" \
+  --restart unless-stopped \
   --network "$NETWORK" \
   --network-alias memory-hub \
   --add-host=host.docker.internal:host-gateway \
