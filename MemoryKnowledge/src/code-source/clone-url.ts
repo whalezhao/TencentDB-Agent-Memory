@@ -17,6 +17,15 @@ export class CloneUrlError extends Error {
 }
 
 /**
+ * 明文 http 放行开关（默认关闭）。内网存在只提供 HTTP 的 Git 平台时，由
+ * KNOWLEDGE_GIT_ALLOW_HTTP=1 显式开启 —— 凭据会以明文走网络，仅限受信内网。
+ */
+export function allowInsecureGitHttp(): boolean {
+  const v = (process.env.KNOWLEDGE_GIT_ALLOW_HTTP ?? "").trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes" || v === "on";
+}
+
+/**
  * 底层 URL basic-auth 编码工具（无业务，不判 kind）。
  *
  * 输入 `{user, pass}` 与仓库 URL → 输出 `https://<user>:<pass>@host/...`。
@@ -29,7 +38,8 @@ export function injectBasicAuth(
   const cleanUrl = stripCredentials(repoUrl);
   const url = tryParse(cleanUrl);
   if (!url) throw new CloneUrlError(`invalid repo URL: ${repoUrl}`);
-  if (url.protocol !== "https:") {
+  const insecureHttp = url.protocol === "http:" && allowInsecureGitHttp();
+  if (url.protocol !== "https:" && !insecureHttp) {
     throw new CloneUrlError(`repo URL must be https:// (got ${url.protocol}//)`);
   }
   if (!auth.user) throw new CloneUrlError("basic-auth user is required");

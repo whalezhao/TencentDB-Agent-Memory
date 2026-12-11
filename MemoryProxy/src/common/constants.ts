@@ -36,6 +36,9 @@ export const SKIP_REQUEST_HEADERS_HOP_BY_HOP: ReadonlySet<string> = new Set([
   "content-length",
   "transfer-encoding",
   "connection",
+  // 自定义上游直连的控制头（p-url/p-api-key），绝不透传上游（无论是否触发替换）
+  "p-url",
+  "p-api-key",
 ]);
 
 /**
@@ -49,6 +52,9 @@ export const SKIP_REQUEST_HEADERS_WITH_INTERNAL: ReadonlySet<string> = new Set([
   "transfer-encoding",
   "connection",
   "x-tdai-user-key",
+  // 自定义上游直连的控制头（p-url/p-api-key），绝不透传上游（无论是否触发替换）
+  "p-url",
+  "p-api-key",
 ]);
 
 /**

@@ -84,6 +84,7 @@ if [[ "$MEMORY_CORE_STORE_MODE" == "mongodb" || "$MEMORY_CORE_METADATA_BACKEND" 
       # 不固定时容器重建 → 主机名变化 → RS 配置里的旧成员名失配 → 永远无 primary
       # （not primary / ReplicaSetNoPrimary），只能清卷重来。
       $DOCKER run -d --name "$MONGO_LOCAL_CONTAINER" \
+  --restart unless-stopped \
         --hostname mongo-search \
         --network "$NETWORK" \
         --network-alias mongo-search \
@@ -218,7 +219,18 @@ ${PERSONA_TRIGGER_YAML}
   # 此处保持同值仅为可读性；插件/SDK 形态才读这个字段。
   storeBackend: ${MEMORY_CORE_STORE_MODE}
   embedding:
-    provider: none
+    enabled: true
+    provider: "${MEMORY_CORE_EMBEDDING_PROVIDER:-none}"
+    baseUrl: "${MEMORY_CORE_EMBEDDING_BASE_URL:-}"
+    apiKey: "${MEMORY_CORE_EMBEDDING_API_KEY:-}"
+    model: "${MEMORY_CORE_EMBEDDING_MODEL:-}"
+    dimensions: ${MEMORY_CORE_EMBEDDING_DIMENSIONS:-1024}
+    sendDimensions: ${MEMORY_CORE_EMBEDDING_SEND_DIMENSIONS:-false}
+    maxInputChars: ${MEMORY_CORE_EMBEDDING_MAX_INPUT_CHARS:-5000}
+    timeoutMs: ${MEMORY_CORE_EMBEDDING_TIMEOUT_MS:-10000}
+    recallTimeoutMs: ${MEMORY_CORE_EMBEDDING_RECALL_TIMEOUT_MS:-4000}
+    captureTimeoutMs: ${MEMORY_CORE_EMBEDDING_CAPTURE_TIMEOUT_MS:-20000}
+    conflictRecallTopK: ${MEMORY_CORE_EMBEDDING_CONFLICT_TOP_K:-5}
 
 # ── Skill 模块 ──
 skill:
@@ -241,7 +253,9 @@ skill:
 YAML
 
 info "启动 memory-core (image=$MEMORY_CORE_IMAGE, port=$MEMORY_CORE_PORT)"
+# 「可观测」分析查询面读 Proxy 侧 ClickHouse（env: ANALYTICS_CLICKHOUSE_*）
 $DOCKER run -d --name "$CONTAINER" \
+  --restart unless-stopped \
   --network "$NETWORK" \
   --network-alias memory-core \
   -p "${MEMORY_CORE_PORT}:8420" \
@@ -251,6 +265,12 @@ $DOCKER run -d --name "$CONTAINER" \
   -e TDAI_GATEWAY_HOST=0.0.0.0 \
   -e TDAI_GATEWAY_API_KEY="$MEMORY_CORE_GATEWAY_API_KEY" \
   -e TDAI_DATA_DIR=/data/tdai-memory \
+  -e TDAI_LLM_STREAM="${MEMORY_LLM_STREAM:-false}" \
+  -e ANALYTICS_CLICKHOUSE_ENABLED="${ANALYTICS_CLICKHOUSE_ENABLED:-false}" \
+  -e ANALYTICS_CLICKHOUSE_ENDPOINT="${ANALYTICS_CLICKHOUSE_ENDPOINT:-}" \
+  -e ANALYTICS_CLICKHOUSE_USERNAME="${ANALYTICS_CLICKHOUSE_USERNAME:-default}" \
+  -e ANALYTICS_CLICKHOUSE_PASSWORD="${ANALYTICS_CLICKHOUSE_PASSWORD:-}" \
+  -e ANALYTICS_CLICKHOUSE_DATABASE="${ANALYTICS_CLICKHOUSE_DATABASE:-context_proxy}" \
   -e STORE_MODE="$MEMORY_CORE_STORE_MODE" \
   ${JEV_ENV_ARGS[@]+"${JEV_ENV_ARGS[@]}"} \
   ${MONGO_ENV_ARGS[@]+"${MONGO_ENV_ARGS[@]}"} \

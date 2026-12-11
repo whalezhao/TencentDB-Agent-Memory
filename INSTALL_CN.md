@@ -489,6 +489,57 @@ pipeline 时才有意义。
 > YAML 模板加上 `assetReflection` 段,要么用 `PROXY_CONFIG_DIR` 指向你
 > 自己维护的 `config.yaml` 目录,绕开自动生成。
 
+## 可选能力：自定义头上游直连（`p-url` + `p-api-key`）
+**做什么用。** 让**单个请求**自带大模型上游。客户端在请求头里同时带上
+`p-url`（上游 base 地址）和 `p-api-key`（上游鉴权 key）时，proxy 在最终调用
+大模型那一步，用这两个头的值**替换**配置里的默认上游（`upstream.url` /
+`upstream.apiKey`）——同一套 agent-memory 接入层不用改任何服务端配置，就能
+按请求把流量指到不同的模型服务（DeepSeek 官方 Anthropic 端点、自建 vLLM、
+其他网关都行）。
+两个头**同时存在**才生效：只带其中一个、`p-url` 不是合法的 http(s) URL、
+或者干脆不带，都照旧走默认上游，行为与从前完全一致。
+
+### 用法
+
+```text
+p-url:     https://api.deepseek.com/anthropic   # 上游 base
+p-api-key: sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  # 上游的鉴权 key
+```
+
+发往上游的鉴权头由请求协议决定：`p-api-key` 的值会变成
+Anthropic Messages（`.../v1/messages`）的 `x-api-key`，或 OpenAI
+Chat Completions 的 `Authorization: Bearer`。
+
+curl 实例（Anthropic 协议）：
+
+```bash
+curl -X POST http://<proxy-host>:<port>/claude-code/<spaceId>/v1/messages \
+  -H "x-api-key: <proxy 自己的访问 key>" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "p-url: https://api.deepseek.com/anthropic" \
+  -H "p-api-key: sk-xxxxxxxx" \
+  -H "content-type: application/json" \
+  -d '{"model":"deepseek-v4-flash","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}'
+```
+
+`model` 填**目标上游自己认识的模型名**——proxy 不做模型名映射，填错会收到
+上游原样的报错（例如 DeepSeek 直连只认 `deepseek-flash` / `deepseek-v4-flash`
+/ `deepseek-v4-pro`，聚合平台常见的 `deepseek/deepseek-v4.1-flash` 这类名字
+直连是不认的）。
+
+### 行为细节
+
+- **优先级**：头覆盖压过 core 侧 instance 级上游覆盖——两者同时配置时，带头的请求以头为准。
+- **绝不透传**：`p-url` / `p-api-key` 无论是否触发替换，都不会出现在发给上游的请求里。
+- **与 proxy 鉴权无关**：proxy 自身的访问鉴权（`x-api-key` / `Authorization`）照常，各管各的。
+- **只换终点，不换流程**：记忆注入、skill / 知识注入、频控、记账全部照旧；`usage_logs.upstream_url` 如实记录实际使用的上游。
+- **协议范围**：目前作用于 Anthropic Messages 与 OpenAI Chat Completions 两条路径；`/codex`（Responses）与直连路径暂不支持。
+- **记账依赖 usage**：上游响应没有 usage 字段时，该次请求不计入 `usage_logs`（模型回答本身不受影响）。
+
+> 💡 `p-url` 的拼接规则与配置里 `upstream.url` 完全一致（同一个拼接函数）：
+> vLLM 等 OpenAI 兼容服务照 `upstream.url` 的写法（如 `http://host:8000/v1`），
+> DeepSeek 官方 Anthropic 端点写到 `https://api.deepseek.com/anthropic` 为止。
+
 ## 关于 `x-task-id` 的已知限制
 
 > ⚠️ **当前版本限制**：`x-task-id` 在 Hermes / OpenClaw 场景下为**必填项**。

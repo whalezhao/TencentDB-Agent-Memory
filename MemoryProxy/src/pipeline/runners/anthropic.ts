@@ -81,7 +81,7 @@ import { stageInjectionRunner } from "../stages/injection-runner.js";
 import { stageResolveTurnSeq } from "../stages/turn-seq.js";
 import { stageInstanceUpstreamEarly } from "../stages/instance-upstream-early.js";
 import { stageInstanceUpstreamOverride } from "../stages/instance-upstream-override.js";
-import { stageResolveTargetFull } from "../stages/resolve-target-full.js";
+import { stageResolveTargetFull, hasHeaderUpstreamOverride } from "../stages/resolve-target-full.js";
 import { stageResolveUserId } from "../stages/resolve-user-id.js";
 import { stageForwardWithRetry, type ForwardWithRetryResult } from "../stages/forward-with-retry.js";
 import { matchSystemUserByUserId, hasSystemUsers } from "../../systemUser.js";
@@ -1063,7 +1063,8 @@ export async function runAnthropicPipeline(
     target, forwardEndpoint, apiKey, body, modelId,
     requestPath: c.req.path,
   });
-  if (overrideResult.applied) {
+  // 客户端自定义上游头优先于 core 侧 instance-upstream 行
+  if (overrideResult.applied && !hasHeaderUpstreamOverride(lcHeaders)) {
     target.url = overrideResult.newTargetUrl;
     effectiveApiKey = overrideResult.newEffectiveApiKey;
     if (overrideResult.bodyModelUpdated) {

@@ -6,7 +6,9 @@
  */
 
 import { createRequire } from "node:module";
-import { pathToFileURL } from "url";
+import { fileURLToPath, pathToFileURL } from "url";
+import { existsSync } from "node:fs";
+import { Worker } from "node:worker_threads";
 import { createLogger } from "../../logger.js";
 
 const log = createLogger("bridge");
@@ -77,6 +79,51 @@ function extractExports() {
   };
 }
 
+// ── 建图 worker 池 ────────────────────────────────────────────────────────
+// 全量索引（解析 / 编排 / SQLite 存储）同步烧 CPU，跑在 KS 主线程上会把 HTTP
+// 事件循环饿死（wiki / code-graph 页面超时）。每个建图任务派发到一次性 worker
+// 线程，主线程只做建完后的 openIndex 与查询。并发默认 2，
+// KNOWLEDGE_CODEGRAPH_BUILD_WORKERS 可调（1~8）。
+const BUILD_CONCURRENCY = (() => {
+  const raw = parseInt(process.env.KNOWLEDGE_CODEGRAPH_BUILD_WORKERS ?? "", 10);
+  return Number.isInteger(raw) && raw > 0 ? Math.min(raw, 8) : 2;
+})();
+let buildSlots = BUILD_CONCURRENCY;
+const buildSlotWaiters: Array<() => void> = [];
+async function acquireBuildSlot(): Promise<void> {
+  if (buildSlots > 0) {
+    buildSlots--;
+    return;
+  }
+  await new Promise<void>((resolve) => buildSlotWaiters.push(resolve));
+  buildSlots--;
+}
+function releaseBuildSlot(): void {
+  buildSlots++;
+  buildSlotWaiters.shift()?.();
+}
+function resolveBuildWorkerFile(): string | null {
+  const candidate = fileURLToPath(new URL("./codegraph-build-worker.mjs", import.meta.url));
+  return existsSync(candidate) ? candidate : null;
+}
+async function runBuildInWorker(workerFile: string, projectPath: string): Promise<void> {
+  await acquireBuildSlot();
+  const started = Date.now();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const w = new Worker(workerFile, { workerData: { projectPath } });
+      w.once("message", (m: { ok?: boolean; error?: string }) => {
+        if (m?.ok) resolve();
+        else reject(new Error(m?.error || "codegraph build worker failed"));
+      });
+      w.once("error", reject);
+      w.once("exit", (code: number) => reject(new Error(`codegraph build worker exited ${code}`)));
+    });
+    log.info("build worker done", { projectPath, ms: Date.now() - started });
+  } finally {
+    releaseBuildSlot();
+  }
+}
 export interface CodeGraphInstance {
   cg: any;
   handler: any;
@@ -105,32 +152,34 @@ export async function openIndex(projectPath: string): Promise<CodeGraphInstance>
  */
 export async function indexProject(projectPath: string): Promise<CodeGraphInstance> {
   log.info("indexProject start", { projectPath });
-  const { CodeGraph, ToolHandler, isInitialized } = await loadModules();
-
-  const initialized = isInitialized(projectPath);
-  log.debug("isInitialized check", { projectPath, initialized });
-
+  const workerFile = resolveBuildWorkerFile();
+  if (workerFile) {
+    await runBuildInWorker(workerFile, projectPath);
+  } else {
+    log.warn("build worker entry missing, building on main thread (will block HTTP)", { projectPath });
+    await buildIndexInline(projectPath);
+  }
+  // 建图在 worker 里 close 落盘后，主线程重开（廉价）供查询 / 增量 sync 使用
+  const instance = await openIndex(projectPath);
+  log.info("indexProject complete", { projectPath, stats: getStats(instance) });
+  return instance;
+}
+/**
+ * 主线程兜底建图（worker 入口缺失时，如 tsx dev / vitest）。
+ * 与 build-worker.ts 保持一致：已有索引 open+indexAll，否则 init+index。
+ */
+async function buildIndexInline(projectPath: string): Promise<void> {
+  const { CodeGraph, isInitialized } = await loadModules();
   let cg: any;
-  if (initialized) {
-    // 已有索引，打开并重新全量索引
-    log.info("Re-indexing existing project");
+  if (isInitialized(projectPath)) {
+    log.info("Re-indexing existing project (inline)");
     cg = await CodeGraph.open(projectPath);
     await cg.indexAll();
   } else {
-    // 首次初始化：创建目录结构 + DB + 全量索引
-    log.info("First-time init + index");
+    log.info("First-time init + index (inline)");
     cg = await CodeGraph.init(projectPath, { index: true });
   }
-
-  const stats = cg.getStats();
-  log.info("indexProject complete", { projectPath, stats });
-
-  const handler = new ToolHandler(cg);
-  if (typeof handler.setDefaultProjectHint === "function") {
-    handler.setDefaultProjectHint(projectPath);
-  }
-  log.debug("ToolHandler created", { availableTools: Object.keys(handler.tools || handler._tools || {}) });
-  return { cg, handler, projectRoot: projectPath };
+  cg.close?.();
 }
 
 /**

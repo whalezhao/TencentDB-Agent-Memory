@@ -51,20 +51,51 @@ export interface ResolveTargetFullResult {
   hasAgentEntry: boolean;
 }
 
+/**
+ * 客户端自定义上游头（p-url + p-api-key）。
+ * 两个头同时存在且 URL 为 http/https 才生效；否则返回 null 走默认上游。
+ */
+export function resolveHeaderUpstream(
+  headers: Record<string, string> | undefined,
+): { url: string; apiKey: string } | null {
+  const url = (headers?.["p-url"] ?? "").trim();
+  const apiKey = (headers?.["p-api-key"] ?? "").trim();
+  if (!url || !apiKey) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  } catch {
+    return null;
+  }
+  return { url, apiKey };
+}
+
+/** 头上游覆盖是否生效（runner 里用于压过 instance-upstream 行）。 */
+export function hasHeaderUpstreamOverride(headers: Record<string, string> | undefined): boolean {
+  return resolveHeaderUpstream(headers) !== null;
+}
+
 export async function stageResolveTargetFull(
   input: ResolveTargetFullInput,
 ): Promise<ResolveTargetFullResult> {
   const { c, config, protocol, agentFromPath } = input;
 
   const agentUpstreamEntry = agentFromPath ? config.upstream.agents?.[agentFromPath] : undefined;
-  const effectiveApiKey = agentUpstreamEntry
-    ? (agentUpstreamEntry.apiKey ?? "")
-    : config.upstream.apiKey;
+  // ── 客户端自定义上游（p-url + p-api-key 同时存在才生效）──
+  // 整体替换默认上游 base 与鉴权 key，优先级高于 agents 表 / costGuard / 全局配置；
+  // 任一头缺失或 URL 非法 → 视为未携带，完全走原逻辑。
+  const headerUpstream = resolveHeaderUpstream(input.headers);
+  const effectiveApiKey = headerUpstream
+    ? headerUpstream.apiKey
+    : agentUpstreamEntry
+      ? (agentUpstreamEntry.apiKey ?? "")
+      : config.upstream.apiKey;
 
   // defaultUpstreamUrl: openai 走 upstream.url; anthropic 有额外 anthropicUpstream fallback
-  const defaultUpstreamUrl = protocol === "anthropic"
-    ? (agentUpstreamEntry?.url || config.costGuard.anthropicUpstream?.url || config.upstream.url)
-    : (agentUpstreamEntry?.url ?? config.upstream.url);
+  const defaultUpstreamUrl = headerUpstream?.url
+    ?? (protocol === "anthropic"
+      ? (agentUpstreamEntry?.url || config.costGuard.anthropicUpstream?.url || config.upstream.url)
+      : (agentUpstreamEntry?.url ?? config.upstream.url));
 
   // Whitelist endpoint: openai=/chat/completions, anthropic=/messages
   const forwardEndpoint = matchWhitelistEndpoint(c.req.path)?.upstreamEndpoint

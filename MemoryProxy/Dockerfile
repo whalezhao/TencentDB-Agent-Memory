@@ -24,8 +24,13 @@
 # ──────────────────────────────────────────────────────────────────────
 FROM node:22-slim AS deps-builder
 
-# 使用 Debian 官方 apt 源（deb.debian.org）。如构建缓慢，可在本地构建时替换为镜像源，例如：
-#   sed -i 's|deb.debian.org|mirrors.tencent.com|g' /etc/apt/sources.list.d/debian.sources
+# apt 源默认走 Debian 官方，公网可直接构建。内网构建加速：
+#   docker build --build-arg APT_MIRROR=mirrors.cloud.tencent.com .
+ARG APT_MIRROR=deb.debian.org
+RUN if [ "$APT_MIRROR" != "deb.debian.org" ]; then \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list 2>/dev/null || true; \
+    fi
 
 # Native build toolchain（better-sqlite3 / node-pty 需要编译）
 # 使用 BuildKit cache mount 缓存 apt 包，避免重复下载
@@ -39,6 +44,11 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 
 WORKDIR /app
 
+# npm 源默认走官方 registry。内网构建加速：
+#   docker build --build-arg NPM_REGISTRY=registry.npmmirror.com .
+ARG NPM_REGISTRY=registry.npmjs.org
+RUN npm config set registry "https://${NPM_REGISTRY}"
+
 # node:22-slim 自带 npm@10.9.8 有 arborist "edgesOut" crash（干净
 # `npm install` 稳定报 `Cannot read properties of null (reading
 # 'edgesOut')`）。升到 11 规避，不影响其它构建行为。
@@ -50,6 +60,7 @@ COPY package.json package-lock.json ./
 # 安装全部依赖（保留 dev：tsx 运行时需要；保留 optional：sqlite/cos/cost-guard）。
 # 使用 BuildKit npm cache mount 大幅加速重复构建。
 RUN --mount=type=cache,id=proxy-npm-cache,target=/root/.npm \
+    sed -i "s|https://registry.npmjs.org|https://${NPM_REGISTRY}|g" package-lock.json && \
     npm install \
         --no-audit \
         --no-fund
@@ -63,6 +74,11 @@ COPY . .
 FROM node:22-slim AS runtime
 
 # 使用 Debian 官方 apt 源（deb.debian.org）。如构建缓慢，可自行替换为镜像源。
+ARG APT_MIRROR=deb.debian.org
+RUN if [ "$APT_MIRROR" != "deb.debian.org" ]; then \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list 2>/dev/null || true; \
+    fi
 
 # Runtime essentials only（curl 供 HEALTHCHECK；tini 负责信号处理）
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \

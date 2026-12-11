@@ -46,6 +46,11 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 
 WORKDIR /build
 
+# npm 源默认走官方 registry。内网构建加速：
+#   docker build --build-arg NPM_REGISTRY=registry.npmmirror.com .
+ARG NPM_REGISTRY=registry.npmjs.org
+RUN npm config set registry "https://${NPM_REGISTRY}"
+
 # node:22-slim 自带 npm@10.9.8 有 arborist "edgesOut" crash（干净
 # `npm install` 稳定报 `Cannot read properties of null (reading
 # 'edgesOut')`）。升到 11 规避，不影响其它构建行为。
