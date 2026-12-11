@@ -9,7 +9,7 @@ import { paginationInputSchema } from "./pagination.js";
 
 // ── 枚举 ──
 const assetType = z.enum(["skill", "llm_wiki", "code_graph", "chat_memory"]);
-const visibility = z.enum(["private", "team", "restricted", "agent", "task"]);
+const visibility = z.enum(["private", "team", "public", "restricted", "agent", "task"]);
 const assetStatus = z.enum(["draft", "candidate", "approved", "deprecated", "archived", "failed"]);
 const injectionMode = z.enum(["direct", "summary", "tool", "reference"]);
 const permission = z.enum(["read", "write", "delete", "assign", "share", "use"]);
@@ -394,7 +394,7 @@ export const assetListAccessibleSchema = userIdOrKeyFields
     //   - 不传：不做 visibility 过滤（返回所有可访问的，含自己的 private）
     // 关键作用：让前端"团队资产"tab 从 HTTP 层就拿不到自己的 private 数据，
     // 避免\"响应体带全量、前端 JS 过滤\"的信息泄露风险。
-    visibility: z.union([visibility, z.array(visibility).min(1).max(5)]).optional(),
+    visibility: z.union([visibility, z.array(visibility).min(1).max(6)]).optional(),
   })
   .merge(paginationInputSchema)
   .refine(requireUserIdOrKey, userIdOrKeyRefine);

@@ -99,6 +99,8 @@ export interface WikiDetail {
   sync_error: string | null;
   version: string;
   owner_user_id: string | null;
+  /** 元数据可见性：team（默认）/ public（跨团队）/ 其他。 */
+  visibility?: string;
   page_count: number | null;
   last_sync_at: string | null;
   created_at: string;
@@ -327,6 +329,7 @@ function assetItemToWiki(item: KnowledgeAssetItem): WikiDetail {
     sync_error: item.sync_error ?? null,
     version: '1',
     owner_user_id: item.owner_user_id,
+    visibility: item.visibility,
     page_count: item.page_count ?? null,
     last_sync_at: item.last_sync_at ?? null,
     created_at: item.created_at ?? '',
@@ -418,6 +421,11 @@ export const knowledgeApi = {
 
   /** 读取某个 Agent 已绑定的全部 Knowledge 固定资产（wiki + code_graph）。 */
   agentFixed: (agentId: string): Promise<KnowledgeFixedItem[]> => listAgentFixedKnowledge(agentId),
+
+  /** 设置知识资产可见性（后端 /knowledge/set-visibility，owner only）。 */
+  setVisibility: async (knowledgeId: string, visibility: 'team' | 'public'): Promise<void> => {
+    await panelPost('/set-visibility', { knowledge_id: knowledgeId, visibility });
+  },
 
   // ---- Wiki ----
 

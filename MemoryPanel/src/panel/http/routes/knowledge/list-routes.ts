@@ -47,7 +47,7 @@ function registerTeamAssets(
         team_id: teamId,
         asset_type: assetType,
         action: 'read',
-        visibility: 'team',
+        visibility: ['team', 'public'],
       },
     );
     const active = assets.filter((a) => isActiveMetaAsset(a.status));

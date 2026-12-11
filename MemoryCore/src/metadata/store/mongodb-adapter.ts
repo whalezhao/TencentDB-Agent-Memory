@@ -1252,6 +1252,18 @@ export class MongoMetadataStore implements IMetadataStore {
     return this.paginatedFind("meta_assets", q, pagination, { created_at: -1 }, (d) => d as AssetEntity);
   }
 
+  async listAssetsByVisibility(
+    visibility: AssetEntity["visibility"],
+    pagination?: PaginationParams | null,
+    filter?: AssetFilter,
+  ): Promise<ListPage<AssetEntity>> {
+    const q: Document = { visibility };
+    if (filter?.asset_type) q.asset_type = filter.asset_type;
+    if (filter?.status) q.status = filter.status;
+    if (filter?.owner_user_id) q.owner_user_id = filter.owner_user_id;
+    return this.paginatedFind("meta_assets", q, pagination, { created_at: -1 }, (d) => d as AssetEntity);
+  }
+
   async touchAssetUsage(assetId: string): Promise<void> {
     await this.col("meta_assets").updateOne(
       { asset_id: assetId },

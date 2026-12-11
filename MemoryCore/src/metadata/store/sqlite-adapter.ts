@@ -1495,6 +1495,35 @@ export class SqliteMetadataStore implements IMetadataStore {
     );
   }
 
+  listAssetsByVisibility(
+    visibility: AssetEntity["visibility"],
+    pagination?: PaginationParams | null,
+    filter?: AssetFilter,
+  ): ListPage<AssetEntity> {
+    let where = "WHERE visibility = ?";
+    const params: SQLInputValue[] = [visibility];
+    if (filter?.asset_type) {
+      where += " AND asset_type = ?";
+      params.push(filter.asset_type);
+    }
+    if (filter?.status) {
+      where += " AND status = ?";
+      params.push(filter.status);
+    }
+    if (filter?.owner_user_id) {
+      where += " AND owner_user_id = ?";
+      params.push(filter.owner_user_id);
+    }
+    return this.selectList(
+      `SELECT COUNT(*) AS c FROM meta_assets ${where}`,
+      params,
+      `SELECT * FROM meta_assets ${where} ORDER BY created_at DESC`,
+      params,
+      pagination,
+      (r) => this.mapAsset(r),
+    );
+  }
+
   touchAssetUsage(assetId: string): void {
     this.run(
       "UPDATE meta_assets SET usage_count = usage_count + 1, last_used_at = ? WHERE asset_id = ?",

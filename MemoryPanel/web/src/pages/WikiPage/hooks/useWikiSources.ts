@@ -625,6 +625,22 @@ export function useWikiSources() {
     );
   }
 
+  // 可见性切换（owner only，后端校验）：team ↔ public
+  const handleToggleVisibility = useCallback(
+    async (wiki: WikiDetail, scope: 'team' | 'public') => {
+      if ((wiki.visibility ?? 'team') === scope) return;
+      try {
+        await knowledgeApi.setVisibility(wiki.wiki_id, scope);
+        setSources((prev) =>
+          prev.map((s) => (s.wiki_id === wiki.wiki_id ? { ...s, visibility: scope } : s)),
+        );
+      } catch (err) {
+        tea.notify.error(err);
+      }
+    },
+    [],
+  );
+
   // --- Handlers ---
   const handleCreate = async () => {
     if (!newName.trim() || !activeTeamId) return;
@@ -1246,6 +1262,7 @@ export function useWikiSources() {
     fetchFixedBindings,
     fetchDetail,
     handleUnbindWiki,
+    handleToggleVisibility,
     handleCreate,
     // 外部来源（iWiki 等）
     formSourceType,

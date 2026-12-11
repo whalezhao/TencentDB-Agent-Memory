@@ -56,13 +56,19 @@ export function checkPermission(ctx: PermCheckContext): PermCheckResult {
     return { allowed: true, reason: "owner" };
   }
 
-  // 3. 非 team 成员
+  // 3. public 资产：跨团队只读/使用放行（写仍要求本团队成员或 ACL）
+  if (asset.visibility === "public" && (action === "read" || action === "use")) {
+    logger.debug(`[META] perm_check ALLOW: visibility=public action=${action}`);
+    return { allowed: true, reason: "visibility_public" };
+  }
+
+  // 4. 非 team 成员
   if (!membership || membership.status !== "active") {
     logger.debug(`[META] perm_check DENY: not team member`);
     return { allowed: false, reason: "not_team_member" };
   }
 
-  // 4. visibility 限制
+  // 5. visibility 限制
   switch (asset.visibility) {
     case "private":
       // 私密语义（2026-07 变更）：严格私密，只有 owner_user_id 能访问。
@@ -107,20 +113,21 @@ export function checkPermission(ctx: PermCheckContext): PermCheckResult {
       break;
     case "team":
     case "agent":
+    case "public":
       break;
     default:
       logger.debug(`[META] perm_check DENY: unknown visibility=${asset.visibility}`);
       return { allowed: false, reason: "visibility_restricted" };
   }
 
-  // 5. 角色默认权限（命中即放行，可跳过 ACL 查询）
+  // 6. 角色默认权限（命中即放行，可跳过 ACL 查询）
   const defaults = membership.role === "admin" ? ADMIN_ACTIONS : MEMBER_ACTIONS;
   if (defaults.includes(action)) {
     logger.debug(`[META] perm_check ALLOW: role_default=${membership.role}`);
     return { allowed: true, reason: `role_default:${membership.role}` };
   }
 
-  // 6. 显式 ACL（user / team_role / agent 三种主体）
+  // 7. 显式 ACL（user / team_role / agent 三种主体）
   const matched = aclRecords.find(
     (acl) =>
       acl.permission === action &&
@@ -161,6 +168,9 @@ export function canBindAsset(
       return asset.team_id === agent.team_id;
     case "agent":
       return asset.team_id === agent.team_id;
+    // public：跨团队可读，任意团队 agent 都可绑定（service 隔离由上层保证）。
+    case "public":
+      return true;
     case "private":
       return asset.owner_user_id === agent.owner_user_id && asset.team_id === agent.team_id;
     case "task":

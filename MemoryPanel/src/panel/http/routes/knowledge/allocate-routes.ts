@@ -45,7 +45,7 @@ interface BindingRaw {
 }
 
 const KNOWLEDGE_ASSET_TYPES = [ASSET_TYPE_WIKI, ASSET_TYPE_CODE_GRAPH];
-const VALID_VISIBILITY = ['private', 'team', 'restricted', 'agent', 'task'];
+const VALID_VISIBILITY = ['private', 'team', 'public', 'restricted', 'agent', 'task'];
 
 export function registerKnowledgeAllocateRoutes(api: Hono, deps: PanelDeps): void {
   const mw = validatePanelMetaHeaders(deps);
@@ -76,7 +76,10 @@ export function registerKnowledgeAllocateRoutes(api: Hono, deps: PanelDeps): voi
     if (!KNOWLEDGE_ASSET_TYPES.includes(asset.asset_type)) {
       return respondControlError(c, 400, 'NOT_KNOWLEDGE_ASSET');
     }
-    if (asset.team_id !== teamId) return respondControlError(c, 400, 'TEAM_MISMATCH');
+    // public 资产允许跨团队绑定；其余类型仍要求同团队。
+    if (asset.team_id !== teamId && asset.visibility !== 'public') {
+      return respondControlError(c, 400, 'TEAM_MISMATCH');
+    }
 
     const agentEnv = await deps.metaKernel.invoke('agent/get', { agent_id: agentId }, ctx);
     if (agentEnv.code === 404 || (agentEnv.code === 0 && !agentEnv.data)) {
@@ -234,7 +237,7 @@ export function registerKnowledgeAllocateRoutes(api: Hono, deps: PanelDeps): voi
     );
 
     if (!isOwner) {
-      items = items.filter((it) => it.visibility === 'team');
+      items = items.filter((it) => it.visibility === 'team' || it.visibility === 'public');
     }
 
     const out = items.map((it) => ({
