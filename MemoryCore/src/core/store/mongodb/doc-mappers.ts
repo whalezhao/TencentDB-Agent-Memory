@@ -118,9 +118,11 @@ export interface L1Doc {
   updated_time: string;
   updated_time_ms: number;
   metadata_json: string;
+  /** Dense vector for `$vectorSearch`; absent on keyword-only rows. */
+  embedding?: number[];
 }
 
-export function l1RecordToDoc(record: MemoryRecord): L1Doc {
+export function l1RecordToDoc(record: MemoryRecord, embedding?: Float32Array): L1Doc {
   const tsStr = record.timestamps[0] ?? "";
   const tsStart = record.timestamps.length > 0
     ? record.timestamps.reduce((a, b) => (a < b ? a : b)) : tsStr;
@@ -147,6 +149,7 @@ export function l1RecordToDoc(record: MemoryRecord): L1Doc {
     updated_time: record.updatedAt,
     updated_time_ms: isoToEpochMs(record.updatedAt),
     metadata_json: JSON.stringify(record.metadata ?? {}),
+    ...(embedding && embedding.length > 0 ? { embedding: Array.from(embedding) } : {}),
   };
 }
 

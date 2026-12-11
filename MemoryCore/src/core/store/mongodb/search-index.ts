@@ -24,6 +24,8 @@ interface Logger {
 
 /** Search index name for L0/L1 memory collections. */
 export const MEMORY_SEARCH_INDEX = "memory_search";
+/** Vector index name for L0/L1 memory collections. */
+export const MEMORY_VECTOR_INDEX = "memory_vector";
 /** Search index name for the skills collection. */
 export const SKILL_SEARCH_INDEX = "skill_search";
 
@@ -62,6 +64,24 @@ export const SKILL_SEARCH_DEFINITION: Document = {
   },
 };
 
+/** L0/L1 vector index: dense `embedding` + the same isolation filter fields. */
+export function memoryVectorDefinition(dimensions: number): Document {
+  const filterFields = [
+    "team_id",
+    "user_id",
+    "agent_id",
+    "task_id",
+    "session_id",
+    "session_key",
+  ];
+  return {
+    fields: [
+      { type: "vector", path: "embedding", numDimensions: dimensions, similarity: "cosine" },
+      ...filterFields.map((path) => ({ type: "filter", path })),
+    ],
+  };
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -72,6 +92,8 @@ export interface EnsureSearchIndexOptions {
   /** Poll interval while waiting. Default 500ms. */
   pollMs?: number;
   logger?: Logger;
+  /** Atlas search index kind. Default "search". */
+  type?: "search" | "vectorSearch";
 }
 
 /**
@@ -96,7 +118,11 @@ export async function ensureSearchIndex(
   const existing = await listSearchIndexSafe(collection, name);
   if (!existing) {
     try {
-      await collection.createSearchIndex({ name, definition });
+      await collection.createSearchIndex({
+        name,
+        definition,
+        ...(opts.type ? { type: opts.type } : {}),
+      });
       logger?.info?.(`[mongo-search] created search index "${name}" on ${collection.collectionName}`);
     } catch (e) {
       // Race: another store instance created it between list + create.

@@ -78,7 +78,9 @@ import { COLLECTIONS } from "./collections.js";
 import {
   MEMORY_SEARCH_INDEX,
   MEMORY_SEARCH_DEFINITION,
+  MEMORY_VECTOR_INDEX,
   ensureSearchIndex,
+  memoryVectorDefinition,
 } from "./search-index.js";
 import {
   type L0Doc,
@@ -89,6 +91,7 @@ import {
   docToL0FtsResult,
   docToL1RecordRow,
   docToL1FtsResult,
+  docToL1SearchResult,
   isolationToMatch,
   isolationToSearchFilters,
   ftsQueryToSearchText,
@@ -103,6 +106,8 @@ export interface MongoMemoryStoreOptions {
   logger?: StoreLogger;
   /** Max wait for `$search` index to become queryable during init. Default 60s. */
   searchIndexWaitMs?: number;
+  /** Embedding dimensions; 0 disables the dense vector index. */
+  embeddingDimensions?: number;
 }
 
 export class MongoMemoryStore implements IMemoryStore {
@@ -110,18 +115,22 @@ export class MongoMemoryStore implements IMemoryStore {
   private readonly mongoConfig: MongoConfig;
   private readonly logger?: StoreLogger;
   private readonly searchIndexWaitMs: number;
+  private readonly embeddingDimensions: number;
 
   private db: Db | null = null;
   private initPromise: Promise<void> | null = null;
   private degraded = false;
   /** Whether the `$search` (mongot) indexes are queryable. Drives ftsSearch cap. */
   private searchIndexReady = false;
+  /** Whether the dense vector index is queryable. Drives vectorSearch cap. */
+  private vectorIndexReady = false;
 
   constructor(opts: MongoMemoryStoreOptions) {
     this.pool = opts.pool;
     this.mongoConfig = opts.mongoConfig;
     this.logger = opts.logger;
     this.searchIndexWaitMs = opts.searchIndexWaitMs ?? 60_000;
+    this.embeddingDimensions = opts.embeddingDimensions ?? 0;
   }
 
   // ── Lifecycle ───────────────────────────────────────────
@@ -151,6 +160,10 @@ export class MongoMemoryStore implements IMemoryStore {
       }
       await this.ensureSupportingIndexes(db);
       await this.ensureSearchIndexes(db);
+      // Vector index build can outlast the startup window on a populated
+      // collection, so let it finish in the background; until it is queryable
+      // searchL1Vector returns [] and recall falls back to FTS.
+      if (this.embeddingDimensions > 0) void this.ensureVectorIndex(db);
       this.db = db;
       this.degraded = false;
       this.logger?.info?.(
@@ -224,7 +237,36 @@ export class MongoMemoryStore implements IMemoryStore {
     } catch (err) {
       // Deployment without mongot: declared degradation (ftsSearch=false).
       this.searchIndexReady = false;
+      this.vectorIndexReady = false;
       this.logger?.warn?.(`${TAG} $search unavailable, keyword search degraded: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /**
+   * Create/await the L1 dense-vector index. Runs in the background because a
+   * populated collection can take minutes; recall stays on FTS until it flips.
+   */
+  private async ensureVectorIndex(db: Db): Promise<void> {
+    try {
+      this.vectorIndexReady = await ensureSearchIndex(
+        db.collection(COLLECTIONS.L1),
+        MEMORY_VECTOR_INDEX,
+        memoryVectorDefinition(this.embeddingDimensions),
+        {
+          // Vector builds are slower than Lucene text indexes; allow 10 minutes.
+          waitMs: Math.max(this.searchIndexWaitMs, 600_000),
+          logger: this.logger as never,
+          type: "vectorSearch",
+        },
+      );
+      if (this.vectorIndexReady) {
+        this.logger?.info?.(`${TAG} L1 vector index ready (dims=${this.embeddingDimensions})`);
+      }
+    } catch (err) {
+      this.vectorIndexReady = false;
+      this.logger?.warn?.(
+        `${TAG} $vectorSearch unavailable, dense recall disabled: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
@@ -251,7 +293,7 @@ export class MongoMemoryStore implements IMemoryStore {
   getCapabilities(): StoreCapabilities {
     // Derived from runtime state (D9), never hardcoded.
     return {
-      vectorSearch: false, // keyword-only phase-1
+      vectorSearch: this.vectorIndexReady,
       ftsSearch: this.searchIndexReady,
       nativeHybridSearch: false,
       sparseVectors: false,
@@ -281,9 +323,9 @@ export class MongoMemoryStore implements IMemoryStore {
   // L1 write
   // ════════════════════════════════════════════════════════
 
-  async upsertL1(record: MemoryRecord, _embedding?: Float32Array): Promise<boolean> {
+  async upsertL1(record: MemoryRecord, embedding?: Float32Array): Promise<boolean> {
     const coll = await this.coll(COLLECTIONS.L1);
-    const doc = l1RecordToDoc(record);
+    const doc = l1RecordToDoc(record, embedding);
     // Filter carries the designated shard key prefix (team_id, agent_id) so the
     // upsert stays legal if the collection is ever sharded — on a sharded
     // collection an upsert without the full shard key fails with
@@ -395,9 +437,14 @@ export class MongoMemoryStore implements IMemoryStore {
   // L1 search
   // ════════════════════════════════════════════════════════
 
-  // No dense vectors in phase-1 → vector search is a declared no-op.
-  async searchL1Vector(): Promise<L1SearchResult[]> {
-    return [];
+  async searchL1Vector(
+    queryEmbedding: Float32Array,
+    topK = 10,
+    _queryText?: string,
+    filter?: IsolationFilter,
+  ): Promise<L1SearchResult[]> {
+    const rows = await this.runVectorSearch<L1Doc>(COLLECTIONS.L1, queryEmbedding, topK, filter);
+    return rows.map(({ doc, score }) => docToL1SearchResult(doc, score));
   }
 
   async searchL1Fts(ftsQuery: string, limit = 10, filter?: IsolationFilter): Promise<L1FtsResult[]> {
@@ -574,6 +621,8 @@ export class MongoMemoryStore implements IMemoryStore {
   // ════════════════════════════════════════════════════════
 
   async searchL0Vector(): Promise<L0SearchResult[]> {
+    // Dense L0 vectors are out of scope: the 100k-row conversation corpus is
+    // served by FTS only.
     return [];
   }
 
@@ -584,6 +633,35 @@ export class MongoMemoryStore implements IMemoryStore {
     const coll = await this.coll(COLLECTIONS.L0);
     const docs = await this.runSearch(coll, searchText, limit, filter);
     return docs.map(({ doc, score }) => docToL0FtsResult(doc as unknown as L0Doc, score));
+  }
+
+  // ── $vectorSearch runner (shared L0/L1) ──
+
+  private async runVectorSearch<T extends Document>(
+    collectionName: string,
+    queryEmbedding: Float32Array,
+    topK: number,
+    filter?: IsolationFilter,
+  ): Promise<Array<{ doc: T; score: number }>> {
+    if (!this.vectorIndexReady || queryEmbedding.length === 0) return [];
+    const coll = await this.coll(collectionName);
+    const match = isolationToMatch(filter);
+    const pipeline: Document[] = [
+      {
+        $vectorSearch: {
+          index: MEMORY_VECTOR_INDEX,
+          path: "embedding",
+          queryVector: Array.from(queryEmbedding),
+          numCandidates: Math.max(topK * 10, 100),
+          limit: topK,
+          ...(Object.keys(match).length > 0 ? { filter: match } : {}),
+        },
+      },
+      // Drop the vector itself — callers only need metadata + score.
+      { $project: { embedding: 0, score: { $meta: "vectorSearchScore" } } },
+    ];
+    const rows = await coll.aggregate(pipeline).toArray();
+    return rows.map((r) => ({ doc: r as unknown as T, score: Number(r.score ?? 0) }));
   }
 
   // ── $search runner (shared L0/L1) ──
