@@ -63,9 +63,26 @@ bash -n deploy/global-images/start-memory-hub.sh
 
 说明：`MemoryProxy` 的 `@context-proxy/cost-guard` 是构建期注入的可选包，本地 typecheck 报缺包属正常现象，以 Docker 构建结果为准。
 
+## 版本公告（前端）
+
+面板顶栏「更新公告」读取 `MemoryPanel/web/src/constants/releases.ts` 里的静态数组，
+随前端构建发布；未读状态按用户存在浏览器 localStorage。
+
+新增一条公告：
+
+1. 在 `RELEASE_NOTES` **数组最前面**插入一条，`id` 用版本号（发布后不要改）。
+2. `zh` / `en` 都填，面向使用者写（做了什么、对他们有什么影响），不写实现细节。
+3. 本地验证：`(cd MemoryPanel/web && npx tsc --noEmit)`。
+
 ## 部署 246
 
-在 246 的仓库目录切换到二开分支（前提是已把服务器上的本地改动纳入 `internal/develop`）：
+口令「部署 246」的完整流程（Claude Code 执行）：
+
+1. 用上次公告以来的提交整理一条公告，写入 `MemoryPanel/web/src/constants/releases.ts`
+   （见上一节「版本公告」）。
+2. 前端验证：`(cd MemoryPanel/web && npx tsc --noEmit && npx vite build)`。
+3. 提交并推送：`git push fork internal/develop`。
+4. 在 246 的仓库目录切换到二开分支（前提是已把服务器上的本地改动纳入 `internal/develop`）：
 
 ```bash
 cd /home/ai/apps/TencentDB-Agent-Memory

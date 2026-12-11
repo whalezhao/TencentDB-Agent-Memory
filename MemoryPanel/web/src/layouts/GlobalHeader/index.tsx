@@ -22,6 +22,9 @@ import { SettingIcon } from 'tea-icons-react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { SettingsDialog } from '@/components/SettingsDialog';
+import { ReleaseNotesDialog } from '@/components/ReleaseNotesDialog';
+import { RELEASE_NOTES } from '@/constants/releases';
+import { countUnread, readSeenId, writeSeenId, seenKeyOf } from '@/lib/release-notes';
 import { type TeamRole } from '@/services/useCurrentRole';
 import { TeamSwitcher } from './TeamSwitcher';
 import { LanguageSwitcher } from './LanguageSwitcher';
@@ -46,6 +49,18 @@ export function GlobalHeader({
   const location = useLocation();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+
+  const seenKey = seenKeyOf(currentUserId);
+  const [releaseOpen, setReleaseOpen] = useState(false);
+  const [unreadReleases, setUnreadReleases] = useState(() =>
+    countUnread(RELEASE_NOTES, readSeenId(seenKey)),
+  );
+
+  function openReleases() {
+    setReleaseOpen(true);
+    setUnreadReleases(0);
+    if (RELEASE_NOTES.length > 0) writeSeenId(seenKey, RELEASE_NOTES[0].id);
+  }
 
   return (
     <header className="_memory-global-header">
@@ -72,6 +87,21 @@ export function GlobalHeader({
           onClick={() => navigate('/guide')}
         >
           {t('header.guide')}
+        </button>
+
+        <button
+          type="button"
+          className="_memory-global-header-guide-btn"
+          title={t('header.releases')}
+          onClick={openReleases}
+        >
+          {t('header.releases')}
+          {unreadReleases > 0 && (
+            <span
+              className="_memory-global-header-unread-dot"
+              aria-label={t('releases.unread', { count: unreadReleases })}
+            />
+          )}
         </button>
 
         <LanguageSwitcher />
@@ -128,6 +158,8 @@ export function GlobalHeader({
           onClose={() => setProfileOpen(false)}
         />
       )}
+
+      {releaseOpen && <ReleaseNotesDialog onClose={() => setReleaseOpen(false)} />}
 
       {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
     </header>

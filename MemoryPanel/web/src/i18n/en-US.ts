@@ -30,6 +30,9 @@ export const enUS = {
 
   // ===== GlobalHeader =====
   'header.guide': 'Guide',
+  'header.releases': "What's New",
+  'releases.caption': "What's New",
+  'releases.unread': '{{count}} unread update(s)',
   'header.sync': 'Live Sync',
   'header.sync.title': 'Real-time sync is connected',
   'header.settings': 'Settings',

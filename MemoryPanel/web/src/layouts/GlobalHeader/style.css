@@ -147,6 +147,17 @@
   font-weight: 500;
 }
 
+/* 「更新公告」未读红点 */
+._memory-global-header-unread-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-left: 4px;
+  border-radius: 50%;
+  background: var(--tea-color-bg-error-default, #e54545);
+  vertical-align: top;
+}
+
 /* ===== Profile Modal：tea Avatar + Justify + 描述型分块 ===== */
 
 ._memory-profile-identity {

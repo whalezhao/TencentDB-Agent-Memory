@@ -30,6 +30,9 @@ export const zhCN = {
 
   // ===== GlobalHeader =====
   'header.guide': '使用说明',
+  'header.releases': '更新公告',
+  'releases.caption': '更新公告',
+  'releases.unread': '有 {{count}} 条未读更新',
   'header.sync': '实时同步',
   'header.sync.title': '实时同步已连接',
   'header.settings': '设置',
