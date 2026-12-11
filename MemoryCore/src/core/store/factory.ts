@@ -106,19 +106,34 @@ export function createStoreBundle(
       if (!mongoConfig.endpoint || !mongoConfig.database) {
         throw new Error(`${TAG} mongodb backend requires MONGODB_ENDPOINT and MONGODB_DATABASE`);
       }
+      const embeddingService =
+        config.embedding.enabled && config.embedding.provider !== "local" && config.embedding.apiKey
+          ? createEmbeddingService({
+              provider: config.embedding.provider,
+              baseUrl: config.embedding.baseUrl,
+              apiKey: config.embedding.apiKey,
+              model: config.embedding.model,
+              dimensions: config.embedding.dimensions,
+              sendDimensions: config.embedding.sendDimensions,
+              maxInputChars: config.embedding.maxInputChars,
+            }, logger)
+          : undefined;
+
       const store = new MongoMemoryStore({
         pool: getSharedMongoClientPool(logger),
         mongoConfig,
         logger,
+        embeddingDimensions: embeddingService ? config.embedding.dimensions : 0,
       });
 
       logger?.debug?.(
-        `${TAG} Store created: backend=mongodb, endpoint=${mongoConfig.endpoint}, database=${mongoConfig.database}`,
+        `${TAG} Store created: backend=mongodb, endpoint=${mongoConfig.endpoint}, database=${mongoConfig.database}, ` +
+          `embedding=${embeddingService ? `enabled(dims=${config.embedding.dimensions})` : "disabled"}`,
       );
 
       return {
         store,
-        embedding: new NoopEmbeddingService(),
+        embedding: (embeddingService ?? new NoopEmbeddingService()) as unknown as IEmbeddingService,
         storeSnapshot: {
           type: "mongodb",
           mongoEndpoint: mongoConfig.endpoint,
