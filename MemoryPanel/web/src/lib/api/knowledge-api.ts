@@ -120,6 +120,8 @@ export interface CodeGraphDetail {
   sync_error: string | null;
   version: string;
   owner_user_id: string | null;
+  /** 团队/公共可见性；缺失视为 team（旧数据）。 */
+  visibility?: string;
   stats: { files: number; nodes: number; edges: number } | null;
   last_sync_at: string | null;
   created_at: string;

@@ -24,6 +24,26 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    id: '2.0.4.2',
+    version: '2.0.4.2',
+    date: '2026-12-11',
+    title: { zh: '技能、Code Graph 与记忆支持跨团队公共可见', en: 'Public skills, code graphs and memories across teams' },
+    items: [
+      {
+        zh: '技能、Code Graph、记忆三类资产都可在详情里把可见范围切为「公共」：其他团队可读取、可挂载到自己的 Agent，写入和删除仍只限资产所属团队。',
+        en: 'Skills, code graphs and memories can now be set to Public: other teams can read them and mount them to their own agents, while writes and deletes stay with the owning team.',
+      },
+      {
+        zh: '团队资产列表会同时展示本团队的共享资产和其他团队公开的资产，并用标签区分公共与团队可见。',
+        en: 'Team asset lists now include both this team\'s shared assets and assets published publicly by other teams, labelled separately.',
+      },
+      {
+        zh: '挂载公共记忆或公共技能时不需要再加入对方团队，绑定后即可在对话中正常使用。',
+        en: 'Mounting a public memory or skill does not require joining the other team; once bound it works in conversations as usual.',
+      },
+    ],
+  },
+  {
     id: '2.0.4.1',
     version: '2.0.4.1',
     date: '2026-12-11',

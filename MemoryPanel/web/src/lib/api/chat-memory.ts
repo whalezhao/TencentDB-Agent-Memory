@@ -137,7 +137,7 @@ export const chatMemoryApi = {
     chatMemoryCall<ChatMemoryBlock>('create', { team_id: teamId, title, scope, description }),
 
   /** 切换资产可见范围 */
-  patchScope: (blockId: string, scope: 'team' | 'private') =>
+  patchScope: (blockId: string, scope: 'team' | 'private' | 'public') =>
     chatMemoryCall<{ updated: boolean; id: string; scope: string }>('patch-scope', {
       block_id: blockId,
       scope,

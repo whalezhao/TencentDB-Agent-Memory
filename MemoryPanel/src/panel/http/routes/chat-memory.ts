@@ -114,7 +114,7 @@ interface MemoryBlockOut {
   uploaded_by_user_id: string;
   updated_at_ms: number;
   layer_counts: { L0_messages: number; L1: number; L2: number; L3: number };
-  scope?: "team" | "private";
+  scope?: "team" | "private" | "public";
   bound_agent_count?: number;
   agent_id?: string;
 }
@@ -133,19 +133,32 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
       const teamId = requiredTeamId(await readJson(c));
       if (!teamId) return respondControlError(c, 400, "MISSING_TEAM_ID");
 
-      // 分页拉全量：内核 DEFAULT_PAGINATION=20，单页截断会让列表显示不全
+      const meUserId = await resolveCallerUserId(deps, ctx);
+      if (!meUserId) return respondControlError(c, 401, "INVALID_USER_KEY");
+
+      // 分页拉全量：内核 DEFAULT_PAGINATION=20，单页截断会让列表显示不全。
+      // 用 caller 视角的 list-accessible：既含本 team 的 team 资产，也含跨团队 public
+      // 资产（public 只放开只读，写仍限原团队）。
       let listError: MetaEnvelope<unknown> | null = null;
       const items = (
         await fetchAllMetaListItems<AssetRaw>(
           deps,
           ctx,
-          "asset/list",
-          { team_id: teamId, asset_type: "chat_memory", visibility: "team" },
+          "asset/list-accessible",
+          {
+            user_id: meUserId,
+            team_id: teamId,
+            asset_type: "chat_memory",
+            action: "read",
+            visibility: ["team", "public"],
+          },
           (env) => {
             listError = env;
           },
         )
-      ).filter(isActive);
+      )
+        .filter(isActive)
+        .filter((a) => a.visibility === "team" || a.visibility === "public");
       if (listError) return respondEnvelope(c, listError);
 
       // perf: 列表接口不再计算 bound_agent_count（旧实现 N+1：M 条 asset × 每条
@@ -279,7 +292,7 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
             uploaded_by_user_id: ownerUserId,
             updated_at_ms: toMs(updatedAt),
             // 透传给前端做灰化：team 正常显示，private 灰化 + 打"已被 owner 设为私密"标签
-            scope: it.visibility === "private" ? "private" : "team",
+            scope: toScope(it.visibility),
             // TEMP：本地测试展示用；生产应改为懒加载
             layer_counts: emptyLayers(),
             agent_id: agentId,
@@ -404,7 +417,7 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
         updated_at_ms: toMs(a.updated_at),
         // TEMP：本地测试展示用；生产应改为懒加载或前端点击时按需拉
         layer_counts: emptyLayers(),
-        scope: (a.visibility === "private" ? "private" : "team") as
+        scope: toScope(a.visibility) as
           | "team"
           | "private",
       })),
@@ -461,7 +474,7 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
         uploaded_by_user_id: asset.owner_user_id,
         updated_at_ms: toMs(asset.updated_at),
         layer_counts: emptyLayers(),
-        scope: asset.visibility === "private" ? "private" : "team",
+        scope: toScope(asset.visibility),
       } satisfies MemoryBlockOut),
     );
   });
@@ -596,7 +609,9 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
           ? "private"
           : body?.scope === "team"
             ? "team"
-            : undefined;
+            : body?.scope === "public"
+              ? "public"
+              : undefined;
       if (!scope) return respondControlError(c, 400, "INVALID_SCOPE");
 
       // 校验目标 asset 是 chat_memory
@@ -632,7 +647,7 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
         okEnvelope(c, {
           updated: true,
           id: asset.asset_id,
-          scope: asset.visibility === "private" ? "private" : "team",
+          scope: toScope(asset.visibility),
         }),
       );
     },
@@ -696,9 +711,14 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
         const asset = assetEnv.data as AssetRaw;
         if (asset.asset_type !== "chat_memory")
           return respondControlError(c, 400, "NOT_CHAT_MEMORY");
-        if (asset.team_id !== teamId)
+        // public：允许跨团队绑定；写入仍由 owner / 原团队控制。
+        if (asset.team_id !== teamId && asset.visibility !== "public")
           return respondControlError(c, 400, "TEAM_MISMATCH");
-        if (asset.visibility !== "team" && asset.owner_user_id !== meUserId) {
+        if (
+          asset.visibility !== "team" &&
+          asset.visibility !== "public" &&
+          asset.owner_user_id !== meUserId
+        ) {
           return respondControlError(c, 403, "ASSET_NOT_SHARED");
         }
       }
@@ -796,7 +816,8 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
       if (asset.asset_type !== "chat_memory") {
         return respondControlError(c, 400, "NOT_CHAT_MEMORY");
       }
-      if (asset.team_id !== teamId) {
+      // public：跨团队可绑定；写入/共享状态仍由原团队 owner 决定。
+      if (asset.team_id !== teamId && asset.visibility !== "public") {
         return respondControlError(c, 400, "TEAM_MISMATCH");
       }
 
@@ -822,7 +843,11 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
       if (agent.owner_user_id !== meUserId) {
         return respondControlError(c, 403, "NOT_YOUR_AGENT");
       }
-      if (asset.visibility !== "team" && asset.owner_user_id !== meUserId) {
+      if (
+        asset.visibility !== "team" &&
+        asset.visibility !== "public" &&
+        asset.owner_user_id !== meUserId
+      ) {
         return respondControlError(c, 403, "ASSET_NOT_SHARED");
       }
 
@@ -2026,6 +2051,13 @@ async function isTeamMember(
  *   c) asset 已被绑定到 caller 名下某个 agent（借入关系）
  * 供 /chat-memory/layer 与 /chat-memory/search 复用，保证读口径一致。
  */
+// visibility → 前端 scope；非 private/team 一律按 team 展示，public 单列以区分跨团队。
+function toScope(visibility: string): "team" | "private" | "public" {
+  if (visibility === "private") return "private";
+  if (visibility === "public") return "public";
+  return "team";
+}
+
 async function authorizeChatMemoryRead(
   deps: PanelDeps,
   ctx: MetaCallContext,
@@ -2034,6 +2066,8 @@ async function authorizeChatMemoryRead(
   blockId: string,
 ): Promise<boolean> {
   if (asset.owner_user_id === meUserId) return true;
+  // public：跨团队只读（写入仍限 owner / 原团队）。
+  if (asset.visibility === "public") return true;
   if (asset.visibility === "team") {
     if (await isTeamMember(deps, ctx, asset.team_id, meUserId)) return true;
   }

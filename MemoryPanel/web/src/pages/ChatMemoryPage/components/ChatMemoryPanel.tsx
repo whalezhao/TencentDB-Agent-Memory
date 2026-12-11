@@ -225,17 +225,20 @@ export default function ChatMemoryPanel(
                       )}
                     </AssetItemBadges>
 
-                    {/* 第 4 行：共享/私密切换（仅 owner 可见） */}
+                    {/* 第 4 行：团队/公共/私密切换（仅 owner 可见；公共只放开跨团队只读+绑定） */}
                     {canToggleScope && (
                       <div
                         className="_memory-card-scope"
                         onClick={(e) => e.stopPropagation()}
                       >
                         <Segment
-                          value={b.scope === 'team' ? 'team' : 'private'}
-                          onChange={(v) => handleToggleScope(b, v as 'team' | 'private')}
+                          value={b.scope ?? 'private'}
+                          onChange={(v) =>
+                            handleToggleScope(b, v as 'team' | 'private' | 'public')
+                          }
                           options={[
                             { value: 'team', text: t('memoryPersonal.shared') },
+                            { value: 'public', text: t('memoryPersonal.public') },
                             { value: 'private', text: t('memoryPersonal.private') },
                           ]}
                         />

@@ -420,6 +420,23 @@ export function useCodeSources() {
     }
   };
 
+  // owner 切换团队/公共可见性；写入仍限原团队（后端 owner-only + 成员校验）。
+  const handleToggleVisibility = useCallback(
+    async (cg: CodeGraphDetail, scope: 'team' | 'public') => {
+      if ((cg.visibility ?? 'team') === scope) return;
+      try {
+        await knowledgeApi.setVisibility(cg.code_graph_id, scope);
+        const patch = (s: CodeGraphDetail) =>
+          s.code_graph_id === cg.code_graph_id ? { ...s, visibility: scope } : s;
+        setSources((prev) => prev.map(patch));
+        setInFlight((prev) => prev.map(patch));
+      } catch (err: unknown) {
+        tea.notify.error(err);
+      }
+    },
+    [],
+  );
+
   const handleDelete = async (cgId: string) => {
     const source = sources.find((s) => s.code_graph_id === cgId);
     if (!source) return;
@@ -560,6 +577,7 @@ export function useCodeSources() {
     handleUnbindCode,
     handleRegister,
     handleSync,
+    handleToggleVisibility,
     handleDelete,
     openDetail,
     handleSearch,

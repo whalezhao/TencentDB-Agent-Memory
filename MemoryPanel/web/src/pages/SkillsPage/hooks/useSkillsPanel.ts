@@ -174,7 +174,7 @@ export function useSkillsPanel() {
         const accessible = await assetsApi.listAccessible(activeTeamId, {
           asset_type: 'skill',
           action: 'read',
-          visibility: 'team',
+          visibility: ['team', 'public'],
         });
         if (seq !== refreshSeqRef.current) return; // 已被后续请求取代
         const visMap: Record<string, Asset['visibility']> = {};
@@ -392,7 +392,7 @@ export function useSkillsPanel() {
   // 共享/私密切换：原「个人资产」tab 的能力，迁到「Agent 资产(fixed)」tab 的资产项上，
   // 仅 owner 可切（SkillsPanel 渲染处按 owner_user_id 判断）。skill_id === asset_id。
   const handleToggleVisibility = useCallback(
-    async (skill: SkillSummary, scope: 'team' | 'private') => {
+    async (skill: SkillSummary, scope: 'team' | 'private' | 'public') => {
       const current = visibilityMap[skill.skill_id];
       // current 缺失时按 private 兜底：owner 视角下 getAssets 已不过滤，
       // 正常都能拿到 visibility；万一仍缺失（旧数据/接口异常），也允许

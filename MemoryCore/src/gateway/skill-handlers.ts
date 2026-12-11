@@ -250,6 +250,55 @@ async function precheckWrite<T>(
   return { ok: true, core, data: parsed.data };
 }
 
+/**
+ * 跨团队公共 skill：本团队查不到时按 meta asset 回落。
+ *
+ * 只服务读路径（get / get-by-name / list / files-read）。public 语义与知识库
+ * 一致：任何人可读可绑定，写仍限原团队（写路径不调用这里）。
+ * skill_id === asset_id（见 MetadataService.ensureSkillAsset）。
+ */
+async function publicSkillTeamOf(
+  deps: SkillRouterDeps,
+  auth: V2AuthContext,
+  skillId: string,
+  ownTeamId?: string,
+): Promise<string | undefined> {
+  if (!deps.getMetadataService) return undefined;
+  try {
+    const metaSvc = await deps.getMetadataService(auth.serviceId);
+    const asset = await metaSvc.getAssetById(skillId);
+    if (!asset || asset.asset_type !== "skill") return undefined;
+    if (asset.visibility !== "public") return undefined;
+    // 同 team 的 public 无需换租，保持原路径行为。
+    if (ownTeamId && asset.team_id === ownTeamId) return undefined;
+    return asset.team_id;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 列出调用方可读的跨团队 public skill 资产（asset 行）。 */
+async function listPublicSkillAssets(
+  deps: SkillRouterDeps,
+  auth: V2AuthContext,
+  userId?: string,
+): Promise<Array<{ skill_id: string; team_id: string }>> {
+  if (!deps.getMetadataService || !userId) return [];
+  try {
+    const metaSvc = await deps.getMetadataService(auth.serviceId);
+    const r = await metaSvc.listAccessibleAssets({
+      user_id: userId,
+      action: "read",
+      asset_type: "skill",
+      visibility: "public",
+      limit: 500,
+    });
+    return r.items.map((a) => ({ skill_id: a.asset_id, team_id: a.team_id }));
+  } catch {
+    return [];
+  }
+}
+
 // 把 Skill 行形成 SkillSummary 形态（不带 content；带 manifest 当 detail 时再加）
 // 字段对齐设计文档 §3.4 SkillSummary。
 /** 反序列化 skill.metadata_json 到 metadata 对象；无效 JSON 返回 undefined。 */
@@ -466,7 +515,33 @@ export async function handleGetByName(body: unknown, _auth: V2AuthContext, reque
       filters: { name_prefix: pre.data.skill_name },
       pagination: { limit: 10 },
     });
-    const hit = listed.items.find((s) => s.name === pre.data.skill_name);
+    let hit = listed.items.find((s) => s.name === pre.data.skill_name);
+    // 本团队没有时按名字在跨团队 public 里找（只读）。
+    let targetTeam = pre.data.team_id;
+    if (!hit) {
+      const publics = await listPublicSkillAssets(deps, _auth, pre.data.user_id);
+      for (const p of publics) {
+        if (pre.data.team_id && p.team_id === pre.data.team_id) continue;
+        try {
+          const row = await pre.core.get({
+            user_id: pre.data.user_id,
+            team_id: p.team_id,
+            agent_id: pre.data.agent_id,
+            task_id: pre.data.task_id,
+            skill_id: p.skill_id,
+            include_content: false,
+            include_manifest: false,
+          });
+          if (row.name === pre.data.skill_name) {
+            hit = row;
+            targetTeam = p.team_id;
+            break;
+          }
+        } catch {
+          /* 单个 public skill 读失败不影响其它候选 */
+        }
+      }
+    }
     if (!hit) {
       obsLogger.info("skill.handleGetByName.done", {
         req_id: requestId, code: 40401, dur_ms: Date.now() - t0,
@@ -481,7 +556,7 @@ export async function handleGetByName(body: unknown, _auth: V2AuthContext, reque
     // (含 version 分支、include_content / include_manifest 语义)。
     const row = await pre.core.get({
       user_id: pre.data.user_id,
-      team_id: pre.data.team_id,
+      team_id: targetTeam,
       agent_id: pre.data.agent_id,
       task_id: pre.data.task_id,
       skill_id: hit.skill_id,
@@ -519,7 +594,15 @@ export async function handleGet(body: unknown, _auth: V2AuthContext, requestId: 
   const pre = await precheck(getRequestSchema, body, _auth, deps, requestId);
   if (!pre.ok) { obsLogger.warn("skill.handleGet.done", { req_id: requestId, code: pre.envelope.code, dur_ms: Date.now() - t0, reason: "precheck" }); return pre.envelope; }
   try {
-    const row = await pre.core.get(pre.data);
+    let row: Skill;
+    try {
+      row = await pre.core.get(pre.data);
+    } catch (e) {
+      // 本团队查不到时回落跨团队 public（只读）；仍查不到则抛原始错误。
+      const publicTeam = await publicSkillTeamOf(deps, _auth, pre.data.skill_id, pre.data.team_id);
+      if (!publicTeam) throw e;
+      row = await pre.core.get({ ...pre.data, team_id: publicTeam });
+    }
     const includeContent = pre.data.include_content ?? true;
     const includeManifest = pre.data.include_manifest ?? true;
     // Detail view 额外附上 content_hash / storage_dir（summary 没输出这些）。
@@ -549,8 +632,46 @@ export async function handleList(body: unknown, _auth: V2AuthContext, requestId:
     // SqliteSkillStore.listSkills / TcvdbSkillStore.listSkills 中的默认值）。
     // 普通业务调用方 **不应** 显式请求 archived——它对读/写 API 已经不可见。
     const r = await pre.core.list(pre.data);
-    obsLogger.info("skill.handleList.done", { req_id: requestId, code: 0, dur_ms: Date.now() - t0, items: r.items.length, total: r.total });
-    return successEnvelope({ items: r.items.map(toSummary), total: r.total }, requestId);
+    let items = r.items;
+    let total = r.total;
+
+    // 合并跨团队 public skill（只读）：仅首屏、无 name/agent 过滤时追加，
+    // 分页语义保持简单（public 数量有限，且下一页不重复追加）。
+    const filters = pre.data.filters ?? {};
+    const mergePublic =
+      (pre.data.pagination?.offset ?? 0) === 0 &&
+      !filters.owner_agent_id &&
+      !filters.name_prefix &&
+      (!filters.status || filters.status.includes("active"));
+    if (mergePublic) {
+      const seen = new Set(items.map((s) => s.skill_id));
+      const extras: Skill[] = [];
+      for (const p of await listPublicSkillAssets(deps, _auth, pre.data.user_id)) {
+        if (seen.has(p.skill_id)) continue;
+        if (pre.data.team_id && p.team_id === pre.data.team_id) continue;
+        try {
+          const row = await pre.core.get({
+            user_id: pre.data.user_id,
+            team_id: p.team_id,
+            skill_id: p.skill_id,
+            include_content: false,
+            include_manifest: false,
+          });
+          if (row.status !== "active") continue;
+          seen.add(row.skill_id);
+          extras.push(row);
+        } catch {
+          /* 单个 public skill 读失败不影响列表 */
+        }
+      }
+      if (extras.length > 0) {
+        items = [...items, ...extras];
+        total += extras.length;
+      }
+    }
+
+    obsLogger.info("skill.handleList.done", { req_id: requestId, code: 0, dur_ms: Date.now() - t0, items: items.length, total });
+    return successEnvelope({ items: items.map(toSummary), total }, requestId);
   } catch (e) { obsLogger.error("skill.handleList.done", { req_id: requestId, dur_ms: Date.now() - t0 }, e instanceof Error ? e : undefined); return mapCoreError(e, requestId); }
 }
 
@@ -647,7 +768,14 @@ export async function handleFilesRead(body: unknown, _auth: V2AuthContext, reque
   const pre = await precheck(filesReadRequestSchema, body, _auth, deps, requestId);
   if (!pre.ok) { obsLogger.warn("skill.handleFilesRead.done", { req_id: requestId, code: pre.envelope.code, dur_ms: Date.now() - t0, reason: "precheck" }); return pre.envelope; }
   try {
-    const r = await pre.core.readFile(pre.data);
+    let r: Awaited<ReturnType<typeof pre.core.readFile>>;
+    try {
+      r = await pre.core.readFile(pre.data);
+    } catch (e) {
+      const publicTeam = await publicSkillTeamOf(deps, _auth, pre.data.skill_id, pre.data.team_id);
+      if (!publicTeam) throw e;
+      r = await pre.core.readFile({ ...pre.data, team_id: publicTeam });
+    }
     obsLogger.info("skill.handleFilesRead.done", { req_id: requestId, code: 0, dur_ms: Date.now() - t0, skill_id: pre.data.skill_id,
       version: r.version,
       size_bytes: r.size_bytes,

@@ -561,7 +561,10 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
 
   // 共享/私密切换：原 personal tab 的独有能力，取消 personal tab 后迁移到
   // 「Agent 资产(fixed)」tab 的资产项上（仅 owner 可切，见 ChatMemoryPanel 渲染处）。
-  async function handleToggleScope(block: MemoryBlock, newScope: 'team' | 'private') {
+  async function handleToggleScope(
+    block: MemoryBlock,
+    newScope: 'team' | 'private' | 'public',
+  ) {
     if (block.scope === newScope) return;
     // 切私密时先 confirm：其他 agent 若已借入该记忆将不可再使用。
     // 说明只给感知，不列出被影响的 agent 列表（内核不主动 prune，故也无需精确数字）。
@@ -576,7 +579,11 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
     try {
       await chatMemoryApi.patchScope(block.id, newScope);
       tea.notify.success(
-        newScope === 'team' ? t('memory.notify.scopeTeam') : t('memory.notify.scopePrivate'),
+        newScope === 'team'
+          ? t('memory.notify.scopeTeam')
+          : newScope === 'public'
+            ? t('memory.notify.scopePublic')
+            : t('memory.notify.scopePrivate'),
       );
       fetchBlocks();
     } catch (e: unknown) {

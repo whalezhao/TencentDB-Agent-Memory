@@ -271,10 +271,13 @@ export default function SkillsPanel({
                   {tab === 'fixed' && ownerIsMe && (
                     <div style={{ marginTop: 6 }} onClick={(e) => e.stopPropagation()}>
                       <Segment
-                        value={vis === 'team' ? 'team' : 'private'}
-                        onChange={(v) => handleToggleVisibility(s, v as 'team' | 'private')}
+                        value={vis === 'team' ? 'team' : vis === 'public' ? 'public' : 'private'}
+                        onChange={(v) =>
+                          handleToggleVisibility(s, v as 'team' | 'private' | 'public')
+                        }
                         options={[
                           { value: 'team', text: t('skills.personal.scope.shared') },
+                          { value: 'public', text: t('skills.personal.scope.public') },
                           { value: 'private', text: t('skills.personal.scope.private') },
                         ]}
                       />

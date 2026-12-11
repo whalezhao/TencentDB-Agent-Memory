@@ -31,7 +31,7 @@ export interface MemoryBlock {
   updated_at_ms: number;
   agent_id?: string;
   uploaded_by_user_id: string;
-  scope?: 'team' | 'private';
+  scope?: 'team' | 'private' | 'public';
   layer_counts: { L0_messages: number; L1: number; L2: number; L3: number };
   bound_agent_count?: number;
   layers: {

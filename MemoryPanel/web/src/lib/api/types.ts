@@ -71,7 +71,7 @@ export interface Agent {
   name: string;
   description?: string;
   prompt?: string;
-  visibility: 'private' | 'task' | 'agent' | 'team' | 'restricted';
+  visibility: 'private' | 'task' | 'agent' | 'team' | 'public' | 'restricted';
   status: 'active' | 'inactive';
   created_at: string;
   updated_at: string;
@@ -91,7 +91,7 @@ export interface Asset {
   source_type: 'uploaded' | 'url' | 'extracted' | 'synced';
   source_ref?: string;
   version: number;
-  visibility: 'private' | 'task' | 'agent' | 'team' | 'restricted';
+  visibility: 'private' | 'task' | 'agent' | 'team' | 'public' | 'restricted';
   status: AssetStatus;
   confidence?: number;
   expires_at?: string;

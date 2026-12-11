@@ -3,7 +3,7 @@
  * 数据与回调来自 useCodeSources 返回对象；Markdown 用共享 AssetMarkdown（compact 密度）。
  */
 import { useTranslation } from 'react-i18next';
-import { Alert, Button, Card, MetricsBoard, SearchBox, StatusTip, Text } from 'tea-component';
+import { Alert, Button, Card, MetricsBoard, SearchBox, Segment, StatusTip, Tag, Text } from 'tea-component';
 import { ArrowLeftIcon, CodeIcon, RefreshIcon } from 'tea-icons-react';
 import { AssetMarkdown } from '@/components/asset/AssetMarkdown';
 import { formatRepoName } from '../constants/code-constants';
@@ -26,6 +26,8 @@ export function CodeDetailView({ store }: { store: CodeSourcesStore }) {
     exploring,
     exploreResult,
     handleExplore,
+    currentUser,
+    handleToggleVisibility,
   } = store;
 
   if (!selected) return null;
@@ -56,8 +58,25 @@ export function CodeDetailView({ store }: { store: CodeSourcesStore }) {
                 {selRepo}
               </span>
               {selected && statusLabel(t, selected.status)}
+              {selected?.visibility === 'public' && (
+                <Tag theme="primary">{t('code.publicTag')}</Tag>
+              )}
             </div>
             <div className="_codedetail-header-actions">
+              {/* 可见性切换：owner only（后端 owner-only 校验，非 owner 不渲染）；
+                  公共仅放开跨团队只读/绑定，写仍限原团队。 */}
+              {!!currentUser && selected.owner_user_id === currentUser && (
+                <Segment
+                  value={selected.visibility === 'public' ? 'public' : 'team'}
+                  onChange={(v) =>
+                    handleToggleVisibility(selected, v as 'team' | 'public')
+                  }
+                  options={[
+                    { value: 'team', text: t('code.detail.visibility.team') },
+                    { value: 'public', text: t('code.detail.visibility.public') },
+                  ]}
+                />
+              )}
               <Button type="primary" onClick={() => handleSync(selected.code_graph_id)}>
                 <span className="_codedetail-inline-icon">
                   <RefreshIcon size={14} />
