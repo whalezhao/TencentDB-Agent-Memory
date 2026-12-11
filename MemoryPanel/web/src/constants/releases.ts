@@ -24,22 +24,30 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
-    id: '2.0.5',
-    version: '2.0.5',
+    id: '2.0.4.1',
+    version: '2.0.4.1',
     date: '2026-12-11',
-    title: { zh: '面板新增版本公告', en: 'Release notes in the panel' },
+    title: { zh: '版本公告上线，二开能力同步发布', en: 'Release notes, plus this internal release' },
     items: [
       {
-        zh: '顶栏新增「更新公告」入口，有未读更新时显示红点。',
-        en: 'A new "What\'s New" entry in the header, with a dot when updates are unread.',
+        zh: '顶栏新增「更新公告」入口，有未读更新时显示红点；已读状态按账号保存在本机浏览器。',
+        en: 'A new "What\'s New" entry in the header, with an unread dot; read state is kept per account in this browser.',
       },
       {
-        zh: '每次发布的功能与改进会整理成公告，点开即可回看历史版本。',
-        en: 'Each release is summarized there, and you can browse previous ones.',
+        zh: '知识库支持公共可见性：可跨团队读取与绑定，写入仍限所属团队。',
+        en: 'Knowledge bases can be made public: readable and bindable across teams, while writes stay with the owning team.',
       },
       {
-        zh: '已读状态按账号保存在本机浏览器，换账号互不影响。',
-        en: 'Read state is stored per account in this browser; switching accounts does not carry over.',
+        zh: 'Wiki 增加图谱统计与中文分词检索；Code Graph 改为后台线程构建，代码仓地址支持 HTTP 与可选 .git 后缀。',
+        en: 'Wiki gains graph stats and Chinese word segmentation; Code Graph builds in a worker thread and accepts HTTP repo URLs with an optional .git suffix.',
+      },
+      {
+        zh: 'MongoDB 存储后端支持 L1 稠密向量召回，并提供历史数据回填脚本。',
+        en: 'The MongoDB backend supports L1 dense-vector recall, with a script to backfill existing data.',
+      },
+      {
+        zh: '转发代理支持单请求指定上游地址与 API Key，可在面板按请求覆盖默认上游。',
+        en: 'The forwarding proxy accepts a per-request upstream URL and API key, overridable from the panel.',
       },
     ],
   },

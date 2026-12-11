@@ -63,6 +63,18 @@ bash -n deploy/global-images/start-memory-hub.sh
 
 说明：`MemoryProxy` 的 `@context-proxy/cost-guard` 是构建期注入的可选包，本地 typecheck 报缺包属正常现象，以 Docker 构建结果为准。
 
+## 版本号规则
+
+二开版本 = 官方版本 + 内部序号，不占用官方下一个版本号：
+
+| 官方基线 | 我们的第 1 次发布 | 第 2 次 | 第 3 次 |
+|---|---|---|---|
+| `2.0.4` | `2.0.4.1` | `2.0.4.2` | `2.0.4.3` |
+| `2.0.5`（官方升级后） | `2.0.5.1` | `2.0.5.2` | … |
+
+不要写成 `2.0.5` 这种直接接官方号的形式。公告的 `id` / `version`、镜像 tag
+（`agentmemory/memory-hub:2.0.4.1-int20261211`）都按这个规则。
+
 ## 版本公告（前端）
 
 面板顶栏「更新公告」读取 `MemoryPanel/web/src/constants/releases.ts` 里的静态数组，
@@ -79,20 +91,34 @@ bash -n deploy/global-images/start-memory-hub.sh
 口令「部署 246」的完整流程（Claude Code 执行）：
 
 1. 用上次公告以来的提交整理一条公告，写入 `MemoryPanel/web/src/constants/releases.ts`
-   （见上一节「版本公告」）。
+   （版本号按上一节规则递增，见「版本公告」）。
 2. 前端验证：`(cd MemoryPanel/web && npx tsc --noEmit && npx vite build)`。
 3. 提交并推送：`git push fork internal/develop`。
-4. 在 246 的仓库目录切换到二开分支（前提是已把服务器上的本地改动纳入 `internal/develop`）：
+4. 在 246 的仓库目录快进到最新（前提是已把服务器上的本地改动纳入 `internal/develop`）：
 
 ```bash
 cd /home/ai/apps/TencentDB-Agent-Memory
 git remote add fork https://github.com/whalezhao/TencentDB-Agent-Memory.git 2>/dev/null || true
 git fetch fork internal/develop
-git switch -c internal/develop --track fork/internal/develop
-git checkout -- .        # 丢弃已纳入分支的旧本地改动
+git merge --ff-only fork/internal/develop
 ```
 
-然后照常执行 `deploy/global-images/start-*.sh`。
+5. 构建 hub 镜像（只改前端时只重建 hub）：
+
+```bash
+cd deploy/panel-knowledge-combined
+IMAGE_NAME=agentmemory/memory-hub IMAGE_TAG=2.0.4.1-int$(date +%Y%m%d) ./build.sh
+```
+
+6. 把 `deploy/global-images/.env` 的 `MEMORY_HUB_IMAGE` 改成上一步的 tag，重启：
+
+```bash
+cd deploy/global-images
+./start-memory-hub.sh     # core / proxy 没改就不要重启它们
+```
+
+7. 验证：容器 healthy，且新公告文案确实进了线上 bundle：
+   `docker exec tdai-memory-hub grep -l '<新公告标题>' /app/panel/web/dist/assets/*.js`。
 
 ## 给官方提 PR
 
