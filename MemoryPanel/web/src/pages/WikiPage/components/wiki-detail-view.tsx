@@ -4,7 +4,7 @@
  */
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Alert, Button, Card, Input, MetricsBoard, Modal, Progress, SearchBox, Select, StatusTip, TabPanel, Tabs, Tag, Text } from 'tea-component';
+import { Alert, Button, Card, Input, MetricsBoard, Modal, Progress, SearchBox, Segment, Select, StatusTip, TabPanel, Tabs, Tag, Text } from 'tea-component';
 import {
   ArrowLeftIcon,
   AttachIcon,
@@ -42,6 +42,8 @@ export function WikiDetailView({ store }: { store: WikiSourcesStore }) {
     selectedWikiId,
     setSubView,
     fetchSources,
+    currentUser,
+    handleToggleVisibility,
     displayIngestState,
     resumeIngestPolling,
     ingestCardCleared,
@@ -150,8 +152,22 @@ export function WikiDetailView({ store }: { store: WikiSourcesStore }) {
               {displayIngestState.status && (
                 <WikiStatusBadge status={displayIngestState.status} />
               )}
+              {source.visibility === 'public' && (
+                <Tag theme="primary">{t('wiki.publicTag')}</Tag>
+              )}
             </div>
             <div className="_wiki-detail-header-actions">
+              {/* 可见性切换：owner only（后端 owner-only 校验，非 owner 不渲染） */}
+              {!!currentUser && source.owner_user_id === currentUser && (
+                <Segment
+                  value={source.visibility === 'public' ? 'public' : 'team'}
+                  onChange={(v) => handleToggleVisibility(source, v as 'team' | 'public')}
+                  options={[
+                    { value: 'team', text: t('wiki.detail.visibility.team') },
+                    { value: 'public', text: t('wiki.detail.visibility.public') },
+                  ]}
+                />
+              )}
               {/* 设计 2026-09-21：「添加」+「Ingest」合并为单一入口。 */}
               <Button
                 type="primary"

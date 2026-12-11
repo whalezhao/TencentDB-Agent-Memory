@@ -33,7 +33,7 @@ export type TaskStatus = "running" | "completed";
 export type TaskSourceType = "manual" | "external" | "other";
 
 export type AssetType = "skill" | "llm_wiki" | "code_graph" | "chat_memory";
-export type AssetVisibility = "private" | "team" | "restricted" | "agent" | "task";
+export type AssetVisibility = "private" | "team" | "public" | "restricted" | "agent" | "task";
 export type AssetStatus =
   | "draft"
   | "candidate"

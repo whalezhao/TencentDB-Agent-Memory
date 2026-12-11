@@ -164,6 +164,8 @@ export interface IMetadataStore {
   updateAsset(assetId: string, patch: Partial<AssetEntity>): MaybePromise<AssetEntity | null>;
   deleteAssets(assetIds: string[]): MaybePromise<BatchDeleteResult>;
   listAssetsByTeam(teamId: string, pagination?: PaginationParams | null, filter?: AssetFilter): MaybePromise<ListPage<AssetEntity>>;
+  /** 跨团队按 visibility 列举（public 资产跨团队可见；team 查询仍走 listAssetsByTeam）。 */
+  listAssetsByVisibility(visibility: AssetEntity["visibility"], pagination?: PaginationParams | null, filter?: AssetFilter): MaybePromise<ListPage<AssetEntity>>;
   touchAssetUsage(assetId: string): MaybePromise<void>;
 
   // ── AgentFixedAsset ──（setAgentFixedAssets 全量替换）

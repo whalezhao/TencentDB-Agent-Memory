@@ -352,7 +352,9 @@ export async function requireKnowledgeRead(
     const allowed = await checkAssetPermission(deps, ctx, userId, knowledgeId, action);
     if (!allowed) return { error: respondControlError(c, 403, 'FORBIDDEN') };
     const member = await isTeamMember(deps, ctx, asset.team_id, userId);
-    if (!member) return { error: respondControlError(c, 403, 'NOT_TEAM_MEMBER') };
+    // public：跨团队只读/使用不要求成员；写仍要求本团队成员（见 requireWikiWritable）。
+    const publicAccess = asset.visibility === 'public' && (action === 'read' || action === 'use');
+    if (!member && !publicAccess) return { error: respondControlError(c, 403, 'NOT_TEAM_MEMBER') };
     return { userId, asset };
   }
 
@@ -395,7 +397,14 @@ export async function requireWikiWritable(
   ctx: MetaCallContext,
   wikiId: string,
 ): Promise<{ userId: string; asset?: KnowledgeAssetMetaRaw } | { error: Response }> {
-  return requireKnowledgeRead(deps, c, ctx, wikiId, { action: 'read' });
+  const res = await requireKnowledgeRead(deps, c, ctx, wikiId, { action: 'read' });
+  if ('error' in res) return res;
+  // requireKnowledgeRead 对 public 放开了跨团队只读，但内容贡献仍限本团队成员。
+  if (res.asset?.visibility === 'public') {
+    const member = await isTeamMember(deps, ctx, res.asset.team_id, res.userId);
+    if (!member) return { error: respondControlError(c, 403, 'NOT_TEAM_MEMBER') };
+  }
+  return res;
 }
 
 export interface KnowledgeAssetListItem {

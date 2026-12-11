@@ -1821,6 +1821,35 @@ export class MetadataService {
       }
     }
 
+    // public 资产跨团队可见：补扫全 service 的 public（seen 去重）。
+    if (!visFilter || visFilter.has("public")) {
+      let offset = 0;
+      const limit = 100;
+      while (true) {
+        const page = await this.store.listAssetsByVisibility(
+          "public",
+          { limit, offset },
+          { asset_type: params.asset_type },
+        );
+        for (const asset of page.items) {
+          if (seen.has(asset.asset_id)) continue;
+          if (FILTERED_STATUSES.includes(asset.status)) continue;
+          const perm = await this.checkAssetPermission({
+            user_id: userId,
+            asset_id: asset.asset_id,
+            action,
+            agent_id: params.agent_id,
+          });
+          if (perm.allowed) {
+            seen.add(asset.asset_id);
+            result.push(asset);
+          }
+        }
+        if (offset + page.items.length >= page.total) break;
+        offset += limit;
+      }
+    }
+
     result.sort((a, b) => b.created_at.localeCompare(a.created_at));
     return paginateArray(result, pagination);
   }
