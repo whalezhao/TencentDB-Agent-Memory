@@ -361,7 +361,8 @@ do_deploy() {
     note "local 模式：脚本就在目标机上，跳过同步"
   else
     BUNDLE="/tmp/tdai-deploy-$$-$(date +%s).bundle"
-    run git -C "$ROOT" bundle create "$BUNDLE" "$REMOTE_HEAD..$REF"
+    # WHY: git bundle 拒绝纯 SHA 区间端点，正端点必须是 ref；HEAD 与 $REF 等价（-C "$ROOT"）
+    run git -C "$ROOT" bundle create "$BUNDLE" "$REMOTE_HEAD..HEAD"
     run scp -q -o BatchMode=yes -o ConnectTimeout=10 "$BUNDLE" "$SSH_TARGET:/tmp/$(basename "$BUNDLE")"
     server_exec "git fetch /tmp/$(basename "$BUNDLE") HEAD && git merge --ff-only FETCH_HEAD && rm -f /tmp/$(basename "$BUNDLE")"
   fi
