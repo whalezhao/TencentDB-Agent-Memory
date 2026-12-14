@@ -66,7 +66,8 @@ export function AllocateMemoryDialog({
             </Form.Item>
           ) : (
             <Form.Item label={t('allocMemory.agent')} required>
-              <Select size="full" value={agentId} onChange={setAgentId} placeholder={t('allocMemory.agent.placeholder')}
+              <Select size="full" searchable searchPlaceholder={t('common.search')}
+                value={agentId} onChange={setAgentId} placeholder={t('allocMemory.agent.placeholder')}
                 options={agents.map((a) => ({ value: a.agent_id, text: a.name }))} />
             </Form.Item>
           )}

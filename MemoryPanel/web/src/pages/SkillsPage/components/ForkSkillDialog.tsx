@@ -153,6 +153,8 @@ export default function ForkSkillDialog(props: {
             <Select
               size="full"
               matchButtonWidth
+              searchable
+              searchPlaceholder={t('common.search')}
               value={agentId}
               onChange={setAgentId}
               placeholder={t('forkSkill.agent.placeholder')}

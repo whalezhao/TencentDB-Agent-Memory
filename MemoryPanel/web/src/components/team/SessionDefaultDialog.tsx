@@ -262,6 +262,8 @@ export default function SessionDefaultDialog({
           <Form.Item label={t('sessionDefault.field.team')} required>
             <Select
               size="full"
+              searchable
+              searchPlaceholder={t('common.search')}
               value={teamId}
               onChange={setTeamId}
               appearance="button"
@@ -281,6 +283,8 @@ export default function SessionDefaultDialog({
           <Form.Item label={t('sessionDefault.field.agent')} required>
             <Select
               size="full"
+              searchable
+              searchPlaceholder={t('common.search')}
               value={agentId}
               onChange={setAgentId}
               appearance="button"
@@ -306,6 +310,8 @@ export default function SessionDefaultDialog({
           >
             <Select
               size="full"
+              searchable
+              searchPlaceholder={t('common.search')}
               value={taskId}
               onChange={setTaskId}
               appearance="button"
