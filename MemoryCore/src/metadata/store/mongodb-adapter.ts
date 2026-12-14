@@ -687,10 +687,30 @@ export class MongoMetadataStore implements IMetadataStore {
     return this.col<UserKeyEntity>("meta_user_keys").findOne({ key_id: keyId } as Document, PROJECT_NO_ID) as Promise<UserKeyEntity | null>;
   }
 
-  async listUserKeys(userId: string, pagination?: PaginationParams | null): Promise<ListPage<UserKeyEntity>> {
+  async listUserKeys(
+    userId: string,
+    pagination?: PaginationParams | null,
+    options?: { includeRevoked?: boolean },
+  ): Promise<ListPage<UserKeyEntity>> {
+    const q: Document = { user_id: userId };
+    if (!options?.includeRevoked) q.status = "active";
     return this.paginatedFind(
       "meta_user_keys",
-      { user_id: userId },
+      q,
+      pagination,
+      { created_at: -1 },
+      (d) => d as UserKeyEntity,
+    );
+  }
+
+  async listAllUserKeys(
+    pagination?: PaginationParams | null,
+    options?: { includeRevoked?: boolean },
+  ): Promise<ListPage<UserKeyEntity>> {
+    const q: Document = options?.includeRevoked ? {} : { status: "active" };
+    return this.paginatedFind(
+      "meta_user_keys",
+      q,
       pagination,
       { created_at: -1 },
       (d) => d as UserKeyEntity,
@@ -707,6 +727,7 @@ export class MongoMetadataStore implements IMetadataStore {
     if (!existing) return null;
 
     if (existing.is_default && promoteNextDefault) {
+      await this.col("meta_user_keys").updateOne({ key_id: keyId } as Document, { $set: { is_default: false } });
       const next = await this.col<UserKeyEntity>("meta_user_keys")
         .find({ user_id: existing.user_id, status: "active", key_id: { $ne: keyId } } as Document, PROJECT_NO_ID)
         .sort({ created_at: 1 })
@@ -717,8 +738,12 @@ export class MongoMetadataStore implements IMetadataStore {
       }
     }
 
-    await this.col("meta_user_keys").deleteOne({ key_id: keyId } as Document);
-    return existing;
+    // 软删除：保留行与 key_value 便于审计/恢复；认证路径只认 status='active'。
+    await this.col("meta_user_keys").updateOne(
+      { key_id: keyId } as Document,
+      { $set: { status: "revoked", revoked_at: nowIso() } },
+    );
+    return this.getUserKeyById(keyId);
   }
 
   async updateUserKey(

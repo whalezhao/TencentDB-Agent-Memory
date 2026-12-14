@@ -104,7 +104,16 @@ export interface IMetadataStore {
   // ── UserKey（多 API 密钥）──
   createUserKey(input: CreateUserKeyInput): MaybePromise<UserKeyEntity>;
   getUserKeyById(keyId: string): MaybePromise<UserKeyEntity | null>;
-  listUserKeys(userId: string, pagination?: PaginationParams | null): MaybePromise<ListPage<UserKeyEntity>>;
+  listUserKeys(
+    userId: string,
+    pagination?: PaginationParams | null,
+    options?: { includeRevoked?: boolean },
+  ): MaybePromise<ListPage<UserKeyEntity>>;
+  /** 跨用户列 key（admin 视图）；默认只返回 active。 */
+  listAllUserKeys(
+    pagination?: PaginationParams | null,
+    options?: { includeRevoked?: boolean },
+  ): MaybePromise<ListPage<UserKeyEntity>>;
   countActiveUserKeys(userId: string): MaybePromise<number>;
   revokeUserKey(keyId: string, options?: { promoteNextDefault?: boolean }): MaybePromise<UserKeyEntity | null>;
   updateUserKey(keyId: string, patch: Partial<Pick<UserKeyEntity, "name" | "expires_at" | "is_default" | "metadata_json">>): MaybePromise<UserKeyEntity | null>;

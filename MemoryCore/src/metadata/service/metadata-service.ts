@@ -826,10 +826,56 @@ export class MetadataService {
     return { ...this.toPublicUserKey(entity), key_value: entity.key_value };
   }
 
-  async listUserKeys(userId: string, pagination: PaginationParams = DEFAULT_PAGINATION): Promise<PaginatedResult<UserKeyPublic>> {
+  async listUserKeys(
+    userId: string,
+    pagination: PaginationParams = DEFAULT_PAGINATION,
+    options?: { includeRevoked?: boolean },
+  ): Promise<PaginatedResult<UserKeyPublic>> {
     await this.requireUser(userId);
-    const page = await this.store.listUserKeys(userId, pagination);
+    const page = await this.store.listUserKeys(userId, pagination, options);
     const items = page.items.map((k) => this.toPublicUserKey(k));
+    return formatListResult({ items, total: page.total }, pagination);
+  }
+
+  /**
+   * v3 `/user-key/list` 的调用方视图。
+   * - 传 user_id：本人或 admin，仅该用户的 key；
+   * - 不传 user_id：普通用户回落为本人（既有自助页行为）；admin 跨用户列出
+   *   全部 key（回填 username 便于识别归属）。
+   * include_revoked 仅 admin 生效；普通用户永远只能看到 active。
+   */
+  async listUserKeysForCaller(
+    input: { user_id?: string; include_revoked?: boolean },
+    ctx: V3AuthContext,
+    pagination: PaginationParams,
+  ): Promise<PaginatedResult<UserKeyPublic>> {
+    const isAdmin = ctx.isAdmin || ctx.isSystemAdmin;
+    const includeRevoked = !!input.include_revoked && isAdmin;
+
+    if (input.user_id) {
+      this.assertUserScope(input.user_id, ctx.userId, ctx.isAdmin, ctx.isSystemAdmin);
+      return this.listUserKeys(input.user_id, pagination, { includeRevoked });
+    }
+    // admin 不传 user_id = 跨用户列表；普通用户回落为本人。
+    if (!isAdmin) {
+      if (ctx.userId) return this.listUserKeys(ctx.userId, pagination, { includeRevoked: false });
+      throw new MetadataError("permission_denied", "user_id required");
+    }
+
+    const page = await this.store.listAllUserKeys(pagination, { includeRevoked });
+    const userIds = [...new Set(page.items.map((k) => k.user_id))];
+    const nameById = new Map<string, string>();
+    if (userIds.length > 0) {
+      const users = await this.store.listUsers(
+        { limit: userIds.length, offset: 0 },
+        { user_ids: userIds },
+      );
+      for (const u of users.items) nameById.set(u.user_id, u.username);
+    }
+    const items = page.items.map((k) => ({
+      ...this.toPublicUserKey(k),
+      username: nameById.get(k.user_id) ?? null,
+    }));
     return formatListResult({ items, total: page.total }, pagination);
   }
 
@@ -863,7 +909,10 @@ export class MetadataService {
 
   async revokeUserKey(keyId: string): Promise<void> {
     const entity = await this.store.getUserKeyById(keyId);
-    if (!entity) throw new MetadataError("user_key_not_found", `user key not found: ${keyId}`);
+    // 软删除后 revoked 行仍在；对外语义保持「已吊销视为不存在」，避免二次吊销。
+    if (!entity || entity.status !== "active") {
+      throw new MetadataError("user_key_not_found", `user key not found: ${keyId}`);
+    }
     if (!(await this.getUserById(entity.user_id))) {
       throw new MetadataError("user_key_not_found", `user key not found: ${keyId}`);
     }
@@ -884,7 +933,10 @@ export class MetadataService {
     patch: { name?: string | null; expires_at?: string | null },
   ): Promise<UserKeyPublic> {
     const existing = await this.store.getUserKeyById(keyId);
-    if (!existing) throw new MetadataError("user_key_not_found", `user key not found: ${keyId}`);
+    // 软删除后 revoked 行仍在；对外语义保持「已吊销视为不存在」。
+    if (!existing || existing.status !== "active") {
+      throw new MetadataError("user_key_not_found", `user key not found: ${keyId}`);
+    }
     if (!(await this.getUserById(existing.user_id))) {
       throw new MetadataError("user_key_not_found", `user key not found: ${keyId}`);
     }

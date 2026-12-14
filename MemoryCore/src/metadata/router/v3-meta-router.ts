@@ -141,12 +141,9 @@ const routeTable: Record<string, Handler> = {
     s.assertUserScope(userId, c.userId, c.isAdmin, c.isSystemAdmin);
     return s.createUserKey(userId, { name: d.name, expires_at: d.expires_at });
   }),
-  [`${V3_PREFIX}/user-key/list`]: bind(S.userKeyListSchema, async (d, c, s) => {
-    const userId = d.user_id ?? c.userId;
-    if (!userId) throw new MetadataError("permission_denied", "user_id required");
-    s.assertUserScope(userId, c.userId, c.isAdmin, c.isSystemAdmin);
-    return s.listUserKeys(userId, resolvePagination(d));
-  }),
+  [`${V3_PREFIX}/user-key/list`]: bind(S.userKeyListSchema, async (d, c, s) =>
+    s.listUserKeysForCaller(d, c, resolvePagination(d)),
+  ),
   [`${V3_PREFIX}/user-key/get`]: bind(S.userKeyGetSchema, async (d, c, s) =>
     s.getUserKeyForCaller(d.key_id, c.userId, c.isAdmin, c.isSystemAdmin),
   ),

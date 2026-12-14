@@ -268,6 +268,8 @@ export interface UserKeyEntity {
 export interface UserKeyPublic {
   key_id: string;
   user_id: string;
+  /** 仅 admin 跨用户列表回填，便于识别 key 归属。 */
+  username?: string | null;
   key_prefix: string;
   name?: string | null;
   status: UserKeyStatus;

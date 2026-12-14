@@ -747,13 +747,35 @@ export class SqliteMetadataStore implements IMetadataStore {
     return this.mapUserKey(this.get("SELECT * FROM meta_user_keys WHERE key_id = ?", keyId));
   }
 
-  listUserKeys(userId: string, pagination?: PaginationParams | null): ListPage<UserKeyEntity> {
-    const base = "FROM meta_user_keys WHERE user_id = ?";
+  listUserKeys(
+    userId: string,
+    pagination?: PaginationParams | null,
+    options?: { includeRevoked?: boolean },
+  ): ListPage<UserKeyEntity> {
+    const where = options?.includeRevoked
+      ? "WHERE user_id = ?"
+      : "WHERE user_id = ? AND status = 'active'";
+    const base = `FROM meta_user_keys ${where}`;
     return this.selectList(
       `SELECT COUNT(*) AS c ${base}`,
       [userId],
       `SELECT * ${base} ORDER BY created_at DESC`,
       [userId],
+      pagination,
+      (r) => this.mapUserKey(r),
+    );
+  }
+
+  listAllUserKeys(
+    pagination?: PaginationParams | null,
+    options?: { includeRevoked?: boolean },
+  ): ListPage<UserKeyEntity> {
+    const where = options?.includeRevoked ? "" : "WHERE status = 'active'";
+    return this.selectList(
+      `SELECT COUNT(*) AS c FROM meta_user_keys ${where}`,
+      [],
+      `SELECT * FROM meta_user_keys ${where} ORDER BY created_at DESC`,
+      [],
       pagination,
       (r) => this.mapUserKey(r),
     );
@@ -784,8 +806,13 @@ export class SqliteMetadataStore implements IMetadataStore {
       }
     }
 
-    this.run("DELETE FROM meta_user_keys WHERE key_id = ?", keyId);
-    return existing;
+    // 软删除：保留行与 key_value 便于审计/恢复；认证路径只认 status='active'。
+    this.run(
+      "UPDATE meta_user_keys SET status = 'revoked', revoked_at = ? WHERE key_id = ?",
+      nowIso(),
+      keyId,
+    );
+    return this.getUserKeyById(keyId);
   }
 
   updateUserKey(
