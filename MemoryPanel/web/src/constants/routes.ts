@@ -19,6 +19,7 @@ export const PATH_TO_PAGE: Record<string, PageId> = {
   '/team/members': 'team_members',
   '/team/agents': 'team_agents',
   '/team/api-keys': 'api_keys',
+  '/team/admin-api-keys': 'admin_api_keys',
 };
 
 /** PageId → 路由 path */

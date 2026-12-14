@@ -113,6 +113,8 @@ export const userKeyCreateSchema = z.object({
 });
 export const userKeyListSchema = z.object({
   user_id: z.string().min(1).optional(),
+  /** 仅 admin：附带已吊销行（软删除保留审计记录）。 */
+  include_revoked: z.boolean().optional(),
 }).merge(paginationInputSchema);
 export const userKeyGetSchema = z.object({ key_id: nonEmpty });
 export const userKeyRevokeSchema = z.object({ key_id: nonEmpty });
