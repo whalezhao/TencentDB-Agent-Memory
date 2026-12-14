@@ -96,6 +96,10 @@ export const userKeysApi = {
 
   /** 吊销一把 Key */
   revoke: (keyId: string) => metaPost<{ ok: boolean }>('user-key/revoke', { key_id: keyId }),
+
+  /** 更新 Key 的名称 / 过期时间；expires_at 传 null 表示永不过期 */
+  update: (data: { key_id: string; name?: string; expires_at?: string | null }) =>
+    metaPost<UserKey>('user-key/update', data),
 };
 
 // ========================= User Config（meta/config/user/*）=========================

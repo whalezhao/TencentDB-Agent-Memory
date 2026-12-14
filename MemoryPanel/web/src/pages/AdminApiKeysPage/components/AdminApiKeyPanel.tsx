@@ -22,6 +22,7 @@ import {
   DatePicker,
   Form,
   H3,
+  Input,
   Justify,
   Modal,
   Select,
@@ -144,6 +145,51 @@ export default function AdminApiKeyPanel() {
       tea.notify.error(e);
     } finally {
       setCreating(false);
+    }
+  }
+
+  // ---- 编辑弹窗（名称 / 过期时间）----
+  const [editing, setEditing] = useState<UserKey | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editExpiresAt, setEditExpiresAt] = useState<Moment | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  function openEdit(key: UserKey) {
+    setEditing(key);
+    setEditName(key.name ?? '');
+    setEditExpiresAt(key.expires_at ? moment(key.expires_at) : null);
+  }
+
+  async function handleSaveEdit() {
+    if (!editing) return;
+    const patch: { name?: string; expires_at?: string | null } = {};
+
+    // 后端要求 name 至少 1 字符且不能置空：留空/未改动的名称不提交。
+    const name = editName.trim();
+    if (name && name !== (editing.name ?? '')) patch.name = name;
+
+    // 过期时间按「日」比较，避免打开后直接保存把已有时间规范化成当天 23:59:59。
+    const currentExpiry = editing.expires_at ? moment(editing.expires_at).format('YYYY-MM-DD') : null;
+    const nextExpiry = editExpiresAt ? editExpiresAt.format('YYYY-MM-DD') : null;
+    if (nextExpiry !== currentExpiry) {
+      patch.expires_at = editExpiresAt ? editExpiresAt.endOf('day').toISOString() : null;
+    }
+
+    if (Object.keys(patch).length === 0) {
+      setEditing(null);
+      return;
+    }
+
+    setSaving(true);
+    try {
+      await userKeysApi.update({ key_id: editing.key_id, ...patch });
+      tea.notify.success(t('adminApiKey.edit.saved'));
+      setEditing(null);
+      await refresh();
+    } catch (e) {
+      tea.notify.error(e);
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -302,17 +348,25 @@ export default function AdminApiKeyPanel() {
             {
               key: 'actions',
               header: t('adminApiKey.table.actions'),
-              width: 100,
+              width: 140,
               align: 'right',
-              render: (key) => (
-                <Button
-                  type="text"
-                  disabled={effectiveStatus(key) === 'revoked'}
-                  onClick={() => void handleRevoke(key)}
-                >
-                  {t('adminApiKey.revoke')}
-                </Button>
-              ),
+              render: (key) => {
+                const revoked = effectiveStatus(key) === 'revoked';
+                return (
+                  <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                    <Button type="text" disabled={revoked} onClick={() => openEdit(key)}>
+                      {t('adminApiKey.edit')}
+                    </Button>
+                    <Button
+                      type="text"
+                      disabled={revoked}
+                      onClick={() => void handleRevoke(key)}
+                    >
+                      {t('adminApiKey.revoke')}
+                    </Button>
+                  </div>
+                );
+              },
             },
           ]}
           addons={[
@@ -377,6 +431,52 @@ export default function AdminApiKeyPanel() {
             </Button>
             <Button onClick={() => setShowCreate(false)} disabled={creating}>
               {t('adminApiKey.create.cancel')}
+            </Button>
+          </Modal.Footer>
+        </Modal>
+      )}
+
+      {editing && (
+        <Modal
+          visible
+          caption={t('adminApiKey.edit.caption')}
+          size="s"
+          onClose={() => setEditing(null)}
+          disableEscape={saving}
+        >
+          <Modal.Body>
+            <Form>
+              <Form.Item
+                label={t('adminApiKey.edit.name')}
+                extra={t('adminApiKey.edit.name.extra')}
+              >
+                <Input
+                  size="full"
+                  value={editName}
+                  onChange={setEditName}
+                  maxLength={128}
+                  placeholder={t('adminApiKey.edit.name.placeholder')}
+                />
+              </Form.Item>
+              <Form.Item
+                label={t('adminApiKey.edit.expiresAt')}
+                extra={t('adminApiKey.edit.expiresAt.extra')}
+              >
+                <DatePicker
+                  clearable
+                  value={editExpiresAt ?? undefined}
+                  onChange={(v) => setEditExpiresAt(v)}
+                  placeholder={t('adminApiKey.edit.expiresAt.placeholder')}
+                />
+              </Form.Item>
+            </Form>
+          </Modal.Body>
+          <Modal.Footer>
+            <Button type="primary" onClick={() => void handleSaveEdit()} loading={saving}>
+              {t('adminApiKey.edit.submit')}
+            </Button>
+            <Button onClick={() => setEditing(null)} disabled={saving}>
+              {t('adminApiKey.edit.cancel')}
             </Button>
           </Modal.Footer>
         </Modal>
