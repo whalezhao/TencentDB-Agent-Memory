@@ -24,6 +24,18 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    id: '2.0.4.4',
+    version: '2.0.4.4',
+    date: '2026-12-14',
+    title: { zh: 'API Key 可编辑名称与过期时间', en: 'Edit API key name and expiry' },
+    items: [
+      {
+        zh: '「全部 API Key」页的每把 Key 支持编辑：可修改名称与过期时间，清空过期时间表示永不过期；已吊销的 Key 不可编辑。',
+        en: 'Each key on the "All API Keys" page can now be edited: change its name or expiry date, or clear the date to make it never expire; revoked keys stay read-only.',
+      },
+    ],
+  },
+  {
     id: '2.0.4.3',
     version: '2.0.4.3',
     date: '2026-12-14',
