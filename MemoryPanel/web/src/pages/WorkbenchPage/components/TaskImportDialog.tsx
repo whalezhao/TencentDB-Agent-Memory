@@ -464,6 +464,7 @@ export default function TaskImportDialog(props: {
                 appearance="button"
                 matchButtonWidth
                 searchable
+                searchPlaceholder={t('common.search')}
                 value={workspaceId}
                 onChange={(v) => setWorkspaceId(v)}
                 disabled={!workspaces.length}

@@ -192,6 +192,8 @@ export default function AgentGrid({
                 <Select
                   value={ownerFilter}
                   onChange={setOwnerFilter}
+                  searchable
+                  searchPlaceholder={t('common.search')}
                   appearance="button"
                   options={[
                     { value: '', text: t('agentGrid.allOwners') },

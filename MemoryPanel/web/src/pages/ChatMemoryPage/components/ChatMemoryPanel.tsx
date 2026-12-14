@@ -107,6 +107,8 @@ export default function ChatMemoryPanel(
             <Select
               appearance="button"
               matchButtonWidth
+              searchable
+              searchPlaceholder={t('common.search')}
               value={agentFilter}
               onChange={setAgentFilter}
               disabled={ownedTeamAgents.length === 0}

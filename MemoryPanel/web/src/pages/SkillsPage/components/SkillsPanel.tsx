@@ -117,6 +117,8 @@ export default function SkillsPanel({
             <Select
               appearance="button"
               matchButtonWidth
+              searchable
+              searchPlaceholder={t('common.search')}
               value={selectedAgent}
               onChange={(value) => {
                 setSelectedAgent(value);

@@ -68,6 +68,8 @@ export default function AllocateAssetDialog(props: {
           <Form.Item label={t('allocAsset.agent')} required>
             <Select
               size="full"
+              searchable
+              searchPlaceholder={t('common.search')}
               value={agentId}
               onChange={setAgentId}
               placeholder={props.agents.length === 0 ? t('allocAsset.agent.placeholder.empty') : t('allocAsset.agent.placeholder.select')}

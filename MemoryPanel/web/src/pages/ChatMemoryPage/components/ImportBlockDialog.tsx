@@ -91,7 +91,8 @@ export function ImportBlockDialog({
           {agents.length === 0 ? (
             <Alert type="warning">{t('importBlock.agent.noAgent')}</Alert>
           ) : (
-            <Select size="full" value={scopeAgentId} onChange={setScopeAgentId}
+            <Select size="full" searchable searchPlaceholder={t('common.search')}
+              value={scopeAgentId} onChange={setScopeAgentId}
               options={agents.map((a) => ({ value: a.agent_id, text: `${a.name}（${a.agent_id}）` }))} />
           )}
         </Form.Item>

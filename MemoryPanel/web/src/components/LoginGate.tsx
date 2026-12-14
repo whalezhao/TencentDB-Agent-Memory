@@ -560,6 +560,8 @@ export default function LoginGate({
               <Select
                 appearance="button"
                 size="full"
+                searchable
+                searchPlaceholder={t('common.search')}
                 value={instanceId}
                 onChange={(value) => {
                   setInstanceId(value);

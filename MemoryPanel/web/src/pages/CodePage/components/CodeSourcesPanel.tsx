@@ -106,6 +106,8 @@ export default function CodeSourcesPanel() {
             <Select
               appearance="button"
               matchButtonWidth
+              searchable
+              searchPlaceholder={t('common.search')}
               value={agentFilter}
               onChange={setAgentFilter}
               disabled={teamAgents.length === 0}

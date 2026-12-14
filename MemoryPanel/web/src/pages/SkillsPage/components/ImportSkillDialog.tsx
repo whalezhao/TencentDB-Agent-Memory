@@ -1123,6 +1123,8 @@ export default function ImportSkillDialog(props: {
             ) : (
               <Select
                 size="full"
+                searchable
+                searchPlaceholder={t('common.search')}
                 value={selectedAgentId}
                 onChange={setSelectedAgentId}
                 placeholder={t('importSkill.agent.placeholder')}
