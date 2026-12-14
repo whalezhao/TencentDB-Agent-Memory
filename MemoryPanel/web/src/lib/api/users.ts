@@ -69,6 +69,10 @@ export interface UserKey {
   key_prefix?: string;
   /** 明文 key —— 仅创建响应里出现这一次，之后（list/get）内核不会再回传，安全设计如此 */
   key_value?: string;
+  /** 内核状态：revoked = 已软删除（行保留，不再参与认证） */
+  status?: 'active' | 'revoked';
+  /** 仅 admin 跨用户列表回填 */
+  username?: string | null;
   created_at?: string;
   expires_at?: string;
   revoked_at?: string;
@@ -78,6 +82,14 @@ export interface UserKey {
 export const userKeysApi = {
   /** 列出当前登录用户的全部 API Key（按内核分页拉全量） */
   list: () => dedupeInFlight('user-key/list', () => metaListAll<UserKey>('user-key/list', {})),
+
+  /**
+   * admin 专用：跨用户列出 API Key。
+   * 不传 user_id 拉全部用户；include_revoked 仅在 admin 调用时生效。
+   * 响应只含 key_prefix，不含明文 key。
+   */
+  adminList: (params: { user_id?: string; include_revoked?: boolean }) =>
+    metaListAll<UserKey>('user-key/list', { ...params }),
 
   /** 创建一把新 Key；返回值里的 key_value 明文只展示这一次，调用方需立即展示给用户 */
   create: (data: { name?: string; expires_at?: string; user_id?: string }) => metaPost<UserKey>('user-key/create', data),

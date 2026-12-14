@@ -137,6 +137,8 @@ export function ConsoleLayout() {
 
     for (const meta of Object.values(PAGE_META)) {
       if (userRole === 'reviewer' && meta.id === 'team_members') continue;
+      // 「全部 API Key」是管理员跨用户视图，普通用户看不到入口
+      if (meta.id === 'admin_api_keys' && userRole !== 'admin') continue;
       // 「可观测」仅 system_admin 可见，且需面板开关开启 + 内核已配置 CH
       if (meta.id === 'analytics') {
         if (userRole !== 'admin' || !analyticsVisible) continue;
