@@ -24,6 +24,30 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    id: '2.0.4.3',
+    version: '2.0.4.3',
+    date: '2026-12-14',
+    title: { zh: '管理员统一管理 API Key，下拉框支持搜索', en: 'Unified API key management for admins, searchable dropdowns' },
+    items: [
+      {
+        zh: '「组织与权限」新增「全部 API Key」页（仅管理员可见）：按成员查看每把 Key 的前缀、状态、创建与过期时间，可直接为成员代建 Key，或吊销某一把。',
+        en: 'A new "All API Keys" page under Organization (admins only): see each member\'s key prefix, status and dates, create a key on their behalf, or revoke one.',
+      },
+      {
+        zh: '吊销不再删除记录：Key 立即失效，但记录以「已吊销」保留，便于追溯和人工恢复；原有的自助 API Key 页行为不变。',
+        en: 'Revoking a key no longer deletes its record: it stops being accepted right away, while the record stays as revoked for auditing and manual recovery. The self-service API Key page is unchanged.',
+      },
+      {
+        zh: '新建 Key 的明文只在创建成功时显示一次，请当场复制；代建时有效期可以留空，表示永不过期。',
+        en: 'A new key\'s plaintext is shown only once, at creation — copy it right away. Leave the expiry empty to create a key that never expires.',
+      },
+      {
+        zh: '选项较多、来自服务端的下拉框（选择 Agent、团队成员、团队等）支持输入关键字过滤，长列表可用上下方向键选择。',
+        en: 'Dropdowns fed by the server (agents, team members, teams, and more) now accept keyword filtering, and long lists can be navigated with the arrow keys.',
+      },
+    ],
+  },
+  {
     id: '2.0.4.2',
     version: '2.0.4.2',
     date: '2026-12-11',
