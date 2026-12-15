@@ -1,0 +1,89 @@
+name: CI (internal/develop)
+
+# Build + test PRs that target the integration branch internal/develop.
+# pr-ci.yml only covers PRs targeting main and is intentionally left untouched.
+on:
+  pull_request:
+    branches: [internal/develop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-develop-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  component:
+    name: ${{ matrix.component }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: MemoryCore
+            lockfile: ""                # no committed package-lock.json
+            install: npm install
+            # `npm run build` also compiles helper scripts and currently fails on
+            # the missing scripts/seed-v2/tsconfig.json. build:plugin is the
+            # plugin build used by INTERNAL_DEVELOPMENT.md's verification list.
+            build: npm run build:plugin
+            test: npm test
+          - component: MemoryKnowledge
+            lockfile: MemoryKnowledge/package-lock.json
+            install: npm ci
+            build: npm run build
+            test: npm test
+          - component: MemoryPanel
+            lockfile: MemoryPanel/package-lock.json
+            install: npm ci
+            build: npm run build
+            test: npm test
+          - component: MemoryProxy
+            lockfile: MemoryProxy/package-lock.json
+            install: npm ci
+            build: npx tsc --noEmit       # no build script
+            test: npx vitest run --passWithNoTests   # no test files yet
+    defaults:
+      run:
+        working-directory: ${{ matrix.component }}
+    env:
+      # No test uses mongodb-memory-server; skip its ~100MB mongod postinstall
+      # download. Runtime use would still fetch the binary on demand.
+      MONGOMS_DISABLE_POSTINSTALL: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          # npm cache only for components with a committed lockfile
+          cache: ${{ matrix.lockfile != '' && 'npm' || '' }}
+          cache-dependency-path: ${{ matrix.lockfile }}
+
+      # MemoryProxy imports the @context-proxy/cost-guard package, which is
+      # injected at Docker build time and not vendored here. Declare its surface
+      # so typecheck covers the rest of the component instead of failing on the
+      # missing module (see INTERNAL_DEVELOPMENT.md).
+      - name: Stub Docker-injected cost-guard module
+        if: matrix.component == 'MemoryProxy'
+        run: |
+          mkdir -p packages/cost-guard/src
+          cat > packages/cost-guard/src/index.ts <<'EOF'
+          export declare function openKernelStsCosBackend(opts: any): any;
+          EOF
+
+      # npm 10, bundled with Node 22, crashes on MemoryCore's lockfile
+      # ("Cannot read properties of null (reading 'edgesOut')"); npm 11 does not.
+      - name: Use npm 11
+        run: npm install -g npm@11
+
+      - name: Install
+        run: ${{ matrix.install }}
+
+      - name: Build
+        run: ${{ matrix.build }}
+
+      - name: Test
+        run: ${{ matrix.test }}
