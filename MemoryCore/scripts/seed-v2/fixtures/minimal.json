@@ -1,0 +1,17 @@
+{
+  "sessions": [
+    {
+      "sessionKey": "seed-v2-demo",
+      "conversations": [
+        [
+          { "role": "user", "content": "你好，我叫小明。", "timestamp": "2025-01-01T10:00:00Z" },
+          { "role": "assistant", "content": "你好小明，很高兴认识你。", "timestamp": "2025-01-01T10:00:05Z" }
+        ],
+        [
+          { "role": "user", "content": "我最近在学做饭。", "timestamp": "2025-01-02T09:30:00Z" },
+          { "role": "assistant", "content": "做饭是个很棒的爱好，你想从哪道菜开始？", "timestamp": "2025-01-02T09:30:08Z" }
+        ]
+      ]
+    }
+  ]
+}
