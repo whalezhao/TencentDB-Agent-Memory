@@ -25,10 +25,7 @@ jobs:
           - component: MemoryCore
             lockfile: ""                # no committed package-lock.json
             install: npm install
-            # `npm run build` also compiles helper scripts and currently fails on
-            # the missing scripts/seed-v2/tsconfig.json. build:plugin is the
-            # plugin build used by INTERNAL_DEVELOPMENT.md's verification list.
-            build: npm run build:plugin
+            build: npm run build
             test: npm test
           - component: MemoryKnowledge
             lockfile: MemoryKnowledge/package-lock.json
