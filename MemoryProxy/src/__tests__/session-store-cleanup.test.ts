@@ -77,7 +77,7 @@ afterEach(() => {
 });
 
 describe("SessionStore initialized entry cleanup", () => {
-  it("evicts idle initialized entries and deletes identity + SQLite row", async () => {
+  it("evicts idle initialized entries from L1 but keeps their L2a row", async () => {
     const repo = getSessionRepo();
     const store = new SessionStore(TTL_MS, repo, undefined, IDLE_MS);
     const key = "claude-code:sess";
@@ -95,10 +95,10 @@ describe("SessionStore initialized entry cleanup", () => {
 
     expect(store.get(key)).toBeUndefined();
     expect(store.getBoundIdentity(key)).toBeUndefined();
-    expect(await repo.getBySessionId("sp1", "u1", "claude-code", "sess")).toBeNull();
+    expect(await repo.getBySessionId("sp1", "u1", "claude-code", "sess")).not.toBeNull();
     expect(
       (db.prepare("SELECT COUNT(*) AS c FROM sessions").get() as { c: number }).c,
-    ).toBe(0);
+    ).toBe(1);
   });
 
   it("keeps initialized entries that are still active", async () => {
@@ -161,7 +161,7 @@ describe("SessionStore initialized entry cleanup", () => {
     expect(await repo.getBySessionId("sp1", "u1", "claude-code", "sess")).toBeNull();
   });
 
-  it("hydrateFromDb seeds lastAccess from row updated_at", async () => {
+  it("hydrateFromDb seeds lastAccess from row updated_at and evicts stale L1 on cleanup", async () => {
     const repo = getSessionRepo();
     const key = "claude-code:sess";
     await repo.upsert("sp1", "u1", "claude-code", "sess", initializedState(key));
@@ -171,9 +171,11 @@ describe("SessionStore initialized entry cleanup", () => {
 
     const store = new SessionStore(TTL_MS, repo, undefined, IDLE_MS);
     expect(await store.hydrateFromDb()).toBe(1);
+    expect(store.getBoundIdentity(key)).toEqual(IDENTITY);
     expect(store.cleanup()).toBe(1);
     expect(store.get(key)).toBeUndefined();
-    expect(await repo.getBySessionId("sp1", "u1", "claude-code", "sess")).toBeNull();
+    expect(store.getBoundIdentity(key)).toBeUndefined();
+    expect(await repo.getBySessionId("sp1", "u1", "claude-code", "sess")).not.toBeNull();
   });
 
   it("wires periodic cleanup on the singleton session store", async () => {
@@ -191,6 +193,6 @@ describe("SessionStore initialized entry cleanup", () => {
 
     expect(spy).toHaveBeenCalled();
     expect(store.get(key)).toBeUndefined();
-    expect(await repo.getBySessionId("sp1", "u1", "claude-code", "sess")).toBeNull();
+    expect(await repo.getBySessionId("sp1", "u1", "claude-code", "sess")).not.toBeNull();
   });
 });

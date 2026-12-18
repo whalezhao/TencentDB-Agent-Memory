@@ -345,8 +345,11 @@ export class SessionStore {
 
   /**
    * Evicts expired pending entries and idle `initialized` entries from L1.
-   * Evicted entries drop their identity mapping and L2a row; L2b binding is
-   * kept so a returning session can rebuild from the kernel.
+   *
+   * Expired pending entries also drop their identity mapping and L2a row.
+   * Idle `initialized` entries only leave L1 + identities: initialized L1 is
+   * not authoritative (getOrRecover probes L2a on every turn), so the L2a row
+   * must be kept for a returning session. L2b binding is never touched here.
    *
    * `idleTtlMs` is orders of magnitude larger than any in-request get gap, so
    * only sessions idle across requests are reclaimed.
@@ -367,7 +370,7 @@ export class SessionStore {
       this.lastAccess.delete(keyId);
       const id = this.identities.get(keyId);
       this.identities.delete(keyId);
-      if (id) {
+      if (expiredPending && id) {
         try {
           this.repo?.deleteBySessionId(spaceOf(id), id.userId, id.agentSource, id.sessionId);
         } catch (err) {

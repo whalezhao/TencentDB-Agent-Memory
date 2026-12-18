@@ -291,8 +291,8 @@ export interface SessionInitConfig {
   defaultTaskId?: string;
   /**
    * L1 cache 中 `initialized` 会话的空闲回收窗口（毫秒）。
-   * 超过该时间未被访问的条目会被 SessionStore.cleanup() 回收并删除对应
-   * L2a sessions 行。默认 30 分钟。
+   * 超过该时间未被访问的条目会被 SessionStore.cleanup() 从 L1 与 identities
+   * 中回收；L2a sessions 行保留，返回会话时由 getOrRecover 重新 probe。默认 30 分钟。
    */
   idleTtlMs?: number;
   /**
