@@ -108,6 +108,51 @@ test('the one-click launchers wire a shared ClickHouse connection', (t) => {
   }
 });
 
+test('proxy config emits at most one top-level clickhouse block for every toggle combination', (t) => {
+  const knowledge = {
+    KNOWLEDGE_CLICKHOUSE_ENABLED: 'true',
+    KNOWLEDGE_CLICKHOUSE_URL: 'http://knowledge-clickhouse:8123',
+    KNOWLEDGE_CLICKHOUSE_DATABASE: 'knowledge_db',
+    KNOWLEDGE_CLICKHOUSE_USER: 'knowledge_user',
+    KNOWLEDGE_CLICKHOUSE_PASSWORD: 'knowledge-password',
+  };
+  const proxyConfig = (extra) => {
+    const proxy = launch(t, 'start-proxy.sh', extra);
+    return readFileSync(join(proxy.dir, 'config.yaml'), 'utf8');
+  };
+  const assertSingleBlock = (yaml, expected) => {
+    assert.equal(yaml.match(/^clickhouse:/gm)?.length ?? 0, 1);
+    const block = yaml.split('\nclickhouse:\n')[1];
+    for (const [key, value] of Object.entries(expected)) {
+      const line = block.split('\n').find((line) => line.startsWith('  ' + key + ': '));
+      assert.ok(line, key);
+      assert.equal(JSON.parse(line.slice(key.length + 4)), value, key);
+    }
+  };
+  const analyticsBlock = {
+    enabled: true,
+    url: settings.ANALYTICS_CLICKHOUSE_ENDPOINT,
+    database: settings.ANALYTICS_CLICKHOUSE_DATABASE,
+    user: settings.ANALYTICS_CLICKHOUSE_USERNAME,
+    password: settings.ANALYTICS_CLICKHOUSE_PASSWORD,
+  };
+
+  // 246 deployment: KNOWLEDGE_* and ANALYTICS_* both on → ANALYTICS_* wins, single block.
+  assertSingleBlock(proxyConfig({ ...knowledge, ...settings }), analyticsBlock);
+  // Only KNOWLEDGE on → fallback to KNOWLEDGE_*.
+  assertSingleBlock(proxyConfig(knowledge), {
+    enabled: true,
+    url: knowledge.KNOWLEDGE_CLICKHOUSE_URL,
+    database: knowledge.KNOWLEDGE_CLICKHOUSE_DATABASE,
+    user: knowledge.KNOWLEDGE_CLICKHOUSE_USER,
+    password: knowledge.KNOWLEDGE_CLICKHOUSE_PASSWORD,
+  });
+  // Only ANALYTICS on.
+  assertSingleBlock(proxyConfig(settings), analyticsBlock);
+  // Both off → no clickhouse block.
+  assert.doesNotMatch(proxyConfig({}), /^clickhouse:/m);
+});
+
 test('analytics remains optional and Knowledge can be disabled separately', (t) => {
   const proxy = launch(t, 'start-proxy.sh', {});
   assert.doesNotMatch(readFileSync(join(proxy.dir, 'config.yaml'), 'utf8'), /^clickhouse:/m);
