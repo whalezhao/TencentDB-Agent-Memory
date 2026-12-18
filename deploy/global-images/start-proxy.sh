@@ -120,7 +120,10 @@ skillRuntime:
     useConversationQuery: true
 "
 fi
-if [[ "$(truthy "${PROXY_CLICKHOUSE_ENABLED:-${KNOWLEDGE_CLICKHOUSE_ENABLED:-false}}")" == "true" ]]; then
+# ANALYTICS_CLICKHOUSE_ENABLED=true 时由文末 ANALYTICS_CLICKHOUSE_* 块输出 clickhouse，
+# 这里不再输出 PROXY_*/KNOWLEDGE_* 回退块，否则会出现两个顶层 clickhouse:（js-yaml 报 duplicated mapping key）。
+if [[ "${ANALYTICS_CLICKHOUSE_ENABLED:-false}" != "true" \
+  && "$(truthy "${PROXY_CLICKHOUSE_ENABLED:-${KNOWLEDGE_CLICKHOUSE_ENABLED:-false}}")" == "true" ]]; then
   EXTRA_SECTIONS+="clickhouse:
   enabled: true
   url: \"${PROXY_CLICKHOUSE_URL:-${KNOWLEDGE_CLICKHOUSE_URL:-http://tdai-clickhouse:8123}}\"
