@@ -18,6 +18,7 @@ import { createRateLimitHandlers } from "./routes/rate-limits.js";
 import { createModelAliasHandler } from "./routes/model-aliases.js";
 import { hasAnalyseMarker, hasCostGuardMarker } from "./routes/whitelist.js";
 import { tryActivateStorage, tryActivateRedis } from "./injection/index.js";
+import { configureSessionStore } from "./session/store.js";
 import { getEffectiveBackend } from "./storage/factory.js";
 import type { ProxyConfig } from "./types.js";
 import type { ConfigProvider } from "./config-runtime.js";
@@ -33,6 +34,7 @@ export function createApp(
   const getConfig: ConfigProvider = typeof source === "function" ? source : () => source;
   // Route registration and stateful infrastructure are intentionally pinned.
   const config = getConfig();
+  configureSessionStore({ idleTtlMs: config.sessionInit?.idleTtlMs });
 
   const accessKeysFile = process.env.TDAI_PROXY_ACCESS_KEYS_FILE?.trim();
   if (accessKeysFile) app.use("*", accessKeyMiddleware(accessKeysFile));

@@ -290,6 +290,12 @@ export interface SessionInitConfig {
    */
   defaultTaskId?: string;
   /**
+   * L1 cache 中 `initialized` 会话的空闲回收窗口（毫秒）。
+   * 超过该时间未被访问的条目会被 SessionStore.cleanup() 从 L1 与 identities
+   * 中回收；L2a sessions 行保留，返回会话时由 getOrRecover 重新 probe。默认 30 分钟。
+   */
+  idleTtlMs?: number;
+  /**
    * 跳过 asset_confirm 前置对话框，默认视为用户选了"是，关联团队资产"。
    * 开启后首轮直接进入 team → agent → task 选择流程（或 auto-select 级联）。
    * 默认 false（保持原有行为，弹 asset_confirm 对话框）。
@@ -1097,6 +1103,7 @@ export interface RawYamlConfig {
     injectAgentContext?: boolean;
     injectTaskContext?: boolean;
     defaultTaskId?: string;
+    idleTtlMs?: number;
     /** 一步到位: 预选 team/agent 都命中时, 跳过 asset_confirm 直接 initialized。 */
     skipAssetConfirm?: boolean;
     debugForceIdentity?: {

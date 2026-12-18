@@ -31,6 +31,10 @@ import { isDshRuntimeContextSnapshot } from "../common/user-query-extractor.js";
 import type { PresetIdentity } from "./preset.js";
 
 const DEFAULT_TTL_MS = 30 * 60 * 1000; // 30 minutes
+/** Idle window for L1 `initialized` entries before cleanup() evicts them. */
+export const DEFAULT_IDLE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+/** How often the singleton's periodic cleanup runs. */
+export const DEFAULT_CLEANUP_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 
 /**
  * Identity tuple used by every Repo call (SessionRepo / BindingRepo).
@@ -69,19 +73,55 @@ export class SessionStore {
   private states = new Map<string, SessionInitState>();
   /** keyId → identity map — populated via {@link bind} to keep repo/binding writes user-namespaced. */
   private identities = new Map<string, SessionIdentity>();
+  /** keyId → last L1 access time (kept out of persisted SessionInitState). */
+  private lastAccess = new Map<string, number>();
   private ttlMs: number;
+  private idleTtlMs: number;
   private repo?: SessionRepo;
   private bindingRepo?: BindingRepo;
   private recoveryInFlight = new Map<string, Promise<SessionInitState | undefined>>();
+  private cleanupTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
     ttlMs: number = DEFAULT_TTL_MS,
     repo?: SessionRepo,
     bindingRepo?: BindingRepo,
+    idleTtlMs: number = DEFAULT_IDLE_TTL_MS,
   ) {
     this.ttlMs = ttlMs;
     this.repo = repo;
     this.bindingRepo = bindingRepo;
+    this.idleTtlMs = idleTtlMs;
+  }
+
+  setIdleTtlMs(ms: number): void {
+    if (Number.isFinite(ms) && ms > 0) this.idleTtlMs = ms;
+  }
+
+  /** Start periodic cleanup; safe to call repeatedly. Timer is unref'd. */
+  startCleanupTimer(intervalMs: number = DEFAULT_CLEANUP_INTERVAL_MS): void {
+    if (this.cleanupTimer) return;
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) return;
+    this.cleanupTimer = setInterval(() => {
+      try {
+        this.cleanup();
+      } catch (err) {
+        console.warn(
+          `[session-store] cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }, intervalMs);
+    this.cleanupTimer.unref?.();
+  }
+
+  stopCleanupTimer(): void {
+    if (!this.cleanupTimer) return;
+    clearInterval(this.cleanupTimer);
+    this.cleanupTimer = null;
+  }
+
+  private touch(keyId: string, at: number = Date.now()): void {
+    this.lastAccess.set(keyId, at);
   }
 
   /** Attach BindingRepo late (called after Redis / storage activation). */
@@ -156,11 +196,14 @@ export class SessionStore {
 
     if (state.status !== "initialized" && Date.now() - state.startedAt > this.ttlMs) {
       this.states.delete(keyId);
+      this.lastAccess.delete(keyId);
       const id = this.identities.get(keyId);
+      this.identities.delete(keyId);
       if (id) this.repo?.deleteBySessionId(spaceOf(id), id.userId, id.agentSource, id.sessionId);
       return undefined;
     }
 
+    this.touch(keyId);
     return state;
   }
 
@@ -224,6 +267,7 @@ export class SessionStore {
       }
     }
     this.states.set(keyId, state);
+    this.touch(keyId);
     if (!id) {
       // No identity bound → this keyId is L1-only (anonymous session, tests
       // that bypass bind, etc.). Skip repo/binding persistence rather than
@@ -285,7 +329,9 @@ export class SessionStore {
 
   delete(keyId: string): void {
     this.states.delete(keyId);
+    this.lastAccess.delete(keyId);
     const id = this.identities.get(keyId);
+    this.identities.delete(keyId);
     if (!id) return;
     this.repo?.deleteBySessionId(spaceOf(id), id.userId, id.agentSource, id.sessionId);
     void this.bindingRepo
@@ -297,15 +343,60 @@ export class SessionStore {
     return this.get(keyId)?.status ?? "uninitialized";
   }
 
-  cleanup(): void {
+  /**
+   * Evicts expired pending entries and idle `initialized` entries from L1.
+   *
+   * Expired pending entries also drop their identity mapping and L2a row.
+   * Idle `initialized` entries only leave L1 + identities: initialized L1 is
+   * not authoritative (getOrRecover probes L2a on every turn), so the L2a row
+   * must be kept for a returning session. L2b binding is never touched here.
+   *
+   * `idleTtlMs` is orders of magnitude larger than any in-request get gap, so
+   * only sessions idle across requests are reclaimed.
+   */
+  cleanup(): number {
     const now = Date.now();
+    let evicted = 0;
     for (const [keyId, state] of this.states) {
-      if (state.status !== "initialized" && now - state.startedAt > this.ttlMs) {
-        this.states.delete(keyId);
-        const id = this.identities.get(keyId);
-        if (id) this.repo?.deleteBySessionId(spaceOf(id), id.userId, id.agentSource, id.sessionId);
+      // Don't race an in-flight L2b rebuild.
+      if (this.recoveryInFlight.has(keyId)) continue;
+      const expiredPending =
+        state.status !== "initialized" && now - state.startedAt > this.ttlMs;
+      const idleInitialized =
+        state.status === "initialized" &&
+        now - (this.lastAccess.get(keyId) ?? state.startedAt) > this.idleTtlMs;
+      if (!expiredPending && !idleInitialized) continue;
+      this.states.delete(keyId);
+      this.lastAccess.delete(keyId);
+      const id = this.identities.get(keyId);
+      this.identities.delete(keyId);
+      if (expiredPending && id) {
+        try {
+          this.repo?.deleteBySessionId(spaceOf(id), id.userId, id.agentSource, id.sessionId);
+        } catch (err) {
+          console.warn(
+            `[session-store] deleteBySessionId failed for ${keyId}: ` +
+              (err instanceof Error ? err.message : String(err)),
+          );
+        }
       }
+      evicted++;
     }
+    // Orphan pending rows from crashed nodes never enter L1; prune by updated_at.
+    let pruned = 0;
+    try {
+      pruned = this.repo?.pruneStale?.(now - this.ttlMs) ?? 0;
+    } catch (err) {
+      console.warn(
+        `[session-store] pruneStale failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (evicted > 0 || pruned > 0) {
+      console.log(
+        `[session-store] cleanup evicted=${evicted} prunedRows=${pruned}`,
+      );
+    }
+    return evicted;
   }
 
   async hydrateFromDb(): Promise<number> {
@@ -321,6 +412,7 @@ export class SessionStore {
         const keyId = `${row.agentSource}:${row.sessionId}`;
         if (!this.states.has(keyId)) {
           this.states.set(keyId, row.state);
+          this.touch(keyId, row.updatedAt ?? Date.now());
           this.identities.set(keyId, {
             userId: row.userId,
             agentSource: row.agentSource,
@@ -385,6 +477,8 @@ export class SessionStore {
     // 多节点无状态设计：L1 仅作为 L2a miss 时的降级 fallback（COS 抖动），
     // 不作为权威源。session-reset 可能在任意 pod 执行，L1 initialized 不可信。
     const l1 = this.get(keyId);
+    // get() 丢弃过期 pending 时会清掉 identities，这里补回本轮身份。
+    this.identities.set(keyId, identity);
     // 不对 initialized 做 L1 短路 —— 一律走 L2a 拿权威状态。
 
     // Step 2: L2a SessionRepo (Redis / SQLite / ProxyStorage) — full SessionInitState.
@@ -534,6 +628,7 @@ export class SessionStore {
 
     // Promote back to L1 so subsequent turns don't hit the repo at all.
     this.states.set(keyId, row);
+    this.touch(keyId);
     console.log(
       `[session-recover] ${keyId} L2a hit status=${row.status} (agent=${row.sessionInfo?.agent_id ?? "-"}, task=${row.sessionInfo?.task_id ?? "-"})`,
     );
@@ -675,6 +770,7 @@ export class SessionStore {
 
     // Step 4.5: write back to L1 + L2a
     this.states.set(keyId, rebuilt);
+    this.touch(keyId);
     // await write-through 与 SessionStore.set 保持一致契约（见其头注释）：
     // 让恢复出的 rebuilt 状态在返回前已落 L2a，避免同 session 后续轮次
     // 若又打到别的 pod 时再走一次 rebuildFromBinding 的开销。
@@ -831,6 +927,19 @@ export class SessionStore {
 
 /** Global singleton (reset on process restart). */
 let _store: SessionStore | null = null;
+let _defaultIdleTtlMs = DEFAULT_IDLE_TTL_MS;
+
+/** Apply config to existing/future singleton stores (called at startup). */
+export function configureSessionStore(options: { idleTtlMs?: number }): void {
+  if (
+    typeof options.idleTtlMs === "number" &&
+    Number.isFinite(options.idleTtlMs) &&
+    options.idleTtlMs > 0
+  ) {
+    _defaultIdleTtlMs = options.idleTtlMs;
+    _store?.setIdleTtlMs(options.idleTtlMs);
+  }
+}
 
 export function getSessionStore(): SessionStore {
   if (!_store) {
@@ -843,7 +952,8 @@ export function getSessionStore(): SessionStore {
         err instanceof Error ? err.message : String(err),
       );
     }
-    _store = new SessionStore(DEFAULT_TTL_MS, repo);
+    _store = new SessionStore(DEFAULT_TTL_MS, repo, undefined, _defaultIdleTtlMs);
+    _store.startCleanupTimer();
     void _store.hydrateFromDb();
   }
   return _store;
@@ -851,5 +961,7 @@ export function getSessionStore(): SessionStore {
 
 /** Reset the singleton — tests only. */
 export function __resetSessionStoreForTests(): void {
+  _store?.stopCleanupTimer();
   _store = null;
+  _defaultIdleTtlMs = DEFAULT_IDLE_TTL_MS;
 }
