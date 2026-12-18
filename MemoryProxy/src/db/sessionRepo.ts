@@ -156,6 +156,8 @@ export interface HydratedSessionRow {
   agentSource: string;
   sessionId: string;
   state: SessionInitState;
+  /** Row's last-updated timestamp; used as initial L1 lastAccess. */
+  updatedAt?: number;
 }
 
 export interface SessionRepo {
@@ -189,6 +191,8 @@ export interface SessionRepo {
     sessionId: string,
   ): void;
   loadAllInitialized(): Promise<HydratedSessionRow[]>;
+  /** Optional: delete non-initialized rows untouched since `cutoffMs`. */
+  pruneStale?(cutoffMs: number): number;
 }
 
 class SqliteSessionRepo implements SessionRepo {
@@ -262,11 +266,26 @@ class SqliteSessionRepo implements SessionRepo {
         if (!s) continue;
         const parsed = parseSessionRowId(r.session_id);
         if (!parsed) continue;
-        out.push({ ...parsed, state: s });
+        out.push({ ...parsed, state: s, updatedAt: r.updated_at });
       }
       return out;
     } catch {
       return [];
+    }
+  }
+
+  pruneStale(cutoffMs: number): number {
+    try {
+      const info = this.db
+        .prepare("DELETE FROM sessions WHERE status != 'initialized' AND updated_at < ?")
+        .run(cutoffMs);
+      return info.changes;
+    } catch (err) {
+      console.warn(
+        "[session-db] pruneStale failed:",
+        err instanceof Error ? err.message : String(err),
+      );
+      return 0;
     }
   }
 }

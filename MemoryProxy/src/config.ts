@@ -143,6 +143,7 @@ export const DEFAULT_CONFIG: ProxyConfig = {
     injectAgentContext: true,
     injectTaskContext: true,
     defaultTaskId: "default",
+    idleTtlMs: 30 * 60 * 1000,
     skipAssetConfirm: false,
     headerAutoSelect: {
       enabled: true,
@@ -551,6 +552,11 @@ export function buildConfig(
     defaultTaskId: typeof yaml.sessionInit?.defaultTaskId === "string"
       ? (yaml.sessionInit.defaultTaskId.trim() || undefined)   // empty string → disabled
       : DEFAULT_CONFIG.sessionInit.defaultTaskId,
+    idleTtlMs: typeof yaml.sessionInit?.idleTtlMs === "number" &&
+      Number.isFinite(yaml.sessionInit.idleTtlMs) &&
+      yaml.sessionInit.idleTtlMs > 0
+      ? yaml.sessionInit.idleTtlMs
+      : DEFAULT_CONFIG.sessionInit.idleTtlMs,
     skipAssetConfirm: yaml.sessionInit?.skipAssetConfirm ?? DEFAULT_CONFIG.sessionInit.skipAssetConfirm,
     headerAutoSelect: {
       enabled: yaml.sessionInit?.headerAutoSelect?.enabled ?? DEFAULT_CONFIG.sessionInit.headerAutoSelect!.enabled,
