@@ -118,9 +118,41 @@ export class SessionStore {
     return this.identities.get(keyId);
   }
 
+  /**
+   * L1 is keyed by `${agentSource}:${sessionKey}` only, while L2a/L2b are
+   * namespaced by (spaceId, userId, agentSource, sessionId). Two identities
+   * can therefore collide on the same key. Treat a cached state as a miss
+   * when any present identity field disagrees; legacy/minimal states without
+   * those fields remain readable. Never delete on mismatch — the entry may
+   * belong to the other identity.
+   */
+  private isIdentityCompatible(
+    state: SessionInitState,
+    identity: SessionIdentity,
+  ): boolean {
+    if (identity.userId) {
+      for (const stored of [state.userId, state.sessionInfo?.user_id]) {
+        if (stored && stored !== identity.userId) return false;
+      }
+    }
+    const storedSpace = state.sessionInfo?.space_id;
+    if (storedSpace) {
+      const normalizedStored = storedSpace === "_default" ? "" : storedSpace;
+      const currentSpace =
+        identity.spaceId && identity.spaceId !== "_default" ? identity.spaceId : "";
+      if (normalizedStored !== currentSpace) return false;
+    }
+    return true;
+  }
+
   get(keyId: string): SessionInitState | undefined {
     const state = this.states.get(keyId);
     if (!state) return undefined;
+
+    const identity = this.identities.get(keyId);
+    if (identity && !this.isIdentityCompatible(state, identity)) {
+      return undefined;
+    }
 
     if (state.status !== "initialized" && Date.now() - state.startedAt > this.ttlMs) {
       this.states.delete(keyId);
@@ -181,8 +213,9 @@ export class SessionStore {
     // 请求被透传给 LLM 产生幻觉响应。
     // 保守做法：只在新 state 未显式声明这俩字段（值为 undefined）时,从旧 state
     // 继承一次。显式传 false / 具体值的 caller 不会被覆盖。
+    const id = this.identities.get(keyId);
     const prev = this.states.get(keyId);
-    if (prev) {
+    if (prev && (!id || this.isIdentityCompatible(prev, id))) {
       if (state.resetFlow === undefined && prev.resetFlow !== undefined) {
         state = { ...state, resetFlow: prev.resetFlow };
       }
@@ -191,7 +224,6 @@ export class SessionStore {
       }
     }
     this.states.set(keyId, state);
-    const id = this.identities.get(keyId);
     if (!id) {
       // No identity bound → this keyId is L1-only (anonymous session, tests
       // that bypass bind, etc.). Skip repo/binding persistence rather than
@@ -381,8 +413,8 @@ export class SessionStore {
     // initialized 写），最终 `tryHistoryScan` 无条件 bypass —— 反而更糟。
     // 这里回退到 L1 是 "宁可用略旧但可用的状态" 的 graceful degradation。
     //
-    // zombie / user-mismatch 已在 `this.get()` 与 `probeL2a` 内部各自 invalidate，
-    // 走到这里的 l1 一定是 fresh + user 匹配的。
+    // zombie 已在 `this.get()` 内部清理；identity mismatch 由 `get()` 视为 miss
+    // （不删除），走到这里的 l1 一定是 fresh + 身份匹配的。
     if (l1) {
       console.log(`[cache] session=${keyId} L1 fallback (L2a miss, status=${l1.status})`);
       return this.tagRecoverySource(l1, "l1");
@@ -439,8 +471,8 @@ export class SessionStore {
    *
    * Returns undefined (caller should fall through to L2b) when:
    *   - the repo has no row for this key,
-   *   - the stored userId disagrees with the current caller (cached identity
-   *     no longer applies — same policy as L2b invalidation; row is dropped),
+   *   - the stored identity (userId / spaceId) disagrees with the current
+   *     caller (ignored, not deleted — the row may belong to another identity),
    *   - the row is a stale pending state past ttl (zombie session from a
    *     crashed node),
    *   - the underlying storage errored (degrade silently, same as elsewhere).
@@ -493,16 +525,10 @@ export class SessionStore {
       return undefined;
     }
 
-    const storedUserId = row.userId ?? row.sessionInfo?.user_id;
-    if (storedUserId && identity.userId && storedUserId !== identity.userId) {
+    if (!this.isIdentityCompatible(row, identity)) {
       console.log(
-        `[session-recover] ${keyId} L2a user mismatch (stored=${storedUserId}, current=${identity.userId}), invalidating`,
+        `[session-recover] ${keyId} L2a identity mismatch (stored=${row.userId ?? row.sessionInfo?.user_id ?? "-"}, current=${identity.userId}), ignoring`,
       );
-      try {
-        this.repo!.deleteBySessionId(spaceOf(identity), identity.userId, identity.agentSource, identity.sessionId);
-      } catch {
-        /* best-effort */
-      }
       return undefined;
     }
 
@@ -535,10 +561,11 @@ export class SessionStore {
     binding: SessionBinding,
     ctx: RecoveryContext,
   ): Promise<SessionInitState | undefined> {
-    // Step 4.1: user mismatch → invalidate binding
+    // Step 4.1: user mismatch → ignore binding (never delete another identity's L2b)
     if (binding.userId && identity.userId && binding.userId !== identity.userId) {
-      console.log(`[session-recover] ${keyId} user mismatch (bound=${binding.userId}, current=${identity.userId}), invalidating`);
-      await this.bindingRepo?.deleteBinding(spaceOf(identity), identity.sessionId);
+      console.log(`[session-recover] ${keyId} user mismatch (bound=${binding.userId}, current=${identity.userId}), ignoring binding`);
+      // Do not delete: the binding belongs to the other identity (L2b is keyed
+      // by spaceId+sessionId only); deleting it would destroy their wake-up.
       return undefined;
     }
 
