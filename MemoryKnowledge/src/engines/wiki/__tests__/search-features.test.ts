@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -278,6 +278,126 @@ describe("search feature integration", () => {
     releaseChat('```json\n{"entities":[],"relations":[]}\n```');
     await backfillPromise;
     expect(mgr.isOperationBusy("w")).toBe(false);
+  });
+
+  it("backfill → modify one source → ingest keeps a single mention row", async () => {
+    const root = mkdtempSync(join(tmpdir(), "wiki-mention-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "wiki-mention-data-"));
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    const concepts = join(root, "wiki", "concepts");
+    const sources = join(root, "raw", "sources");
+    mkdirSync(concepts, { recursive: true });
+    mkdirSync(sources, { recursive: true });
+    writeFileSync(join(sources, "a.md"), "## Alpha\nAlpha uses SharedWidget.");
+    writeFileSync(join(sources, "b.md"), "## Beta\nBeta uses SharedWidget.");
+    writeFileSync(
+      join(concepts, "alpha.md"),
+      buildPage({ type: "concept", title: "Alpha", sources: ["a.md"] }, "Alpha uses SharedWidget."),
+    );
+    writeFileSync(
+      join(concepts, "beta.md"),
+      buildPage({ type: "concept", title: "Beta", sources: ["b.md"] }, "Beta uses SharedWidget."),
+    );
+    const mgr = createWikiSourceManager(dataDir);
+    mgr.register({ name: "w", path: root });
+    await mgr.reindex("w");
+
+    // Prime source states for both sources with an initial ingest.
+    const primeLlm = {
+      chat: vi.fn(async (params: { prompt?: string; label?: string }) => {
+        if (params.label?.startsWith("analysis:")) {
+          return '```json\n{"entities":[{"name":"SharedWidget","type":"component"}],"relations":[]}\n```';
+        }
+        const prompt = params.prompt ?? "";
+        const path = prompt.includes("b.md") ? "wiki/concepts/gen-b.md" : "wiki/concepts/gen-a.md";
+        return [
+          `<<<FILE path="${path}">>>`,
+          "---",
+          "type: concept",
+          "title: Generated",
+          "sources: [a.md, b.md]",
+          "---",
+          "",
+          "Generated page.",
+          "<<<END>>>",
+        ].join("\n");
+      }),
+    } as never;
+    await mgr.ingest("w", llm, { llm: primeLlm, embedding: null });
+
+    const analysis =
+      '```json\n{"entities":[{"name":"SharedWidget","type":"component"}],"relations":[{"source":"Alpha","target":"SharedWidget","label":"uses","kind":"uses"}]}\n```';
+    await mgr.backfillEntityGraph("w", llm, {
+      llm: { chat: vi.fn(async () => analysis) } as never,
+    });
+    const mentionRows = () =>
+      readEntityEdges(getReadDb("w", root)).filter(
+        (e) => e.kind === "mention" && e.source_id === "concepts/beta",
+      );
+    expect(mentionRows().length).toBeGreaterThanOrEqual(1);
+    expect(mentionRows().every((e) => e.source_file === "b.md")).toBe(true);
+
+    // Modify only source a.md; source b.md stays unchanged and is skipped.
+    writeFileSync(join(sources, "a.md"), `${analysis}\nAlpha updated uses SharedWidget.`);
+    const ingestLlm = {
+      chat: vi.fn(async (params: { label?: string }) => {
+        if (params.label?.startsWith("analysis:")) {
+          return '```json\n{"entities":[{"name":"SharedWidget","type":"component"}],"relations":[{"source":"Alpha","target":"SharedWidget","label":"uses","kind":"uses"}]}\n```';
+        }
+        if (params.label?.startsWith("generate:")) {
+          return [
+            '<<<FILE path="wiki/concepts/delta.md">>>',
+            "---",
+            "type: concept",
+            "title: Delta",
+            "sources: [a.md]",
+            "---",
+            "",
+            "Delta uses SharedWidget.",
+            "<<<END>>>",
+          ].join("\n");
+        }
+        return "";
+      }),
+    } as never;
+    await mgr.ingest("w", llm, { llm: ingestLlm, embedding: null });
+
+    // The mention was re-attributed to source a.md without duplicating the pair.
+    const rows = mentionRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].source_file).toBe("a.md");
+  });
+
+  it("prunes deleted-source entity edges even when every pending backfill source fails", async () => {
+    const { root, dataDir, mgr } = setup();
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    writeFileSync(join(root, "raw", "sources", "other.md"), "## Other\nOther uses SharedWidget.");
+    await mgr.reindex("w");
+    const analysis =
+      '```json\n{"entities":[{"name":"SharedWidget","type":"component"}],"relations":[{"source":"Alpha","target":"SharedWidget","label":"uses","kind":"uses"}]}\n```';
+    await mgr.backfillEntityGraph("w", llm, {
+      llm: { chat: vi.fn(async () => analysis) } as never,
+    });
+    expect(readEntityEdges(getReadDb("w", root)).some((e) => e.source_file === "other.md")).toBe(true);
+
+    unlinkSync(join(root, "raw", "sources", "other.md"));
+    const result = await mgr.backfillEntityGraph("w", llm, {
+      force: true,
+      llm: { chat: vi.fn(async () => { throw new Error("llm down"); }) } as never,
+    });
+    expect(result.failedSources.length).toBeGreaterThan(0);
+    expect(result.processedSources).toBe(0);
+    const edges = readEntityEdges(getReadDb("w", root));
+    expect(edges.some((e) => e.source_file === "other.md")).toBe(false);
+    expect(edges.some((e) => e.source_file === "spec.md")).toBe(true);
   });
 });
 

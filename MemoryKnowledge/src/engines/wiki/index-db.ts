@@ -692,6 +692,20 @@ export function writeChunkVectors(db: Database.Database, rows: ChunkVectorRow[])
 
 /** 写类型化实体边（调用前 prune 已清旧源）。 */
 export function writeEntityEdges(db: Database.Database, rows: EntityEdgeRow[]): void {
+  // Mention edges are keyed by (page_id, entity_id) semantically; the table PK
+  // also includes source_chunk, so a re-attributed mention from another chunk
+  // would otherwise accumulate duplicate weighted edges.
+  const delMention = db.prepare(
+    `DELETE FROM entity_edge WHERE kind = 'mention' AND source_id = ? AND target_id = ?`,
+  );
+  const mentionPairs = new Set<string>();
+  for (const r of rows) {
+    if (r.kind !== "mention") continue;
+    const key = `${r.source_id}\u0000${r.target_id}`;
+    if (mentionPairs.has(key)) continue;
+    mentionPairs.add(key);
+    delMention.run(r.source_id, r.target_id);
+  }
   const stmt = db.prepare(
     `INSERT OR REPLACE INTO entity_edge(source_id, target_id, label, kind, source_file, source_chunk, weight)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,

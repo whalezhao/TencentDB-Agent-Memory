@@ -105,8 +105,18 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
       return c.json(wrapError(400, "wiki has no source files, upload before ingest"), 400);
     }
 
-    const isBusy = (wikiMgr as { isOperationBusy?: (name: string) => boolean }).isOperationBusy;
-    if (typeof isBusy === "function" && isBusy.call(wikiMgr, wikiId)) {
+    const mgr = wikiMgr as {
+      isOperationBusy?: (name: string) => boolean;
+      getActiveOperation?: (name: string) => "ingest" | "backfill" | null;
+    };
+    const activeOp = typeof mgr.getActiveOperation === "function" ? mgr.getActiveOperation(wikiId) : undefined;
+    const isBusy =
+      activeOp !== undefined && activeOp !== null
+        ? true
+        : typeof mgr.isOperationBusy === "function" && mgr.isOperationBusy(wikiId);
+    // A backfill lock can never be replaced by an ingest; an ingest lock is
+    // handled by the serial wiki queue (reject vs replace).
+    if (isBusy && !(onBusy === "replace" && activeOp !== "backfill")) {
       return c.json({ code: 409, message: "busy", data: { status: row.status, step: null } }, 409);
     }
 
@@ -786,7 +796,14 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
       return c.json(wrapOk(result));
     } catch (err) {
       if ((err as { name?: string } | null)?.name === "WikiOperationBusyError") {
-        return c.json(wrapError(409, "backfill already in progress for this wiki"), 409);
+        const active = (err as { activeOperation?: "ingest" | "backfill" }).activeOperation;
+        const message =
+          active === "ingest"
+            ? "cannot backfill entities while an ingest is in progress for this wiki"
+            : active === "backfill"
+              ? "backfill already in progress for this wiki"
+              : "another wiki operation is already in progress for this wiki";
+        return c.json(wrapError(409, message), 409);
       }
       return c.json(wrapError(500, String(err)), 500);
     }

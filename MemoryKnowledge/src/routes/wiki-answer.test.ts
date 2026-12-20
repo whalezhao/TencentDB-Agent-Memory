@@ -197,7 +197,7 @@ describe("POST /v3/wiki/answer", () => {
     expect(clamped.status).toBe(200);
     expect(backfill).toHaveBeenCalledWith("wiki-1", expect.anything(), expect.objectContaining({ timeoutMs: 600_000 }));
 
-    const busyErr = Object.assign(new Error("busy"), { name: "WikiOperationBusyError" });
+    const busyErr = Object.assign(new Error("busy"), { name: "WikiOperationBusyError", activeOperation: "ingest" });
     const busyApp = createWikiRoutes({
       wikiService: { getById: () => ({ status: "ready" }) } as never,
       wikiMgr: { backfillEntityGraph: vi.fn(async () => { throw busyErr; }) } as never,
@@ -206,5 +206,42 @@ describe("POST /v3/wiki/answer", () => {
     });
     const busy = await post(busyApp, "/backfill-entities", { wiki_id: "wiki-1" });
     expect(busy.status).toBe(409);
+    const body = (await busy.json()) as { message?: string };
+    expect(body.message).toContain("ingest");
+  });
+
+  it("allows on_busy=replace while ingest is active but rejects during backfill", async () => {
+    const ingest = vi.fn(() => ({
+      kind: "queued" as const,
+      row: { wiki_id: "wiki-1", status: "building" },
+    }));
+    const service = {
+      getById: () => ({ status: "ready", team_id: "team-1" }),
+      rawLs: () => [{ name: "a.md" }],
+      ingest,
+    };
+    const appWith = (active: "ingest" | "backfill") =>
+      createWikiRoutes({
+        wikiService: service as never,
+        wikiMgr: {
+          getActiveOperation: () => active,
+          isOperationBusy: () => true,
+          backfillEntityGraph: vi.fn(),
+        } as never,
+        publicBaseUrl: "",
+        resolveLlm: () => llm(),
+      });
+
+    const replaced = await post(appWith("ingest"), "/ingest", { wiki_id: "wiki-1", on_busy: "replace" });
+    expect(replaced.status).toBe(202);
+    expect(ingest).toHaveBeenCalledWith("svc-1", "team-1", "wiki-1", undefined, { onBusy: "replace" });
+
+    ingest.mockClear();
+    const blocked = await post(appWith("backfill"), "/ingest", { wiki_id: "wiki-1", on_busy: "replace" });
+    expect(blocked.status).toBe(409);
+    expect(ingest).not.toHaveBeenCalled();
+
+    const rejected = await post(appWith("ingest"), "/ingest", { wiki_id: "wiki-1" });
+    expect(rejected.status).toBe(409);
   });
 });

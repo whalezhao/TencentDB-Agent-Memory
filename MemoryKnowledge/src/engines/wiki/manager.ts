@@ -279,6 +279,8 @@ export interface WikiSourceManager {
   ): Promise<BackfillEntityResult>;
   /** True when an ingest or entity backfill is running for this wiki. */
   isOperationBusy(name: string): boolean;
+  /** Which operation currently holds the per-wiki lock, or null when idle. */
+  getActiveOperation(name: string): "ingest" | "backfill" | null;
 }
 
 export class WikiOperationBusyError extends Error {
@@ -2350,12 +2352,12 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const newEdges = buildEntityGraphEdges(pages, allExtractions).filter(
       (e) => okSet.has(e.source_file) || (e.kind === "mention" && sourceSet.has(e.source_file)),
     );
-    if (newEdges.length > 0 || succeeded.length > 0) {
-      withWriteDb(state.path, (db) => {
-        prune(db, okSet);
-        writeEntityEdges(db, newEdges);
-      });
-    }
+    // Always prune, even when every pending source failed: deleted sources'
+    // stale edges must go, while failed sources stay in sourceSet and keep their rows.
+    withWriteDb(state.path, (db) => {
+      prune(db, okSet);
+      if (newEdges.length > 0) writeEntityEdges(db, newEdges);
+    });
     invalidateReadModel(name);
     result.processedSources = succeeded.length;
     result.edgesWritten = newEdges.length;
@@ -2453,7 +2455,9 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
   }
 
   return {
-    register, sync, init, ingest, isOperationBusy: (name) => activeOperations.has(name),
+    register, sync, init, ingest,
+    isOperationBusy: (name) => activeOperations.has(name),
+    getActiveOperation: (name) => activeOperations.get(name) ?? null,
     reindex: reindexInternal,
     ensureEvidence,
     get: (name) => sources.get(name),
