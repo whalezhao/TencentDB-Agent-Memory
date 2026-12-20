@@ -17,6 +17,7 @@ import type { WikiService, CodeGraphService } from "../store/index.js";
 import type { CodeGraphInstancePool } from "../module.js";
 import type { WikiSourceManager } from "../engines/wiki/index.js";
 import { embeddingFromLlmConfig } from "../engines/wiki/embedding.js";
+import { generateAnswer } from "../engines/wiki/answer.js";
 import type { LlmConfig } from "../config.js";
 import { executeTool as executeCodeTool } from "../engines/code/index.js";
 import { wrapOk, wrapError, isValidIdSegment } from "../api-helpers.js";
@@ -49,7 +50,7 @@ interface HttpToolDef {
   params: Record<string, HttpToolParam>;
 }
 
-/** Wiki tools (7) — read-only query tools for LLM agents. */
+/** Wiki tools (8) — read-only query tools for LLM agents. */
 const WIKI_TOOLS: HttpToolDef[] = [
   {
     name: "get_info",
@@ -63,6 +64,16 @@ const WIKI_TOOLS: HttpToolDef[] = [
     params: {
       query: { type: "string", required: true, description: "搜索关键词" },
       limit: { type: "integer", required: false, default: 20, description: "返回结果数上限" },
+    },
+  },
+  {
+    name: "answer",
+    description:
+      "基于 wiki 检索证据生成带引用的中文回答（[1] 对应 citations 数组，含 source_file/start_line/end_line/quote）。无证据时返回 insufficient_evidence=true，不编造答案。",
+    params: {
+      question: { type: "string", required: true, description: "问题（中文自然语言）" },
+      max_evidence: { type: "integer", required: false, default: 8, description: "最多引用证据条数（1..20）" },
+      hop: { type: "integer", required: false, description: "图谱扩展跳数 0..5" },
     },
   },
   {
@@ -330,9 +341,63 @@ async function executeWikiTool(
         return Response.json(wrapOk({ results: [], links: [], count: 0 }));
       }
       const limit = typeof params.limit === "number" ? params.limit : 20;
-      const embedding = embeddingFromLlmConfig(resolveLlm?.(serviceId));
-      const response = await wikiMgr.search(wiki_id, query, limit, { embedding });
+      const llm = resolveLlm?.(serviceId);
+      const embedding = embeddingFromLlmConfig(llm);
+      const response = await wikiMgr.search(wiki_id, query, limit, { embedding, llm });
       return Response.json(wrapOk(response));
+    }
+    case "answer": {
+      const question =
+        typeof params.question === "string" && params.question.trim()
+          ? params.question.trim()
+          : typeof params.query === "string" && params.query.trim()
+            ? params.query.trim()
+            : "";
+      if (!question) {
+        return Response.json(wrapError(400, "question is required"), { status: 400 });
+      }
+      const llm = resolveLlm?.(serviceId);
+      const started = performance.now();
+      if (row.status !== "ready") {
+        return Response.json(
+          wrapOk({
+            answer: "",
+            citations: [],
+            evidence: [],
+            insufficient_evidence: true,
+            degraded: true,
+            degraded_reason: "wiki_not_ready",
+            cited_indices: [],
+            timings: { searchMs: 0, answerMs: 0, totalMs: performance.now() - started },
+          }),
+        );
+      }
+      const rawMax = params.max_evidence ?? params.maxEvidence;
+      let maxEvidence = typeof rawMax === "number" ? Math.floor(rawMax) : (llm?.answerMaxEvidence ?? 8);
+      if (maxEvidence < 1 || maxEvidence > 20) maxEvidence = 8;
+      const hop = typeof params.hop === "number" && Number.isInteger(params.hop) && params.hop >= 0 && params.hop <= 5 ? params.hop : undefined;
+      const embedding = embeddingFromLlmConfig(llm);
+      const searchStarted = performance.now();
+      const searchResponse = await wikiMgr.search(wiki_id, question, Math.max(maxEvidence, 8), {
+        hop,
+        embedding,
+        llm,
+      });
+      const searchMs = performance.now() - searchStarted;
+      const answerStarted = performance.now();
+      const answer = await generateAnswer({
+        question,
+        results: searchResponse.results,
+        llm,
+        maxEvidence,
+        timeoutMs: llm?.answerTimeoutMs,
+      });
+      return Response.json(
+        wrapOk({
+          ...answer,
+          timings: { searchMs, answerMs: performance.now() - answerStarted, totalMs: performance.now() - started },
+        }),
+      );
     }
     case "list_pages": {
       if (row.status !== "ready") {

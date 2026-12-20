@@ -99,9 +99,9 @@ KS 走 **内网信任模型**，与 MemoryCore 的 user-key 体系不同：
 
 ## 3. 接口明细
 
-## 3.1 Wiki（18）
+## 3.1 Wiki（20）
 
-> 注释写"15 endpoints"，实际代码 16 个（多一个 `update-meta`）。
+> 实际 20 个（在原 18 个基础上新增 `answer`、`backfill-entities`）。
 > 分两类：**id-only**（仅 `x-tdai-service-id` + `wiki_id`，跨租户 404）与 **with-team**（需 `team_id`）。
 
 **WikiDetail 统一出参**：
@@ -321,6 +321,13 @@ POST /v3/wiki/raw/write
   自动降级为**纯 BM25**，行为与改造前一致。
 - 每条结果带 `evidence`：命中源文件、1-based 行号区间与原文片段；没有 chunk 索引时省略。
 - `snippet` 改为命中源片段（无 evidence 时回退页面摘要），字段类型不变。
+- 可选增强（均默认关闭或自动降级，响应契约不变）：
+  - **Rerank**（`LLM_RERANK_ENABLED=true` 或 per-instance binding `rerank_*`）：对融合后 top-N seed 调
+    cross-encoder `/rerank`，超时/失败/未配置静默保持原排序；`debugTimings=true` 时 `timings` 增加 `rerankMs`。
+  - **Query 改写**（`LLM_REWRITE_ENABLED=true`）：LLM 生成检索关键词并与原 query 的 BM25 列表 RRF 融合，
+    超时/失败静默只用原 query；`timings` 增加 `rewriteMs`。
+  - **实体图谱 PPR**（`hop > 0`）：若索引含 `entity_edge`（页面→实体 mention 与类型化关系），默认走实体级 PPR，
+    `graphMode` 可显式选 `entity-ppr` / `ppr` / `ppr-pure` / `bfs`；失败或空图自动回退 BFS / 直接命中。
 
 **请求体**
 
@@ -332,6 +339,7 @@ POST /v3/wiki/raw/write
 | hop | number | 否 | 图扩展跳数，整数 0–5（>0 走 PPR） |
 | decay | number | 否 | 每跳衰减系数 0–1（兼容旧 BFS 语义） |
 | minScore | number | 否 | 最低最终得分（非负；融合分已归一到 BM25 量级） |
+| graphMode | string | 否 | `entity-ppr`（默认，有实体图时）/ `ppr` / `ppr-pure` / `bfs` |
 
 **响应** `data`：`{ results, links, count }`。`results[]` 主要字段：
 
@@ -378,6 +386,79 @@ POST /v3/wiki/search
   }
 }
 ```
+
+### POST /v3/wiki/answer
+
+检索 evidence 后由 LLM 生成**带引用**的中文回答。需要 `x-tdai-service-id`；**非 `ready` 不 500**，
+返回 `insufficient_evidence: true` 与 `degraded_reason: "wiki_not_ready"`。
+
+**无证据不硬答**：检索无结果或无 evidence 时直接返回 `insufficient_evidence: true`、`answer: ""`、
+`citations: []`，**不调用 LLM**。LLM 未配置/失败/超时则只返回 evidence 列表并标注 `degraded: true`
+与 `degraded_reason`（`llm_unconfigured` / `llm_disabled` / `llm_failed` / `llm_timeout`）。
+答案严格基于给定 evidence；模型返回 `INSUFFICIENT_EVIDENCE` 时同样按证据不足处理。引用格式固定为
+`[n]`，对应 `citations[]`（1-based `index`）；模型输出中指向不存在编号的 `[x]` 会被剔除。
+
+**请求体**
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| wiki_id | string | 是 | Wiki ID |
+| question | string | 是 | 问题（兼容 `query` 别名） |
+| max_evidence | number | 否 | 引用 evidence 上限，整数 1–20，默认 `LLM_ANSWER_MAX_EVIDENCE` 或 8 |
+| hop | number | 否 | 检索图扩展跳数，整数 0–5 |
+| decay | number | 否 | 每跳衰减系数 0–1 |
+| minScore | number | 否 | 最低最终得分（非负） |
+
+**响应** `data`
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| answer | string | 带 `[n]` 引用的回答；证据不足/降级时为空字符串 |
+| citations | `{index,source_file,start_line,end_line,quote,path?,title?}[]` | 1-based 引用列表，可点回原文行号 |
+| evidence | 同上（引用对象数组） | 供降级或前端展示的证据列表 |
+| insufficient_evidence | boolean | 证据不足（含无结果/模型判定不足）时为 true |
+| degraded / degraded_reason | boolean / string | LLM 未配置或失败等降级标记 |
+| cited_indices | number[] | 回答实际引用到的 citation index |
+| model | string? | 生成回答所用模型 |
+| timings | `{searchMs,answerMs,totalMs}` | 检索与回答耗时 |
+
+**错误**：`400`（question/wiki_id/max_evidence/hop 等参数非法）、`404`。
+
+**示例**
+
+```json
+// 请求
+POST /v3/wiki/answer
+{ "wiki_id": "wiki-a1b2c3d4", "question": "缓存满了怎么淘汰？", "max_evidence": 5 }
+
+// 响应
+{
+  "code": 0, "message": "ok",
+  "data": {
+    "answer": "缓存采用 LRU 淘汰策略 [1]，并在写入前检查容量 [2]。",
+    "citations": [
+      { "index": 1, "source_file": "cache.md", "start_line": 12, "end_line": 18, "quote": "……LRU evicts the least recently used entries……", "path": "wiki/concepts/cache.md", "title": "Cache" }
+    ],
+    "evidence": ["…同上…"],
+    "insufficient_evidence": false,
+    "cited_indices": [1],
+    "timings": { "searchMs": 28.4, "answerMs": 812.6, "totalMs": 841.0 }
+  }
+}
+```
+
+### POST /v3/wiki/backfill-entities
+
+从 `raw/sources/` 重抽实体/关系并**幂等**补齐 `entity_edge` 中缺失的合成实体节点边
+（`entity:<slug>`），用于存量 wiki 启用实体级 PPR。**不修改/删除**页面、raw 文件、`graph_edge`
+或已有关系边；已含实体边的 source 默认跳过（`force: true` 强制重抽并 upsert）。
+需要配置可用的 chat LLM；需要 `x-tdai-service-id`。
+
+**请求体**：`wiki_id`（必填）、`force`（boolean，默认 false）。
+
+**响应** `data`：`{ totalSources, processedSources, skippedSources, failedSources: [{source,error}], edgesWritten }`。
+
+**错误**：`400`（缺参/非法）、`404`、`500`。
 
 ### POST /v3/wiki/reindex
 

@@ -624,7 +624,9 @@ export function pruneIndexArtifacts(
     .all() as Array<{ source_id: string; target_id: string }>;
   const delEdge = db.prepare("DELETE FROM entity_edge WHERE source_id = ? AND target_id = ?");
   for (const e of edgeEndpoints) {
-    if (!opts.pageIds.has(e.source_id) || !opts.pageIds.has(e.target_id)) {
+    const sourceOk = opts.pageIds.has(e.source_id) || e.source_id.startsWith("entity:");
+    const targetOk = opts.pageIds.has(e.target_id) || e.target_id.startsWith("entity:");
+    if (!sourceOk || !targetOk) {
       delEdge.run(e.source_id, e.target_id);
     }
   }

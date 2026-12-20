@@ -61,6 +61,11 @@ export function createLlmBindingRoutes(deps: LlmBindingRouteDeps): Hono {
       typeof body.embedding_dimensions === "number" && Number.isInteger(body.embedding_dimensions) && body.embedding_dimensions > 0
         ? body.embedding_dimensions
         : undefined;
+    const rerankBaseUrl = asOptString(body.rerank_base_url);
+    const rerankApiKey = asOptString(body.rerank_api_key);
+    const rerankModel = asOptString(body.rerank_model);
+    const rerankEnabled =
+      body.rerank_enabled === undefined ? undefined : body.rerank_enabled !== false;
     const enabled = body.enabled === undefined ? undefined : body.enabled !== false;
 
     // proxy_base_url / base_url 始终必填（KS 调 LLM 需要地址）
@@ -89,6 +94,10 @@ export function createLlmBindingRoutes(deps: LlmBindingRouteDeps): Hono {
       embedding_api_key: embeddingApiKey,
       embedding_model: embeddingModel,
       embedding_dimensions: embeddingDimensions,
+      rerank_base_url: rerankBaseUrl,
+      rerank_api_key: rerankApiKey,
+      rerank_model: rerankModel,
+      rerank_enabled: rerankEnabled,
       enabled,
     });
 
@@ -123,6 +132,10 @@ export function createLlmBindingRoutes(deps: LlmBindingRouteDeps): Hono {
       embedding_model: r.embedding_model,
       embedding_dimensions: r.embedding_dimensions,
       has_embedding_api_key: !!r.embedding_api_key && r.embedding_api_key.length > 0,
+      rerank_base_url: r.rerank_base_url ?? null,
+      rerank_model: r.rerank_model ?? null,
+      has_rerank_api_key: !!r.rerank_api_key && r.rerank_api_key.length > 0,
+      rerank_enabled: r.rerank_enabled ?? null,
       enabled: r.enabled,
     }));
     return c.json(wrapOk({ items }));

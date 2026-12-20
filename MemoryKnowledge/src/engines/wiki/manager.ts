@@ -32,6 +32,16 @@ import type {
 } from "./types.js";
 import { graphMultiHopSearch, pprSearch, rerankPprWithQuery, type GraphSearchHit } from "./graph-search.js";
 import {
+  buildEntityGraphEdges,
+  addWeightedDirectedEdge,
+  ensureEntityNode,
+  isEntityNodeId,
+  entityPprSearch,
+  rankEntityPprWithBfs,
+} from "./entity-graph.js";
+import { rerankFromLlmConfig, rerankHits, type RerankConfig } from "./rerank.js";
+import { rewriteFromLlmConfig, rewriteQuery, type QueryRewriteConfig } from "./query-rewrite.js";
+import {
   initIndexDb,
   getReadDb,
   withWriteDb,
@@ -77,11 +87,11 @@ import {
   type SourceVectorDoc,
 } from "./hybrid-search.js";
 import { chunkTextWithLines } from "./ingest-v2/chunker.js";
-import type { IngestedChunk, ChunkExtraction } from "./ingest-v2/index.js";
+import { extractSourceEntities, type IngestedChunk, type ChunkExtraction } from "./ingest-v2/index.js";
 import type { LlmClient } from "./ingest-v2/llm.js";
 import { createLogger } from "../../logger.js";
 import { withSpan } from "../../telemetry.js";
-import { getIngestConcurrency } from "../../config.js";
+import { getIngestConcurrency, type LlmConfig } from "../../config.js";
 import { extractableExtensions } from "../../document-converter/format-registry.js";
 import { toSourceText } from "../../document-converter/index.js";
 import { slugify } from "./ingest-v2/slug.js";
@@ -154,10 +164,16 @@ export interface SearchOptions {
    */
   embedding?: EmbeddingConfig | null;
   /**
-   * Graph expansion algorithm when hop>0. Default "ppr"; "bfs" is the legacy
-   * decayed BFS and is kept for eval comparison / diagnostics.
+   * Graph expansion algorithm when hop>0. Default: entity-level PPR when the
+   * index has synthetic entity nodes, otherwise legacy page PPR. "bfs" is the
+   * legacy decayed BFS; "ppr"/"ppr-pure" select the legacy page graph.
    */
-  graphMode?: "ppr" | "ppr-pure" | "bfs";
+  graphMode?: "ppr" | "ppr-pure" | "bfs" | "entity-ppr";
+  /** Resolved LLM profile (answer/rewrite chat + rerank binding overrides). */
+  llm?: LlmConfig | null;
+  /** Optional test/eval injection overrides (take precedence over llm). */
+  rerank?: RerankConfig | null;
+  rewrite?: QueryRewriteConfig | null;
   /**
    * Diagnostic/eval only: cap the BM25/vector seed set before graph expansion.
    * Default = full seed pool. Relation-query eval uses 1 to isolate reachability
@@ -253,6 +269,20 @@ export interface WikiSourceManager {
   getPages(name: string): WikiPage[];
   init(config: WikiSourceConfig): WikiSourceState;
   ingest(name: string, llmConfig: any, opts?: IngestExecOptions): Promise<any[]>;
+  /** Idempotently backfill synthetic entity edges from raw sources without touching pages/raw/graph_edge. */
+  backfillEntityGraph(
+    name: string,
+    llmConfig: any,
+    opts?: { force?: boolean; llm?: LlmClient; onProgress?: ProgressFn },
+  ): Promise<BackfillEntityResult>;
+}
+
+export interface BackfillEntityResult {
+  totalSources: number;
+  processedSources: number;
+  skippedSources: number;
+  failedSources: Array<{ source: string; error: string }>;
+  edgesWritten: number;
 }
 
 /** 图谱中不参与建边/展示的页类型（如内部 query 页）。 */
@@ -273,6 +303,11 @@ export interface PageGraph {
    * Node set is the same visible page set; unresolved entity nodes are omitted.
    */
   digraph: Graph;
+  /**
+   * Expanded graph (visible pages + synthetic `entity:` nodes) used by
+   * entity-level PPR. Synthetic nodes never appear in the public view.
+   */
+  entityDigraph: Graph;
   /** Per-page directed wikilink adjacency (id -> outgoing target ids). */
   outAdj: Map<string, Set<string>>;
   /** Per-page reverse adjacency (id -> ids whose page links into this one). */
@@ -351,6 +386,7 @@ function buildPageGraphFromDb(
 ): PageGraph {
   const graph = new Graph({ multi: false, type: "undirected" });
   const digraph = new Graph({ multi: false, type: "directed" });
+  const entityDigraph = new Graph({ multi: false, type: "directed" });
   const outAdj = new Map<string, Set<string>>();
   const inAdj = new Map<string, Set<string>>();
   const degree = new Map<string, number>();
@@ -366,6 +402,7 @@ function buildPageGraphFromDb(
     degree.set(m.id, 0);
     graph.addNode(m.id, { label: m.title, type: m.type, path: m.relPath });
     digraph.addNode(m.id, { label: m.title, type: m.type, path: m.relPath });
+    entityDigraph.addNode(m.id, { label: m.title, type: m.type, path: m.relPath });
   }
 
   const seenEdges = new Set<string>();
@@ -383,35 +420,47 @@ function buildPageGraphFromDb(
     if (digraph.hasNode(s) && digraph.hasNode(t) && !digraph.hasEdge(s, t)) {
       digraph.addEdge(s, t, { weight: 1, kind: "wikilink" });
     }
+    if (entityDigraph.hasNode(s) && entityDigraph.hasNode(t) && !entityDigraph.hasEdge(s, t)) {
+      entityDigraph.addEdge(s, t, { weight: 1, kind: "wikilink" });
+    }
     degree.set(s, (degree.get(s) ?? 0) + 1);
     degree.set(t, (degree.get(t) ?? 0) + 1);
   }
 
-  // Typed entity edges (phase 2). Only edges between indexed pages participate
-  // in PPR; unresolved entity names are dropped (they cannot produce results).
+  // Typed entity edges (phase 2). Page→page edges feed the legacy page PPR;
+  // edges touching synthetic `entity:` nodes feed entity-level PPR only.
   const typedKeys = new Set<string>();
   for (const e of entityEdges) {
-    if (!digraph.hasNode(e.source_id) || !digraph.hasNode(e.target_id)) continue;
-    if (e.source_id === e.target_id) continue;
+    if (!e.source_id || !e.target_id || e.source_id === e.target_id) continue;
     const w = Number.isFinite(e.weight) && e.weight > 0 ? e.weight : 1;
-    if (digraph.hasEdge(e.source_id, e.target_id)) {
-      const prev = digraph.getEdgeAttribute(e.source_id, e.target_id, "weight") as number | undefined;
-      digraph.setEdgeAttribute(e.source_id, e.target_id, "weight", (prev ?? 1) + w);
-    } else {
-      digraph.addEdge(e.source_id, e.target_id, { weight: w, kind: e.kind });
+    const sourcePage = digraph.hasNode(e.source_id);
+    const targetPage = digraph.hasNode(e.target_id);
+    const sourceOk = sourcePage || isEntityNodeId(e.source_id);
+    const targetOk = targetPage || isEntityNodeId(e.target_id);
+    if (!sourceOk || !targetOk) continue;
+    if (sourcePage && targetPage) {
+      addWeightedDirectedEdge(digraph, e.source_id, e.target_id, w, e.kind);
+      // Expose page→page typed edges in the public graph view without
+      // duplicating identical (source,target,label,kind) rows from chunks.
+      const viewKey = `${e.source_id}\u0000${e.target_id}\u0000${e.label}\u0000${e.kind}`;
+      if (!typedKeys.has(viewKey)) {
+        typedKeys.add(viewKey);
+        edges.push({
+          source: e.source_id,
+          target: e.target_id,
+          weight: w,
+          label: e.label,
+          kind: e.kind,
+        });
+      }
     }
-    // Expose typed edges in the public graph view without duplicating identical
-    // (source,target,label,kind) rows from multiple chunks.
-    const viewKey = `${e.source_id}\u0000${e.target_id}\u0000${e.label}\u0000${e.kind}`;
-    if (typedKeys.has(viewKey)) continue;
-    typedKeys.add(viewKey);
-    edges.push({
-      source: e.source_id,
-      target: e.target_id,
-      weight: w,
-      label: e.label,
-      kind: e.kind,
-    });
+    if (!sourcePage) ensureEntityNode(entityDigraph, e.source_id);
+    if (!targetPage) {
+      // Mention edges carry the entity display name in `label`; relation edges
+      // carry the relation label, so fall back to the slug id as display name.
+      ensureEntityNode(entityDigraph, e.target_id, e.kind === "mention" ? e.label : undefined);
+    }
+    addWeightedDirectedEdge(entityDigraph, e.source_id, e.target_id, w, e.kind);
   }
 
   const nodes: GraphNode[] = visible.map((m) => ({
@@ -423,7 +472,7 @@ function buildPageGraphFromDb(
     community: 0,
   }));
 
-  return { view: { nodes, edges, communities: [] }, graph, digraph, outAdj, inAdj, degree };
+  return { view: { nodes, edges, communities: [] }, graph, digraph, entityDigraph, outAdj, inAdj, degree };
 }
 
 /** 固定种子的伪随机数生成器（mulberry32）。 */
@@ -707,7 +756,11 @@ function writeIndex(
   if (opts.entityEdges && opts.entityEdges.length > 0) {
     writeEntityEdges(
       db,
-      opts.entityEdges.filter((e) => pageIds.has(e.source_id) && pageIds.has(e.target_id)),
+      opts.entityEdges.filter(
+        (e) =>
+          (pageIds.has(e.source_id) || isEntityNodeId(e.source_id)) &&
+          (pageIds.has(e.target_id) || isEntityNodeId(e.target_id)),
+      ),
     );
   }
   if (opts.buildSignature) writeMeta(db, "build_signature", opts.buildSignature);
@@ -740,6 +793,7 @@ function emptyPageGraph(): PageGraph {
     view: { nodes: [], edges: [], communities: [] },
     graph: new Graph({ multi: false, type: "undirected" }),
     digraph: new Graph({ multi: false, type: "directed" }),
+    entityDigraph: new Graph({ multi: false, type: "directed" }),
     outAdj: new Map(),
     inAdj: new Map(),
     degree: new Map(),
@@ -1495,6 +1549,8 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     let embeddingMs = 0;
     let vectorMs = 0;
     let graphMs = 0;
+    let rewriteMs = 0;
+    let rerankMs = 0;
     const empty: SearchResponse = { results: [], links: [], count: 0 };
     const state = sources.get(name);
     if (!state) return empty;
@@ -1524,7 +1580,49 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       log.warn("FTS 检索失败，降级为空 BM25 集合", { name, error: String(err) });
     }
     const tokens = tokenize(query);
-    const bm25Ranked = rerankBm25ByTitle(db, bm25, tokens);
+    let bm25Ranked = rerankBm25ByTitle(db, bm25, tokens);
+
+    // ── Optional LLM query rewrite / keyword expansion ──
+    const rewriteCfg =
+      options.rewrite !== undefined ? options.rewrite : rewriteFromLlmConfig(options.llm);
+    const rerankCfg =
+      options.rerank !== undefined ? options.rerank : rerankFromLlmConfig(options.llm);
+    if (rewriteCfg) {
+      const rewriteStarted = performance.now();
+      let keywords: string[] = [];
+      try {
+        keywords = await rewriteQuery(query, rewriteCfg);
+      } catch {
+        keywords = [];
+      }
+      rewriteMs = performance.now() - rewriteStarted;
+      if (keywords.length > 0) {
+        const expandedLists: string[][] = [];
+        for (const kw of keywords) {
+          try {
+            const kwHits = rerankBm25ByTitle(db, ftsSearch(db, kw, seedPoolSize), tokenize(kw));
+            if (kwHits.length > 0) expandedLists.push(kwHits.map((h) => h.id));
+          } catch {
+            /* a single failed expansion must not break search */
+          }
+        }
+        if (expandedLists.length > 0) {
+          const originalIds = bm25Ranked.map((h) => h.id);
+          const fused = rrfFuseWeighted([
+            { ids: originalIds, weight: 2 },
+            ...expandedLists.map((ids) => ({ ids, weight: 1 })),
+          ]);
+          const maxOrig = bm25Ranked.reduce((m, h) => Math.max(m, h.score), 0);
+          const maxFused = Math.max(0, ...fused.values());
+          const scale = maxFused > 0 ? Math.max(maxOrig, 1) / maxFused : 1;
+          const fusedList = [...fused.entries()]
+            .map(([id, score]) => ({ id, score: score * scale }))
+            .sort((a, b) => b.score - a.score);
+          bm25Ranked = fusedList;
+          bm25 = fusedList;
+        }
+      }
+    }
 
     // ── Optional vector recall (phase 1) ──
     let queryVec: Float32Array | undefined;
@@ -1691,13 +1789,28 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       });
     } else {
       // No embedding/vector data → BM25 with title/entity rerank.
-      seeds = bm25Ranked.map((h) => ({ id: h.id, score: h.score }));
+      seeds = bm25Ranked.slice(0, seedPoolSize).map((h) => ({ id: h.id, score: h.score }));
     }
     if (seeds.length === 0) return empty;
 
     seeds = seeds.filter((s) => metaById.has(s.id));
     if (options.seedLimit !== undefined && options.seedLimit > 0) {
       seeds = seeds.slice(0, options.seedLimit);
+    }
+
+    // ── Optional cross-encoder rerank over top-N fused seeds ──
+    if (rerankCfg && seeds.length > 1) {
+      const rerankStarted = performance.now();
+      try {
+        const reranked = await rerankHits(rerankCfg, query, seeds, (s) => {
+          const meta = metaById.get(s.id);
+          return meta ? `${meta.title}\n${meta.snippet}` : s.id;
+        });
+        seeds = reranked.hits;
+      } catch {
+        /* keep existing ordering */
+      }
+      rerankMs = performance.now() - rerankStarted;
     }
 
     let hits: GraphSearchHit[];
@@ -1707,8 +1820,40 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       try {
         const bfsOpts = { hop, decay, minScore, maxNodes: EXPANSION_CAP };
         const bfsHits = graphMultiHopSearch(pg.graph, seeds, bfsOpts).slice(0, finalLimit);
+        const hasEntityNodes = pg.entityDigraph.nodes().some((n) => isEntityNodeId(n));
+        const useEntityPpr =
+          options.graphMode === "entity-ppr" || (options.graphMode === undefined && hasEntityNodes);
         if (options.graphMode === "bfs") {
           hits = bfsHits;
+        } else if (useEntityPpr) {
+          const visiblePageIds = new Set<string>();
+          for (const m of metaById.values()) if (!HIDDEN_TYPES.has(m.type)) visiblePageIds.add(m.id);
+          const entityHits = entityPprSearch(pg.entityDigraph, seeds, {
+            ...bfsOpts,
+            damping: 0.85,
+            fallbackGraph: pg.graph,
+            pageIds: visiblePageIds,
+            noFallback: true,
+          });
+          if (entityHits.length > 0) {
+            const relevance = new Map<string, number>();
+            const seenIds = new Set<string>();
+            for (const h of [...bfsHits, ...entityHits]) {
+              if (seenIds.has(h.id)) continue;
+              seenIds.add(h.id);
+              const meta = metaById.get(h.id);
+              if (!meta) continue;
+              relevance.set(h.id, lexicalChunkScore(`${meta.title} ${meta.snippet}`, tokens));
+            }
+            const maxSeed = seeds.reduce((m, s) => Math.max(m, s.score), 0);
+            hits = rankEntityPprWithBfs(bfsHits, entityHits, relevance, maxSeed * decay).slice(
+              0,
+              finalLimit,
+            );
+          } else {
+            // Entity graph failed/unavailable → BFS safety floor.
+            hits = bfsHits;
+          }
         } else {
           const pprAll = pprSearch(pg.digraph, seeds, {
             ...bfsOpts,
@@ -1825,6 +1970,8 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         graphMs,
         evidenceMs: performance.now() - evidenceStarted,
         totalMs: performance.now() - searchStarted,
+        ...(rewriteMs > 0 ? { rewriteMs } : {}),
+        ...(rerankMs > 0 ? { rerankMs } : {}),
       };
     }
     return response;
@@ -2007,7 +2154,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       // previous pages/evidence instead of being invalidated.
       const { chunks, extractions, invalidateSources } = selectIngestArtifacts(outcome);
       const artifacts = await prepareChunkArtifacts(pages, chunks, opts?.embedding);
-      const entityEdges = buildEntityEdges(pages, extractions);
+      const entityEdges = buildEntityGraphEdges(pages, extractions);
 
       const stats = withWriteDb(projectPath, (db) => {
         const s = writeIndex(db, pages, {
@@ -2084,6 +2231,99 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     state.lastSyncAt = new Date().toISOString();
     persist();
     return stats;
+  }
+
+
+  async function backfillEntityGraph(
+    name: string,
+    llmConfig: any,
+    opts?: { force?: boolean; llm?: LlmClient; onProgress?: ProgressFn },
+  ): Promise<BackfillEntityResult> {
+    const state = sources.get(name);
+    if (!state) throw new Error(`Not found: ${name}`);
+    initIndexDb(state.path);
+    const sourcesDir = join(state.path, "raw", "sources");
+    const sourceNames = listSourceFileNames(state.path);
+    const pages = scanWikiDir(state.path);
+    // Sources that already contributed synthetic entity edges are skipped unless force.
+    const existingSynthetic = new Set<string>();
+    if (!opts?.force) {
+      try {
+        const db = getReadDb(name, state.path);
+        for (const e of readEntityEdges(db)) {
+          if (isEntityNodeId(e.source_id) || isEntityNodeId(e.target_id)) {
+            existingSynthetic.add(e.source_file);
+          }
+        }
+      } catch {
+        /* unreadable entity_edge table → treat all as missing */
+      }
+    }
+    const existingPages = pages.map((p) => ({
+      relPath: p.relPath,
+      title: p.title,
+      type: p.type,
+      description: p.description ?? "",
+    }));
+    const pending = sourceNames.filter((s) => opts?.force || !existingSynthetic.has(s));
+    const result: BackfillEntityResult = {
+      totalSources: sourceNames.length,
+      processedSources: 0,
+      skippedSources: sourceNames.length - pending.length,
+      failedSources: [],
+      edgesWritten: 0,
+    };
+    if (pending.length === 0) return result;
+    const limit = pLimit(Math.max(1, Math.min(4, getIngestConcurrency())));
+    const allExtractions: ChunkExtraction[] = [];
+    const succeeded: string[] = [];
+    let done = 0;
+    await Promise.all(
+      pending.map((src) =>
+        limit(async () => {
+          const abs = join(sourcesDir, src);
+          try {
+            const ex = await extractSourceEntities(state.path, abs, llmConfig ?? {}, existingPages, {
+              llm: opts?.llm,
+              sourceName: src,
+            });
+            allExtractions.push(...ex);
+            succeeded.push(src);
+          } catch (err) {
+            result.failedSources.push({ source: src, error: String(err) });
+          } finally {
+            done += 1;
+            opts?.onProgress?.({
+              phase: "indexing",
+              total: pending.length,
+              completed: done,
+              failed: result.failedSources.length,
+              skipped: result.skippedSources,
+              percent: Math.round((done / Math.max(1, pending.length)) * 100),
+            });
+          }
+        }),
+      ),
+    );
+    const okSet = new Set(succeeded);
+    // Only persist edges belonging to newly processed sources (idempotent INSERT OR REPLACE).
+    const newEdges = buildEntityGraphEdges(pages, allExtractions).filter((e) =>
+      okSet.has(e.source_file),
+    );
+    if (newEdges.length > 0) {
+      withWriteDb(state.path, (db) => {
+        pruneIndexArtifacts(db, {
+          pageIds: new Set(pages.filter((p) => !HIDDEN_TYPES.has(p.type)).map((p) => p.id)),
+          sourceFiles: new Set(sourceNames),
+          invalidateSources: new Set(),
+        });
+        writeEntityEdges(db, newEdges);
+      });
+    }
+    invalidateReadModel(name);
+    result.processedSources = succeeded.length;
+    result.edgesWritten = newEdges.length;
+    return result;
   }
 
   const evidenceInFlight = new Map<string, Promise<EvidenceBackfillResult>>();
@@ -2170,6 +2410,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       persist();
     },
     search: (name, query, limit, options) => searchInternal(name, query, limit ?? DEFAULT_LIMIT, options ?? {}),
+    backfillEntityGraph,
     graph: (name) => {
       const state = sources.get(name);
       if (!state) return { nodes: [], edges: [], communities: [] };

@@ -17,6 +17,8 @@
  * env (single source of truth, see resolveLlmConfig).
  */
 
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 import { eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { llmBinding } from "../db/schema.js";
@@ -35,6 +37,11 @@ export interface LlmBindingRow {
   embedding_api_key: string | null;
   embedding_model: string | null;
   embedding_dimensions: number | null;
+  /** Optional per-instance rerank endpoint stored in a JSON sidecar (no schema migration). */
+  rerank_base_url?: string | null;
+  rerank_api_key?: string | null;
+  rerank_model?: string | null;
+  rerank_enabled?: boolean;
   enabled: boolean;
   updated_at: string;
 }
@@ -52,6 +59,11 @@ export interface LlmBindingInput {
   embedding_api_key?: string | null;
   embedding_model?: string | null;
   embedding_dimensions?: number | null;
+  /** Rerank sidecar fields: undefined = keep, null = clear, string = set. */
+  rerank_base_url?: string | null;
+  rerank_api_key?: string | null;
+  rerank_model?: string | null;
+  rerank_enabled?: boolean;
   enabled?: boolean;
 }
 
@@ -62,6 +74,8 @@ export interface LlmBindingStatus {
   enabled: boolean;
   /** True when this binding supplies an embedding endpoint. */
   embedding_configured?: boolean;
+  /** True when this binding supplies a rerank endpoint (sidecar). */
+  rerank_configured?: boolean;
 }
 
 export interface ILlmBindingStore {
@@ -71,17 +85,69 @@ export interface ILlmBindingStore {
   status(serviceId: string): LlmBindingStatus;
 }
 
-export function createLlmBindingStore(db: Db): ILlmBindingStore {
+interface RerankSidecarEntry {
+  rerank_base_url?: string | null;
+  rerank_api_key?: string | null;
+  rerank_model?: string | null;
+  rerank_enabled?: boolean;
+}
+
+export interface LlmBindingStoreOptions {
+  /** JSON sidecar path for rerank profile (avoids DB schema migration). */
+  rerankSidecarPath?: string;
+}
+
+export function createLlmBindingStore(db: Db, opts?: LlmBindingStoreOptions): ILlmBindingStore {
+  const sidecarPath = opts?.rerankSidecarPath;
+  let memorySidecar: Record<string, RerankSidecarEntry> = {};
+  const readSidecar = (): Record<string, RerankSidecarEntry> => {
+    if (!sidecarPath) return memorySidecar;
+    try {
+      const parsed = JSON.parse(readFileSync(sidecarPath, "utf-8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, RerankSidecarEntry>;
+      }
+    } catch {
+      /* missing/corrupt sidecar → empty */
+    }
+    return {};
+  };
+  const writeSidecar = (all: Record<string, RerankSidecarEntry>): void => {
+    if (!sidecarPath) {
+      memorySidecar = all;
+      return;
+    }
+    try {
+      mkdirSync(dirname(sidecarPath), { recursive: true });
+      writeFileSync(sidecarPath, JSON.stringify(all, null, 2), "utf-8");
+    } catch {
+      /* best-effort persistence; in-memory still updated below */
+      memorySidecar = all;
+    }
+  };
+  const mergeSidecar = (row: LlmBindingRow, all: Record<string, RerankSidecarEntry>): LlmBindingRow => {
+    const sc = all[row.service_id];
+    if (!sc) return row;
+    return {
+      ...row,
+      rerank_base_url: sc.rerank_base_url ?? null,
+      rerank_api_key: sc.rerank_api_key ?? null,
+      rerank_model: sc.rerank_model ?? null,
+      rerank_enabled: sc.rerank_enabled !== false,
+    };
+  };
   return {
     get(serviceId: string): LlmBindingRow | null {
       const rows = db.select().from(llmBinding).where(eq(llmBinding.serviceId, serviceId)).all();
       const row = rows[0];
-      return row ? toRow(row) : null;
+      if (!row) return null;
+      return mergeSidecar(toRow(row), readSidecar());
     },
 
     listAll(): LlmBindingRow[] {
       const rows = db.select().from(llmBinding).all();
-      return rows.map(toRow);
+      const sidecar = readSidecar();
+      return rows.map((r) => mergeSidecar(toRow(r), sidecar));
     },
 
     upsert(serviceId: string, input: LlmBindingInput): LlmBindingRow {
@@ -119,6 +185,23 @@ export function createLlmBindingStore(db: Db): ILlmBindingStore {
         enabled: input.enabled === false ? 0 : 1,
         updatedAt: now,
       };
+      const scExisting = readSidecar()[serviceId] ?? {};
+      const hasRerankInput =
+        input.rerank_base_url !== undefined ||
+        input.rerank_api_key !== undefined ||
+        input.rerank_model !== undefined ||
+        input.rerank_enabled !== undefined;
+      if (hasRerankInput) {
+        const all = readSidecar();
+        const sc: RerankSidecarEntry = {
+          rerank_base_url: input.rerank_base_url !== undefined ? input.rerank_base_url : (scExisting.rerank_base_url ?? null),
+          rerank_api_key: input.rerank_api_key !== undefined ? input.rerank_api_key : (scExisting.rerank_api_key ?? null),
+          rerank_model: input.rerank_model !== undefined ? input.rerank_model : (scExisting.rerank_model ?? null),
+          rerank_enabled: input.rerank_enabled !== undefined ? input.rerank_enabled : scExisting.rerank_enabled,
+        };
+        all[serviceId] = sc;
+        writeSidecar(all);
+      }
       db.insert(llmBinding)
         .values(values)
         .onConflictDoUpdate({
@@ -148,6 +231,7 @@ export function createLlmBindingStore(db: Db): ILlmBindingStore {
         mode: row.mode,
         enabled: row.enabled,
         embedding_configured: !!(row.embedding_base_url && row.embedding_model),
+        rerank_configured: !!(row.rerank_base_url && row.rerank_model),
       };
     },
   };
@@ -229,11 +313,39 @@ export function resolveLlmConfig(
     };
   };
 
+  // Rerank uses the same isolation rule as embedding: if the binding
+  // overrides the rerank endpoint, only its own key/model are used (missing
+  // key → none, never the deployment global rerank key).
+  const rerank = (b: LlmBindingRow | null): Pick<
+    LlmConfig,
+    "rerankEnabled" | "rerankBaseUrl" | "rerankApiKey" | "rerankModel" | "rerankTimeoutMs" | "rerankTopN"
+  > => {
+    if (b?.rerank_base_url) {
+      return {
+        rerankEnabled: b.rerank_enabled !== false,
+        rerankBaseUrl: b.rerank_base_url,
+        rerankApiKey: b.rerank_api_key ?? "",
+        rerankModel: b.rerank_model ?? "",
+        rerankTimeoutMs: fallback.rerankTimeoutMs,
+        rerankTopN: fallback.rerankTopN,
+      };
+    }
+    return {
+      rerankEnabled: fallback.rerankEnabled,
+      rerankBaseUrl: fallback.rerankBaseUrl,
+      rerankApiKey: fallback.rerankApiKey,
+      rerankModel: fallback.rerankModel,
+      rerankTimeoutMs: fallback.rerankTimeoutMs,
+      rerankTopN: fallback.rerankTopN,
+    };
+  };
+
   // Global default when no per-instance binding is usable.
-  const globalDefault = (): LlmConfig =>
-    fallback.mode === "custom"
-      ? fallback
-      : { ...fallback, baseUrl: "", apiKey: "" };
+  const globalDefault = (): LlmConfig => {
+    const base: LlmConfig =
+      fallback.mode === "custom" ? fallback : { ...fallback, baseUrl: "", apiKey: "" };
+    return { ...base, ...rerank(null) };
+  };
 
   if (!binding || !binding.enabled) return globalDefault();
 
@@ -250,6 +362,7 @@ export function resolveLlmConfig(
       timeoutMs: fallback.timeoutMs,
       stream: fallback.stream,
       ...embedding(binding),
+      ...rerank(binding),
     };
   }
 
@@ -266,5 +379,6 @@ export function resolveLlmConfig(
     timeoutMs: fallback.timeoutMs,
     stream: fallback.stream,
     ...embedding(binding),
+    ...rerank(binding),
   };
 }

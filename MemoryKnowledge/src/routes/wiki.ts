@@ -3,7 +3,7 @@
  *
  * Asset (6): create / get / list / delete / ingest / reindex
  * File (8): raw/{ls,read,write,rm} + page/{ls,read,write,rm}
- * Derived (2): graph / search
+ * Derived (4): graph / search / answer / backfill-entities
  *
  * All POST, unified ApiResponseEnvelope.
  * Routes are defined WITHOUT /v2 prefix — the prefix is applied once at server.ts mount level.
@@ -21,6 +21,7 @@ import { Hono } from "hono";
 import type { WikiService, RawContent } from "../store/index.js";
 import type { WikiSourceManager } from "../engines/wiki/index.js";
 import { embeddingFromLlmConfig } from "../engines/wiki/embedding.js";
+import { generateAnswer } from "../engines/wiki/answer.js";
 import type { LlmConfig } from "../config.js";
 import type { WikiStatus } from "../store/index.js";
 import { maxBytesOf, toWireFormats } from "../document-converter/format-registry.js";
@@ -614,9 +615,132 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
       minScore = body.minScore;
     }
 
-    const embedding = embeddingFromLlmConfig(resolveLlm?.(serviceId));
-    const response = await wikiMgr.search(wikiId, query, limit, { hop, decay, minScore, embedding });
+    const llm = resolveLlm?.(serviceId);
+    const embedding = embeddingFromLlmConfig(llm);
+    const response = await wikiMgr.search(wikiId, query, limit, { hop, decay, minScore, embedding, llm });
     return c.json(wrapOk(response));
+  });
+
+  // Evidence-grounded answer with citations (retrieval → cited Chinese answer).
+  app.post("/answer", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>();
+    const serviceId = c.req.header("x-tdai-service-id");
+    if (!isValidIdSegment(serviceId)) return c.json(wrapError(400, "x-tdai-service-id header is required"), 400);
+    const question =
+      typeof body.question === "string" && body.question.trim()
+        ? body.question.trim()
+        : typeof body.query === "string" && body.query.trim()
+          ? body.query.trim()
+          : "";
+    if (!question) return c.json(wrapError(400, "question is required"), 400);
+    const wikiId = body.wiki_id;
+    if (!isValidIdSegment(wikiId)) return c.json(wrapError(400, "wiki_id is required"), 400);
+    const row = wikiService.getById(serviceId, wikiId);
+    if (!row) return c.json(wrapError(404, "wiki not found"), 404);
+
+    const started = performance.now();
+    if (row.status !== "ready") {
+      const llm = resolveLlm?.(serviceId);
+      return c.json(
+        wrapOk({
+          answer: "",
+          citations: [],
+          evidence: [],
+          insufficient_evidence: true,
+          degraded: true,
+          degraded_reason: "wiki_not_ready",
+          cited_indices: [],
+          timings: { searchMs: 0, answerMs: 0, totalMs: performance.now() - started },
+          ...(llm?.model ? { model: llm.model } : {}),
+        }),
+      );
+    }
+
+    let maxEvidence: number | undefined;
+    if (body.max_evidence !== undefined) {
+      if (
+        typeof body.max_evidence !== "number" ||
+        !Number.isInteger(body.max_evidence) ||
+        body.max_evidence < 1 ||
+        body.max_evidence > 20
+      ) {
+        return c.json(wrapError(400, "max_evidence must be an integer in 1..20"), 400);
+      }
+      maxEvidence = body.max_evidence;
+    }
+    let hop: number | undefined;
+    if (body.hop !== undefined) {
+      if (typeof body.hop !== "number" || !Number.isInteger(body.hop) || body.hop < 0 || body.hop > 5) {
+        return c.json(wrapError(400, "hop must be an integer in 0..5"), 400);
+      }
+      hop = body.hop;
+    }
+    let decay: number | undefined;
+    if (body.decay !== undefined) {
+      if (typeof body.decay !== "number" || body.decay < 0 || body.decay > 1 || Number.isNaN(body.decay)) {
+        return c.json(wrapError(400, "decay must be a number in 0..1"), 400);
+      }
+      decay = body.decay;
+    }
+    let minScore: number | undefined;
+    if (body.minScore !== undefined) {
+      if (typeof body.minScore !== "number" || body.minScore < 0 || Number.isNaN(body.minScore)) {
+        return c.json(wrapError(400, "minScore must be a non-negative number"), 400);
+      }
+      minScore = body.minScore;
+    }
+
+    const llm = resolveLlm?.(serviceId);
+    const embedding = embeddingFromLlmConfig(llm);
+    const evidenceLimit = maxEvidence ?? llm?.answerMaxEvidence ?? 8;
+    const searchStarted = performance.now();
+    const searchResponse = await wikiMgr.search(wikiId, question, Math.max(evidenceLimit, 8), {
+      hop,
+      decay,
+      minScore,
+      embedding,
+      llm,
+    });
+    const searchMs = performance.now() - searchStarted;
+    const answerStarted = performance.now();
+    const answer = await generateAnswer({
+      question,
+      results: searchResponse.results,
+      llm,
+      maxEvidence: evidenceLimit,
+      timeoutMs: llm?.answerTimeoutMs,
+    });
+    const answerMs = performance.now() - answerStarted;
+    return c.json(
+      wrapOk({
+        ...answer,
+        timings: {
+          searchMs,
+          answerMs,
+          totalMs: performance.now() - started,
+        },
+      }),
+    );
+  });
+
+  // Idempotent entity-edge backfill from raw sources (never rewrites pages/raw/graph_edge).
+  app.post("/backfill-entities", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>();
+    const serviceId = c.req.header("x-tdai-service-id");
+    if (!isValidIdSegment(serviceId)) return c.json(wrapError(400, "x-tdai-service-id header is required"), 400);
+    const wikiId = body.wiki_id;
+    if (!isValidIdSegment(wikiId)) return c.json(wrapError(400, "wiki_id is required"), 400);
+    const row = wikiService.getById(serviceId, wikiId);
+    if (!row) return c.json(wrapError(404, "wiki not found"), 404);
+    const llm = resolveLlm?.(serviceId);
+    try {
+      const result = await wikiMgr.backfillEntityGraph(wikiId, llm ?? {}, {
+        force: body.force === true,
+      });
+      return c.json(wrapOk(result));
+    } catch (err) {
+      return c.json(wrapError(500, String(err)), 500);
+    }
   });
 
   return app;

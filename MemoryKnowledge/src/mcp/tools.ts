@@ -7,7 +7,7 @@
  *
  * Code-Graph (8): code_search, code_explore, code_callers, code_callees,
  *                  code_impact, code_node, code_status, code_files
- * Wiki (4):        wiki_search, wiki_read, wiki_list, wiki_graph
+ * Wiki (5):        wiki_search, wiki_answer, wiki_read, wiki_list, wiki_graph
  */
 
 export interface McpToolDef {
@@ -146,7 +146,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     endpoint: "/code-graph/files",
   },
 
-  // ── Wiki (4) ──
+  // ── Wiki (5) ──
 
   {
     name: "wiki_search",
@@ -178,6 +178,21 @@ export const MCP_TOOLS: McpToolDef[] = [
       required: ["wiki_id", "query"],
     },
     endpoint: "/wiki/search",
+  },
+  {
+    name: "wiki_answer",
+    description: "Answer a Chinese natural-language question from wiki evidence with inline citations (`[1]` matches entries in `citations` containing source_file, start_line, end_line, quote). Returns `insufficient_evidence: true` with evidence only (never fabricates) when evidence is missing; degrades to evidence-only with `degraded: true` when the LLM is unavailable.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        wiki_id: { type: "string", description: "The wiki ID (wiki-...)" },
+        question: { type: "string", description: "Natural-language question" },
+        max_evidence: { type: "integer", minimum: 1, maximum: 20, description: "Max evidence citations (default: 8)" },
+        hop: { type: "integer", minimum: 0, maximum: 5, description: "Optional graph expansion depth" },
+      },
+      required: ["wiki_id", "question"],
+    },
+    endpoint: "/wiki/answer",
   },
   {
     name: "wiki_read",

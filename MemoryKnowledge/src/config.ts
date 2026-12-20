@@ -62,6 +62,21 @@ export interface LlmConfig {
   embeddingBatchSize?: number;
   /** Per-query embedding budget (ms); timeout falls back to BM25 for that query. */
   embeddingQueryTimeoutMs?: number;
+  /** Optional cross-encoder rerank (OpenAI-compatible `POST {baseUrl}/rerank`). */
+  rerankEnabled?: boolean;
+  rerankBaseUrl?: string;
+  rerankApiKey?: string;
+  rerankModel?: string;
+  rerankTimeoutMs?: number;
+  rerankTopN?: number;
+  /** Optional LLM query rewrite / keyword expansion (uses the chat LLM). */
+  rewriteEnabled?: boolean;
+  rewriteTimeoutMs?: number;
+  rewriteMaxKeywords?: number;
+  /** Optional answer endpoint budget / evidence cap. */
+  answerEnabled?: boolean;
+  answerTimeoutMs?: number;
+  answerMaxEvidence?: number;
 }
 
 export interface ClickHouseTelemetryConfig {
@@ -279,6 +294,18 @@ export function loadConfig(): ServiceConfig {
       embeddingMaxInputChars: envOptionalInt("LLM_EMBEDDING_MAX_INPUT_CHARS"),
       embeddingBatchSize: envOptionalInt("LLM_EMBEDDING_BATCH_SIZE"),
       embeddingQueryTimeoutMs: envOptionalInt("LLM_EMBEDDING_QUERY_TIMEOUT_MS"),
+      rerankEnabled: envBool("LLM_RERANK_ENABLED", false),
+      rerankBaseUrl: env("LLM_RERANK_BASE_URL", ""),
+      rerankApiKey: env("LLM_RERANK_API_KEY", ""),
+      rerankModel: env("LLM_RERANK_MODEL", ""),
+      rerankTimeoutMs: envInt("LLM_RERANK_TIMEOUT_MS", 1800),
+      rerankTopN: envInt("LLM_RERANK_TOP_N", 20),
+      rewriteEnabled: envBool("LLM_REWRITE_ENABLED", false),
+      rewriteTimeoutMs: envInt("LLM_REWRITE_TIMEOUT_MS", 1500),
+      rewriteMaxKeywords: envInt("LLM_REWRITE_MAX_KEYWORDS", 5),
+      answerEnabled: envBool("LLM_ANSWER_ENABLED", true),
+      answerTimeoutMs: envInt("LLM_ANSWER_TIMEOUT_MS", 30000),
+      answerMaxEvidence: envInt("LLM_ANSWER_MAX_EVIDENCE", 8),
     },
   };
 }

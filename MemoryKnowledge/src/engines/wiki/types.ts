@@ -113,6 +113,10 @@ export interface SearchTimings {
   evidenceMs: number;
   /** Whole search handler (excluding HTTP framing). */
   totalMs: number;
+  /** Optional query rewrite HTTP call. */
+  rewriteMs?: number;
+  /** Optional cross-encoder rerank HTTP call. */
+  rerankMs?: number;
 }
 
 export interface SearchResponse {

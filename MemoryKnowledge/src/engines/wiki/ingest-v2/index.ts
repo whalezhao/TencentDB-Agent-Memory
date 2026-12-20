@@ -287,6 +287,54 @@ export async function extractSourceDetailed(
  * 阶段1 兼容入口：只要候选页 Map（现有单测/外部调用不变）。
  * 新代码应使用 extractSourceDetailed 以取得证据 chunk 与结构化实体关系。
  */
+
+/**
+ * Analysis-only entity/relation extraction for entity-graph backfill.
+ * Reuses the two-stage analysis prompt but never generates or writes wiki pages,
+ * so existing pages/raw/graph_edge data is untouched.
+ */
+export async function extractSourceEntities(
+  projectPath: string,
+  sourcePath: string,
+  llmConfig: RawLlmConfig,
+  existingPages: ExistingPageInfo[],
+  options: IngestOptions = {},
+): Promise<ChunkExtraction[]> {
+  if (!existsSync(sourcePath)) throw new Error(`源文件不存在: ${sourcePath}`);
+  const sourceName = options.sourceName ?? basename(sourcePath);
+  const { text: sourceText } = await toSourceText({
+    bytes: readFileSync(sourcePath),
+    filename: basename(sourcePath),
+  });
+  if (!sourceText.trim()) return [];
+  const llm = options.llm ?? createLlmClient(llmConfig);
+  const template = loadTemplate(projectPath);
+  const chunks = chunkTextWithLines(sourceText, { targetChars: SOURCE_CHAR_BUDGET });
+  const extractions: ChunkExtraction[] = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const chunkText = chunks[i].text;
+    const chunkLabel = chunks.length > 1 ? `${sourceName} (chunk ${i + 1}/${chunks.length})` : sourceName;
+    const tag = chunks.length > 1 ? `${sourceName}#${i + 1}` : sourceName;
+    const analysis = await llm.chat({
+      system: buildAnalysisSystemPrompt(template),
+      prompt: buildAnalysisPrompt({ sourceName: chunkLabel, sourceText: chunkText, existingPages }),
+      label: `analysis:${tag}`,
+    });
+    if (!analysis.trim()) continue;
+    const parsed = parseStructuredExtraction(analysis);
+    if (parsed.entities.length > 0 || parsed.relations.length > 0) {
+      extractions.push({
+        sourceFile: sourceName,
+        chunkIndex: i,
+        sourceChunk: `${sourceName}#${i}`,
+        entities: parsed.entities,
+        relations: parsed.relations,
+      });
+    }
+  }
+  return extractions;
+}
+
 export async function extractSource(
   projectPath: string,
   sourcePath: string,

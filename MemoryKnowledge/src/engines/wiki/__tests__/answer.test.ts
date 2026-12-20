@@ -1,0 +1,120 @@
+import { describe, expect, it, vi } from "vitest";
+import { buildEvidenceCitations, generateAnswer } from "../answer.js";
+import type { SearchResult } from "../types.js";
+
+function result(overrides: Partial<SearchResult> = {}): SearchResult {
+  return {
+    path: "wiki/concepts/cache.md",
+    title: "Cache",
+    snippet: "Cache stores hot data.",
+    score: 1,
+    type: "concept",
+    evidence: [
+      { file: "cache.md", start_line: 1, end_line: 3, quote: "Cache stores hot data with LRU eviction." },
+      { file: "cache.md", start_line: 5, end_line: 5, quote: "Eviction uses an LRU policy." },
+    ],
+    ...overrides,
+  };
+}
+
+describe("answer citations", () => {
+  it("numbers citations and dedupes identical evidence", () => {
+    const citations = buildEvidenceCitations([result(), result()], 8);
+    expect(citations).toHaveLength(2);
+    expect(citations[0]).toMatchObject({
+      index: 1,
+      source_file: "cache.md",
+      start_line: 1,
+      end_line: 3,
+      path: "wiki/concepts/cache.md",
+      title: "Cache",
+    });
+    expect(citations[1].index).toBe(2);
+  });
+
+  it("returns insufficient_evidence without calling the LLM when no evidence exists", async () => {
+    const chat = vi.fn();
+    const res = await generateAnswer({
+      question: "有什么？",
+      results: [],
+      client: { chat },
+    });
+    expect(res.insufficient_evidence).toBe(true);
+    expect(res.answer).toBe("");
+    expect(res.citations).toEqual([]);
+    expect(chat).not.toHaveBeenCalled();
+  });
+
+  it("generates an answer, keeps only valid [n] references and cites evidence", async () => {
+    const chat = vi.fn(async () => "缓存用 LRU 淘汰 [1]，并支持过期 [2]，还引用了不存在的 [9]。");
+    const res = await generateAnswer({
+      question: "缓存的淘汰策略？",
+      results: [result()],
+      client: { chat },
+      maxEvidence: 8,
+    });
+    expect(res.insufficient_evidence).toBe(false);
+    expect(res.answer).toContain("[1]");
+    expect(res.answer).toContain("[2]");
+    expect(res.answer).not.toContain("[9]");
+    expect(res.cited_indices).toEqual([1, 2]);
+    expect(res.citations).toHaveLength(2);
+    expect(chat).toHaveBeenCalledTimes(1);
+    const prompt = String((chat.mock.calls[0] as unknown as [{ prompt: string }])[0].prompt);
+    expect(prompt).toContain("[1] 来源: cache.md 行 1-3");
+  });
+
+  it("treats an answer without any valid citation as insufficient", async () => {
+    const res = await generateAnswer({
+      question: "q",
+      results: [result()],
+      client: { chat: async () => "缓存使用 LRU 淘汰。" },
+    });
+    expect(res.insufficient_evidence).toBe(true);
+    expect(res.answer).toBe("");
+    expect(res.citations).toHaveLength(2);
+
+    const badRef = await generateAnswer({
+      question: "q",
+      results: [result()],
+      client: { chat: async () => "缓存使用 LRU 淘汰 [7]。" },
+    });
+    expect(badRef.insufficient_evidence).toBe(true);
+    expect(badRef.answer).toBe("");
+  });
+
+  it("honors INSUFFICIENT_EVIDENCE from the model", async () => {
+    const res = await generateAnswer({
+      question: "无关问题",
+      results: [result()],
+      client: { chat: async () => "INSUFFICIENT_EVIDENCE" },
+    });
+    expect(res.insufficient_evidence).toBe(true);
+    expect(res.answer).toBe("");
+    expect(res.citations).toHaveLength(2);
+  });
+
+  it("degrades to evidence only when LLM is unconfigured, fails or times out", async () => {
+    const noLlm = await generateAnswer({ question: "q", results: [result()] });
+    expect(noLlm.degraded).toBe(true);
+    expect(noLlm.degraded_reason).toBe("llm_unconfigured");
+    expect(noLlm.citations).toHaveLength(2);
+    expect(noLlm.insufficient_evidence).toBe(false);
+
+    const failed = await generateAnswer({
+      question: "q",
+      results: [result()],
+      client: { chat: async () => { throw new Error("network"); } },
+    });
+    expect(failed.degraded).toBe(true);
+    expect(failed.degraded_reason).toBe("llm_failed");
+    expect(failed.evidence).toHaveLength(2);
+
+    const timeout = await generateAnswer({
+      question: "q",
+      results: [result()],
+      client: { chat: async () => { const e = new Error("timeout"); e.name = "TimeoutError"; throw e; } },
+    });
+    expect(timeout.degraded_reason).toBe("llm_timeout");
+  });
+});

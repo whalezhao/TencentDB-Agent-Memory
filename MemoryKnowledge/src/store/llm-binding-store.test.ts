@@ -17,6 +17,12 @@ const fallback: LlmConfig = {
   embeddingDimensions: 1536,
   embeddingTimeoutMs: 12_345,
   embeddingBatchSize: 7,
+  rerankEnabled: true,
+  rerankBaseUrl: "https://rerank.global/v1",
+  rerankApiKey: "global-rerank-key",
+  rerankModel: "global-rerank-model",
+  rerankTimeoutMs: 1800,
+  rerankTopN: 20,
 };
 
 function binding(overrides: Partial<LlmBindingRow> = {}): LlmBindingRow {
@@ -115,5 +121,64 @@ describe("resolveLlmConfig embedding isolation", () => {
     );
     expect(cfg.embeddingBaseUrl).toBe("https://embed.global/v1");
     expect(cfg.embeddingApiKey).toBe("global-embed-key");
+  });
+});
+
+describe("resolveLlmConfig rerank isolation", () => {
+  it("uses the global rerank profile when binding does not override rerank", () => {
+    const cfg = resolveLlmConfig("svc-1", binding(), fallback);
+    expect(cfg.rerankEnabled).toBe(true);
+    expect(cfg.rerankBaseUrl).toBe("https://rerank.global/v1");
+    expect(cfg.rerankApiKey).toBe("global-rerank-key");
+    expect(cfg.rerankModel).toBe("global-rerank-model");
+    expect(cfg.rerankTimeoutMs).toBe(1800);
+    expect(cfg.rerankTopN).toBe(20);
+  });
+
+  it("uses only the binding's rerank key/model when it overrides the endpoint", () => {
+    const cfg = resolveLlmConfig(
+      "svc-1",
+      binding({
+        rerank_base_url: "https://rerank.binding/v1",
+        rerank_api_key: "binding-rerank-key",
+        rerank_model: "binding-rerank-model",
+      }),
+      fallback,
+    );
+    expect(cfg.rerankBaseUrl).toBe("https://rerank.binding/v1");
+    expect(cfg.rerankApiKey).toBe("binding-rerank-key");
+    expect(cfg.rerankModel).toBe("binding-rerank-model");
+    expect(cfg.rerankTimeoutMs).toBe(1800);
+  });
+
+  it("never borrows the global rerank key/model when the binding endpoint has none", () => {
+    const cfg = resolveLlmConfig(
+      "svc-1",
+      binding({
+        rerank_base_url: "https://rerank.binding/v1",
+        rerank_api_key: null,
+        rerank_model: null,
+      }),
+      fallback,
+    );
+    expect(cfg.rerankBaseUrl).toBe("https://rerank.binding/v1");
+    expect(cfg.rerankApiKey).toBe("");
+    expect(cfg.rerankModel).toBe("");
+  });
+
+  it("respects explicit rerank_enabled=false on the binding and ignores sidecar when binding disabled", () => {
+    const off = resolveLlmConfig(
+      "svc-1",
+      binding({ rerank_base_url: "https://rerank.binding/v1", rerank_model: "m", rerank_enabled: false }),
+      fallback,
+    );
+    expect(off.rerankEnabled).toBe(false);
+    const disabledBinding = resolveLlmConfig(
+      "svc-1",
+      binding({ enabled: false, rerank_base_url: "https://rerank.binding/v1", rerank_model: "m" }),
+      fallback,
+    );
+    expect(disabledBinding.rerankBaseUrl).toBe("https://rerank.global/v1");
+    expect(disabledBinding.rerankApiKey).toBe("global-rerank-key");
   });
 });
