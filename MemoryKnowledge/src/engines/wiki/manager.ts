@@ -29,7 +29,7 @@ import type {
   RelatedPage,
   ResultLink,
 } from "./types.js";
-import { graphMultiHopSearch } from "./graph-search.js";
+import { graphMultiHopSearch, pprSearch, type GraphSearchHit } from "./graph-search.js";
 import {
   initIndexDb,
   getReadDb,
@@ -40,12 +40,44 @@ import {
   deleteSources,
   classifySources,
   sha256Bytes,
+  sha256,
+  readPageChunks,
+  readAllChunkVectors,
+  readEntityEdges,
+  pruneIndexArtifacts,
+  writePageChunks,
+  writeChunkVectors,
+  writeEntityEdges,
+  readMeta,
+  writeMeta,
+  INDEX_SCHEMA_VERSION,
+  type PageChunkRow,
+  type ChunkVectorRow,
+  type EntityEdgeRow,
   type SourceStatus,
 } from "./index-db.js";
+import {
+  embedTexts,
+  vectorToBlob,
+  blobToVector,
+  type EmbeddingConfig,
+} from "./embedding.js";
+import {
+  rrfFuse,
+  vectorRankPages,
+  pickEvidence,
+  chunkKey,
+  type ChunkDoc,
+  type VectorDoc,
+} from "./hybrid-search.js";
+import { chunkTextWithLines } from "./ingest-v2/chunker.js";
+import type { IngestedChunk, ChunkExtraction } from "./ingest-v2/index.js";
+import type { LlmClient } from "./ingest-v2/llm.js";
 import { createLogger } from "../../logger.js";
 import { withSpan } from "../../telemetry.js";
 import { getIngestConcurrency } from "../../config.js";
 import { extractableExtensions } from "../../document-converter/format-registry.js";
+import { toSourceText } from "../../document-converter/index.js";
 import { slugify } from "./ingest-v2/slug.js";
 import { DEFAULT_SCHEMA, DEFAULT_PURPOSE } from "./ingest-v2/template.js";
 
@@ -103,12 +135,29 @@ function extractWikilinks(content: string): string[] {
 // ── Manager Interface ──
 
 export interface SearchOptions {
-  /** Multi-hop expansion depth (PRD FR-3). 0 = pure BM25. Range 0~5. */
+  /** Multi-hop expansion depth (PRD FR-3). 0 = pure text/hybrid retrieval. Range 0~5. */
   hop?: number;
   /** Per-hop score decay factor (0~1). */
   decay?: number;
   /** Minimum score threshold; nodes below this are dropped. */
   minScore?: number;
+  /**
+   * Optional embedding config. When present and chunk vectors exist, BM25 and
+   * vector results are fused with RRF (k=60). Absent/failing → pure BM25,
+   * exactly as before this feature.
+   */
+  embedding?: EmbeddingConfig | null;
+  /**
+   * Graph expansion algorithm when hop>0. Default "ppr"; "bfs" is the legacy
+   * decayed BFS and is kept for eval comparison / diagnostics.
+   */
+  graphMode?: "ppr" | "bfs";
+  /**
+   * Diagnostic/eval only: cap the BM25/vector seed set before graph expansion.
+   * Default = full seed pool. Relation-query eval uses 1 to isolate reachability
+   * from the many direct BM25 hits.
+   */
+  seedLimit?: number;
 }
 
 /** ingest 进度回调载荷（KS → Panel）。 */
@@ -156,6 +205,19 @@ export function createThrottledProgressFn(
 export interface IngestExecOptions {
   onProgress?: ProgressFn;
   globalLlmLimit?: LimitFunction;
+  /** Optional embedding config for chunk vectors (absent/failing → BM25 only). */
+  embedding?: EmbeddingConfig | null;
+  /** Test-only injected LLM client (bypasses llmConfig/createLlmClient). */
+  llm?: LlmClient;
+}
+
+export interface EvidenceBackfillResult {
+  /** True when reindex actually ran (chunks/vectors were missing). */
+  backfilled: boolean;
+  pages: number;
+  chunks: number;
+  vectors: number;
+  reason?: "no-sources" | "already-present" | "error";
 }
 
 export interface WikiSourceManager {
@@ -164,7 +226,15 @@ export interface WikiSourceManager {
   get(name: string): WikiSourceState | undefined;
   list(): WikiSourceState[];
   remove(name: string): void;
-  search(name: string, query: string, limit?: number, options?: SearchOptions): SearchResponse;
+  search(name: string, query: string, limit?: number, options?: SearchOptions): Promise<SearchResponse>;
+  /** Rebuild page_meta/BM25/graph + evidence chunks from disk, without calling the LLM. */
+  reindex(name: string, embedding?: EmbeddingConfig | null): Promise<WikiGraphStats>;
+  /**
+   * Backfill evidence for an existing wiki when page_chunk is empty (upgrade /
+   * legacy index.db), or vectors are missing while embedding is configured.
+   * Reuses reindex/collectChunksFromDisk; never calls the LLM.
+   */
+  ensureEvidence(name: string, embedding?: EmbeddingConfig | null): Promise<EvidenceBackfillResult>;
   graph(name: string): {
     nodes: GraphNode[];
     edges: GraphEdge[];
@@ -190,6 +260,11 @@ export interface PageGraph {
   view: { nodes: GraphNode[]; edges: GraphEdge[]; communities: CommunityInfo[] };
   /** graphology instance — undirected, no multi-edges. Used for multi-hop BFS. */
   graph: Graph;
+  /**
+   * Directed weighted graph (wikilinks + typed entity edges) used by PPR.
+   * Node set is the same visible page set; unresolved entity nodes are omitted.
+   */
+  digraph: Graph;
   /** Per-page directed wikilink adjacency (id -> outgoing target ids). */
   outAdj: Map<string, Set<string>>;
   /** Per-page reverse adjacency (id -> ids whose page links into this one). */
@@ -264,8 +339,10 @@ export function resolveEdges(pages: WikiPage[]): {
 function buildPageGraphFromDb(
   metaById: Map<string, PageMeta>,
   edgeRows: Array<{ source_id: string; target_id: string }>,
+  entityEdges: EntityEdgeRow[] = [],
 ): PageGraph {
   const graph = new Graph({ multi: false, type: "undirected" });
+  const digraph = new Graph({ multi: false, type: "directed" });
   const outAdj = new Map<string, Set<string>>();
   const inAdj = new Map<string, Set<string>>();
   const degree = new Map<string, number>();
@@ -280,6 +357,7 @@ function buildPageGraphFromDb(
     inAdj.set(m.id, new Set());
     degree.set(m.id, 0);
     graph.addNode(m.id, { label: m.title, type: m.type, path: m.relPath });
+    digraph.addNode(m.id, { label: m.title, type: m.type, path: m.relPath });
   }
 
   const seenEdges = new Set<string>();
@@ -294,8 +372,38 @@ function buildPageGraphFromDb(
     seenEdges.add(key);
     edges.push({ source: s, target: t, weight: 1 });
     if (!graph.hasEdge(s, t)) graph.addEdge(s, t, { weight: 1 });
+    if (digraph.hasNode(s) && digraph.hasNode(t) && !digraph.hasEdge(s, t)) {
+      digraph.addEdge(s, t, { weight: 1, kind: "wikilink" });
+    }
     degree.set(s, (degree.get(s) ?? 0) + 1);
     degree.set(t, (degree.get(t) ?? 0) + 1);
+  }
+
+  // Typed entity edges (phase 2). Only edges between indexed pages participate
+  // in PPR; unresolved entity names are dropped (they cannot produce results).
+  const typedKeys = new Set<string>();
+  for (const e of entityEdges) {
+    if (!digraph.hasNode(e.source_id) || !digraph.hasNode(e.target_id)) continue;
+    if (e.source_id === e.target_id) continue;
+    const w = Number.isFinite(e.weight) && e.weight > 0 ? e.weight : 1;
+    if (digraph.hasEdge(e.source_id, e.target_id)) {
+      const prev = digraph.getEdgeAttribute(e.source_id, e.target_id, "weight") as number | undefined;
+      digraph.setEdgeAttribute(e.source_id, e.target_id, "weight", (prev ?? 1) + w);
+    } else {
+      digraph.addEdge(e.source_id, e.target_id, { weight: w, kind: e.kind });
+    }
+    // Expose typed edges in the public graph view without duplicating identical
+    // (source,target,label,kind) rows from multiple chunks.
+    const viewKey = `${e.source_id}\u0000${e.target_id}\u0000${e.label}\u0000${e.kind}`;
+    if (typedKeys.has(viewKey)) continue;
+    typedKeys.add(viewKey);
+    edges.push({
+      source: e.source_id,
+      target: e.target_id,
+      weight: w,
+      label: e.label,
+      kind: e.kind,
+    });
   }
 
   const nodes: GraphNode[] = visible.map((m) => ({
@@ -307,7 +415,7 @@ function buildPageGraphFromDb(
     community: 0,
   }));
 
-  return { view: { nodes, edges, communities: [] }, graph, outAdj, inAdj, degree };
+  return { view: { nodes, edges, communities: [] }, graph, digraph, outAdj, inAdj, degree };
 }
 
 /** 固定种子的伪随机数生成器（mulberry32）。 */
@@ -494,8 +602,32 @@ function ftsSearch(db: DatabaseType.Database, query: string, limit: number): Arr
   return rows.map((r) => ({ id: r.page_id, score: -r.score }));
 }
 
-/** 事务内重建三张索引表（wiki_fts + page_meta + graph_edge）。由 withWriteDb 调用。 */
-function writeIndex(db: DatabaseType.Database, pages: WikiPage[]): WikiGraphStats {
+/** Derived artifacts computed outside the write transaction (embedding is async). */
+interface WriteIndexOptions {
+  /** New page_chunk rows for sources re-extracted in this run. */
+  chunks?: PageChunkRow[];
+  /** Vectors for those chunks (empty when embedding is unavailable). */
+  vectors?: ChunkVectorRow[];
+  /** Typed entity edges for sources re-extracted in this run. */
+  entityEdges?: EntityEdgeRow[];
+  /** Sources whose old chunk/vector/edge rows must be dropped before insert. */
+  invalidateSources?: string[];
+  /** Current source files under raw/sources (to prune deleted sources). */
+  sourceFiles?: string[];
+  /** Fingerprint persisted in meta for startup "verify without rewrite". */
+  buildSignature?: string;
+  /** Embedding model used to build chunk vectors (to detect model drift). */
+  embeddingModel?: string;
+  /** Drop all page_chunk/chunk_vec first (reindex from disk), keeping entity edges. */
+  rebuildChunks?: boolean;
+}
+
+/** 事务内重建索引表 + 增量维护证据/向量/类型化边。由 withWriteDb 调用。 */
+function writeIndex(
+  db: DatabaseType.Database,
+  pages: WikiPage[],
+  opts: WriteIndexOptions = {},
+): WikiGraphStats {
   db.prepare("DELETE FROM wiki_fts").run();
   db.prepare("DELETE FROM page_meta").run();
   db.prepare("DELETE FROM graph_edge").run();
@@ -514,11 +646,40 @@ function writeIndex(db: DatabaseType.Database, pages: WikiPage[]): WikiGraphStat
   // graph_edge 只在 visible 页间。
   const { edges, brokenLinks, orphanPages } = resolveEdges(pages);
   for (const e of edges) insEdge.run(e.source, e.target);
+
+  // Incremental derived-data maintenance: unchanged sources keep their chunks,
+  // vectors and typed edges (phase 3); changed/deleted sources are replaced.
+  if (opts.rebuildChunks) {
+    db.prepare("DELETE FROM page_chunk").run();
+    db.prepare("DELETE FROM chunk_vec").run();
+  }
+  const pageIds = new Set(pages.map((p) => p.id));
+  pruneIndexArtifacts(db, {
+    pageIds,
+    sourceFiles: new Set(opts.sourceFiles ?? []),
+    invalidateSources: new Set(opts.invalidateSources ?? []),
+  });
+  if (opts.chunks && opts.chunks.length > 0) {
+    // Guard: only write evidence for pages that still exist after merge/reindex.
+    writePageChunks(db, opts.chunks.filter((c) => pageIds.has(c.page_id)));
+  }
+  if (opts.vectors && opts.vectors.length > 0) {
+    writeChunkVectors(db, opts.vectors.filter((v) => pageIds.has(v.page_id)));
+  }
+  if (opts.entityEdges && opts.entityEdges.length > 0) {
+    writeEntityEdges(
+      db,
+      opts.entityEdges.filter((e) => pageIds.has(e.source_id) && pageIds.has(e.target_id)),
+    );
+  }
+  if (opts.buildSignature) writeMeta(db, "build_signature", opts.buildSignature);
+  if (opts.embeddingModel !== undefined) writeMeta(db, "embedding_model", opts.embeddingModel);
+
   return { pages: pages.length, edges: edges.length, brokenLinks, orphanPages };
 }
 
-/** 从读连接加载读模型：页元数据表 + 图（graph_edge 构建的内存图）。 */
-function loadReadModel(db: DatabaseType.Database): { pg: PageGraph; metaById: Map<string, PageMeta> } {
+/** Page metadata only (used as a degraded path when graph loading fails). */
+function loadMetaById(db: DatabaseType.Database): Map<string, PageMeta> {
   const metaRows = db
     .prepare("SELECT page_id, title, type, rel_path, snippet FROM page_meta ORDER BY page_id")
     .all() as Array<{ page_id: string; title: string | null; type: string | null; rel_path: string | null; snippet: string | null }>;
@@ -532,11 +693,35 @@ function loadReadModel(db: DatabaseType.Database): { pg: PageGraph; metaById: Ma
       snippet: r.snippet ?? "",
     });
   }
+  return metaById;
+}
+
+/** Empty graph used when index graph data is corrupt/unreadable. */
+function emptyPageGraph(): PageGraph {
+  return {
+    view: { nodes: [], edges: [], communities: [] },
+    graph: new Graph({ multi: false, type: "undirected" }),
+    digraph: new Graph({ multi: false, type: "directed" }),
+    outAdj: new Map(),
+    inAdj: new Map(),
+    degree: new Map(),
+  };
+}
+
+/** 从读连接加载读模型：页元数据表 + 图（graph_edge + entity_edge 构建的内存图）。 */
+function loadReadModel(db: DatabaseType.Database): { pg: PageGraph; metaById: Map<string, PageMeta> } {
+  const metaById = loadMetaById(db);
   const edgeRows = db.prepare("SELECT source_id, target_id FROM graph_edge").all() as Array<{
     source_id: string;
     target_id: string;
   }>;
-  const pg = buildPageGraphFromDb(metaById, edgeRows);
+  let entityEdges: EntityEdgeRow[] = [];
+  try {
+    entityEdges = readEntityEdges(db);
+  } catch {
+    /* older index.db without entity_edge: treat as none */
+  }
+  const pg = buildPageGraphFromDb(metaById, edgeRows, entityEdges);
   return { pg, metaById };
 }
 
@@ -654,6 +839,25 @@ interface IngestOutcome {
   processed: ProcessedSource[];
   /** 表中有但磁盘已无 → 待删 source 行。 */
   deletedSources: string[];
+  /** Evidence chunks for sources re-extracted in this run. */
+  chunks: IngestedChunk[];
+  /** Structured entities/relations extracted per chunk (phase 2). */
+  extractions: ChunkExtraction[];
+}
+
+/**
+ * 只从成功源产出 chunk/edge 并清理其旧衍生行。
+ * 抽取失败或 all-merge-failed 的源保留既有可检索证据，不能被 invalidate。
+ */
+export function selectIngestArtifacts(
+  outcome: Pick<IngestOutcome, "processed" | "chunks" | "extractions">,
+): { chunks: IngestedChunk[]; extractions: ChunkExtraction[]; invalidateSources: string[] } {
+  const okSources = new Set(outcome.processed.filter((p) => p.ok).map((p) => p.filename));
+  return {
+    chunks: outcome.chunks.filter((c) => okSources.has(c.sourceFile)),
+    extractions: outcome.extractions.filter((e) => okSources.has(e.sourceFile)),
+    invalidateSources: [...okSources],
+  };
 }
 
 /**
@@ -670,13 +874,14 @@ export async function runIngestIncremental(
   llmConfig: any,
   onProgress?: ProgressFn,
   globalLlmLimit?: LimitFunction,
+  injectedLlm?: LlmClient,
 ): Promise<IngestOutcome> {
-  const { extractSource, commitCandidates, scanExistingPages } = await import("./ingest-v2/index.js");
+  const { extractSourceDetailed, commitCandidates, scanExistingPages } = await import("./ingest-v2/index.js");
   const report = createThrottledProgressFn(onProgress);
   const sourcesDir = join(projectPath, "raw", "sources");
   if (!existsSync(sourcesDir)) {
     log.warn("runIngest: raw/sources 不存在，跳过", { projectPath });
-    return { results: [], processed: [], deletedSources: [...oldStates.keys()] };
+    return { results: [], processed: [], deletedSources: [...oldStates.keys()], chunks: [], extractions: [] };
   }
 
   // 扫描磁盘源，算 sha。filename = 相对 sourcesDir 的 posix 路径（与 rawWrite 的 filename 对齐）。
@@ -725,9 +930,13 @@ export async function runIngestIncremental(
     wikiLimit(async () => {
       const t0 = Date.now();
       try {
-        const candidates = await withSpan("ingest-source", async (span) => {
+        const detail = await withSpan("ingest-source", async (span) => {
           span.setAttribute("source.name", d.filename);
-          const run = () => extractSource(projectPath, d.abs, llmConfig, existingPages);
+          const run = () =>
+            extractSourceDetailed(projectPath, d.abs, llmConfig, existingPages, {
+              sourceName: d.filename,
+              ...(injectedLlm ? { llm: injectedLlm } : {}),
+            });
           return globalLlmLimit ? globalLlmLimit(run) : run();
         });
         completed++;
@@ -741,10 +950,12 @@ export async function runIngestIncremental(
         });
         log.info("runIngest 单源抽取完成", {
           source: d.filename,
-          candidates: candidates.size,
+          candidates: detail.candidates.size,
+          chunks: detail.chunks.length,
+          relations: detail.extractions.reduce((n, e) => n + e.relations.length, 0),
           ms: Date.now() - t0,
         });
-        return { ...d, ok: true as const, candidates, error: null };
+        return { ...d, ok: true as const, candidates: detail.candidates, chunks: detail.chunks, extractions: detail.extractions, error: null };
       } catch (err) {
         failed++;
         report?.({
@@ -764,6 +975,8 @@ export async function runIngestIncremental(
           ...d,
           ok: false as const,
           candidates: new Map<string, string>(),
+          chunks: [] as IngestedChunk[],
+          extractions: [] as ChunkExtraction[],
           error: String(err),
         };
       }
@@ -804,8 +1017,8 @@ export async function runIngestIncremental(
 
   // B-1：仅在有候选需 merge/overview 时建 client；失败不 throw，保证上层仍能写 source 状态。
   // 纯 no-op（toIngest=0）或抽取全失败时不建 client（commit 只 rebuild index，不调 LLM）。
-  let llm: import("./ingest-v2/llm.js").LlmClient | undefined;
-  if (allCandidates.length > 0) {
+  let llm: import("./ingest-v2/llm.js").LlmClient | undefined = injectedLlm;
+  if (!llm && allCandidates.length > 0) {
     try {
       const { createLlmClient } = await import("./ingest-v2/llm.js");
       llm = createLlmClient(llmConfig);
@@ -885,7 +1098,13 @@ export async function runIngestIncremental(
   });
 
   // 全部失败检测：不在此处 throw（由上层写事务后判定，保证 source 状态已持久化）。
-  return { results, processed, deletedSources: deleted };
+  return {
+    results,
+    processed,
+    deletedSources: deleted,
+    chunks: successResults.flatMap((r) => r.chunks),
+    extractions: successResults.flatMap((r) => r.extractions),
+  };
 }
 
 /**
@@ -908,6 +1127,204 @@ function findSourceFiles(dir: string): string[] {
     }
   }
   return files;
+}
+
+/** Relative posix source filenames under raw/sources (or [] when missing). */
+function listSourceFileNames(projectPath: string): string[] {
+  const sourcesDir = join(projectPath, "raw", "sources");
+  if (!existsSync(sourcesDir)) return [];
+  return findSourceFiles(sourcesDir)
+    .map((abs) => relative(sourcesDir, abs).replace(/\\/g, "/"))
+    .sort();
+}
+
+/**
+ * Stable fingerprint of the page set + source file names. Persisted in index.db
+ * meta so startup can verify the index instead of rewriting it every boot.
+ */
+export function computeIndexSignature(pages: WikiPage[], sourceFiles: string[]): string {
+  const pageSig = pages
+    .map((p) => `${p.id}\u0000${sha256(p.content)}`)
+    .sort()
+    .join("\u0001");
+  return sha256(
+    JSON.stringify({
+      v: INDEX_SCHEMA_VERSION,
+      pages: sha256(pageSig),
+      sources: [...sourceFiles].sort(),
+    }),
+  );
+}
+
+/** Chunk rows + vectors prepared outside the write transaction. */
+interface ChunkArtifacts {
+  chunks: PageChunkRow[];
+  vectors: ChunkVectorRow[];
+}
+
+/**
+ * Turn ingest-produced source chunks into per-page evidence rows, then embed
+ * unique chunk texts. Embedding failure is non-fatal: rows are still written,
+ * just without vectors (search degrades to BM25).
+ */
+async function prepareChunkArtifacts(
+  pages: WikiPage[],
+  ingestedChunks: IngestedChunk[],
+  embedding: EmbeddingConfig | null | undefined,
+): Promise<ChunkArtifacts> {
+  const pageIds = new Set(pages.map((p) => p.id));
+  const rows: PageChunkRow[] = [];
+  const seen = new Set<string>();
+  for (const chunk of ingestedChunks) {
+    for (const pageId of chunk.pageIds) {
+      if (!pageIds.has(pageId)) continue;
+      const key = `${pageId}\u0000${chunk.sourceFile}\u0000${chunk.chunkIndex}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rows.push({
+        page_id: pageId,
+        source_file: chunk.sourceFile,
+        chunk_index: chunk.chunkIndex,
+        start_line: chunk.startLine,
+        end_line: chunk.endLine,
+        text: chunk.text,
+        sha: chunk.sha,
+      });
+    }
+  }
+  const vectors: ChunkVectorRow[] = [];
+  if (!embedding || rows.length === 0) return { chunks: rows, vectors };
+
+  // Embed each unique chunk text once (same text may back multiple pages).
+  const unique = new Map<string, string>();
+  for (const r of rows) if (!unique.has(r.sha)) unique.set(r.sha, r.text);
+  try {
+    const vecs = await embedTexts(embedding, [...unique.values()]);
+    const bySha = new Map<string, Float32Array>();
+    let i = 0;
+    for (const sha of unique.keys()) {
+      const vec = vecs[i++];
+      if (vec && vec.length > 0) bySha.set(sha, vec);
+    }
+    for (const r of rows) {
+      const vec = bySha.get(r.sha);
+      if (!vec) continue;
+      vectors.push({
+        page_id: r.page_id,
+        source_file: r.source_file,
+        chunk_index: r.chunk_index,
+        dim: vec.length,
+        vec: vectorToBlob(vec),
+      });
+    }
+    log.info("chunk embedding 完成", {
+      chunks: rows.length,
+      uniqueTexts: unique.size,
+      vectors: vectors.length,
+      dim: vectors[0]?.dim,
+    });
+  } catch (err) {
+    log.warn("chunk embedding 失败，降级纯 BM25", { error: String(err) });
+  }
+  return { chunks: rows, vectors };
+}
+
+/** Resolve entity/relation names to page ids and produce typed edges. */
+export function buildEntityEdges(
+  pages: WikiPage[],
+  extractions: ChunkExtraction[],
+): EntityEdgeRow[] {
+  if (extractions.length === 0) return [];
+  const norm = (s: string): string => slugify(s);
+  const pageByNorm = new Map<string, string>();
+  for (const p of pages) {
+    const idBase = p.id.split("/").pop() ?? p.id;
+    for (const key of [p.id, idBase, p.title]) {
+      const n = norm(key);
+      if (n && !pageByNorm.has(n)) pageByNorm.set(n, p.id);
+    }
+  }
+  // Entity name/alias → canonical name (alias merging).
+  const canonicalByNorm = new Map<string, string>();
+  for (const item of extractions) {
+    for (const entity of item.entities) {
+      const n = norm(entity.name);
+      if (n && !canonicalByNorm.has(n)) canonicalByNorm.set(n, entity.name);
+      for (const alias of entity.aliases ?? []) {
+        const an = norm(alias);
+        if (an && !canonicalByNorm.has(an)) canonicalByNorm.set(an, entity.name);
+      }
+    }
+  }
+  const resolve = (name: string): string | null => {
+    const n = norm(name);
+    if (!n) return null;
+    const canonical = canonicalByNorm.get(n) ?? name;
+    return pageByNorm.get(norm(canonical)) ?? pageByNorm.get(n) ?? null;
+  };
+
+  const out: EntityEdgeRow[] = [];
+  const seen = new Set<string>();
+  for (const item of extractions) {
+    for (const rel of item.relations) {
+      const sourceId = resolve(rel.source);
+      const targetId = resolve(rel.target);
+      if (!sourceId || !targetId || sourceId === targetId) continue;
+      const key = `${sourceId}\u0000${targetId}\u0000${rel.label}\u0000${item.sourceChunk}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        source_id: sourceId,
+        target_id: targetId,
+        label: rel.label,
+        kind: rel.kind,
+        source_file: item.sourceFile,
+        source_chunk: item.sourceChunk,
+        weight: 1,
+      });
+    }
+  }
+  return out;
+}
+
+/** Build evidence chunks for reindex by reading raw/sources from disk (no LLM). */
+async function collectChunksFromDisk(
+  projectPath: string,
+  pages: WikiPage[],
+): Promise<IngestedChunk[]> {
+  const sourcesDir = join(projectPath, "raw", "sources");
+  if (!existsSync(sourcesDir)) return [];
+  const bySource = new Map<string, string[]>();
+  for (const p of pages) {
+    for (const src of p.sources) {
+      if (!bySource.has(src)) bySource.set(src, []);
+      bySource.get(src)!.push(p.id);
+    }
+  }
+  const out: IngestedChunk[] = [];
+  for (const [sourceFile, pageIds] of bySource) {
+    const abs = join(sourcesDir, sourceFile);
+    if (!existsSync(abs)) continue;
+    try {
+      const { text } = await toSourceText({ bytes: readFileSync(abs), filename: basename(abs) });
+      if (!text.trim()) continue;
+      const chunks = chunkTextWithLines(text, { targetChars: 12_000 });
+      chunks.forEach((c, i) => {
+        out.push({
+          sourceFile,
+          chunkIndex: i,
+          startLine: c.startLine,
+          endLine: c.endLine,
+          text: c.text,
+          sha: sha256(c.text),
+          pageIds,
+        });
+      });
+    } catch (err) {
+      log.warn("reindex 读取源失败，跳过", { source: sourceFile, error: String(err) });
+    }
+  }
+  return out;
 }
 
 // ── Factory ──
@@ -959,14 +1376,44 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
   }
 
   /** 重建 wiki 的 index.db 索引（幂等建库 → 事务重建三表 → 驱逐读连接防 stale）。 */
-  function rebuildIndex(name: string, pages: WikiPage[]): WikiGraphStats {
+  function rebuildIndex(
+    name: string,
+    pages: WikiPage[],
+    derived: Pick<
+      WriteIndexOptions,
+      "chunks" | "vectors" | "entityEdges" | "invalidateSources" | "embeddingModel" | "rebuildChunks"
+    > = {},
+  ): WikiGraphStats {
     const state = sources.get(name);
     if (!state) throw new Error(`rebuildIndex: unknown wiki ${name}`);
-    initIndexDb(state.path); // 幂等：首次注册即建库+4表；已存在则无操作
-    const stats = withWriteDb(state.path, (db) => writeIndex(db, pages));
+    initIndexDb(state.path); // 幂等：首次注册即建库+新表；已存在则只补建缺失表
+    const sourceFiles = listSourceFileNames(state.path);
+    const stats = withWriteDb(state.path, (db) =>
+      writeIndex(db, pages, {
+        ...derived,
+        sourceFiles,
+        buildSignature: computeIndexSignature(pages, sourceFiles),
+      }),
+    );
     evictWikiDb(name); // 丢弃可能持有旧快照的读连接，下次查询重开
     reportGraphStats(name, stats);
     return stats;
+  }
+
+  /** True when index.db exists, schema is current and pages/sources match disk. */
+  function indexSignatureCurrent(name: string, pages: WikiPage[]): boolean {
+    const state = sources.get(name);
+    if (!state) return false;
+    try {
+      const db = getReadDb(name, state.path);
+      if (readMeta(db, "schema_version") !== String(INDEX_SCHEMA_VERSION)) return false;
+      const sourceFiles = listSourceFileNames(state.path);
+      if (readMeta(db, "build_signature") !== computeIndexSignature(pages, sourceFiles)) return false;
+      const row = db.prepare("SELECT COUNT(*) AS n FROM page_meta").get() as { n: number };
+      return row.n === pages.length;
+    } catch {
+      return false;
+    }
   }
 
   /** 记录图质量统计：坏链是可直接修复的图缺陷，单独告警。 */
@@ -977,16 +1424,22 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     }
   }
 
-  function searchInternal(name: string, query: string, limit: number, options: SearchOptions): SearchResponse {
+  async function searchInternal(
+    name: string,
+    query: string,
+    limit: number,
+    options: SearchOptions,
+  ): Promise<SearchResponse> {
+    const empty: SearchResponse = { results: [], links: [], count: 0 };
     const state = sources.get(name);
-    if (!state) return { results: [], links: [], count: 0 };
+    if (!state) return empty;
 
     let db: DatabaseType.Database;
     try {
       db = getReadDb(name, state.path);
     } catch {
       // 库不存在（wiki 未 ingest/未建索引）→ 返回空，与旧"无引擎"行为一致。
-      return { results: [], links: [], count: 0 };
+      return empty;
     }
 
     const hop = clamp(options.hop ?? DEFAULT_HOP, 0, HOP_LIMIT);
@@ -994,22 +1447,208 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const minScore = options.minScore ?? DEFAULT_MIN_SCORE;
     const finalLimit = limit > 0 ? limit : DEFAULT_LIMIT;
 
-    // Pull a slightly oversized seed pool so graph expansion still has something
-    // to walk from when `limit` is small but `hop>0` is requested.
-    const seedPoolSize = Math.max(finalLimit, hop > 0 ? finalLimit * 2 : finalLimit);
-    const rawSeeds = ftsSearch(db, query, seedPoolSize);
-    if (rawSeeds.length === 0) {
-      return { results: [], links: [], count: 0 };
+    // Pull a slightly oversized seed pool so fusion/graph expansion still has
+    // something to walk from when `limit` is small but `hop>0` is requested.
+    const seedPoolSize = Math.max(finalLimit, hop > 0 ? finalLimit * 2 : finalLimit, 40);
+    let bm25: Array<{ id: string; score: number }> = [];
+    try {
+      bm25 = ftsSearch(db, query, seedPoolSize);
+    } catch (err) {
+      // Corrupt/missing FTS should not fail the request; vector recall may
+      // still return results, otherwise the response is an empty result set.
+      log.warn("FTS 检索失败，降级为空 BM25 集合", { name, error: String(err) });
+    }
+    const tokens = tokenize(query);
+
+    // ── Optional vector recall (phase 1) ──
+    let queryVec: Float32Array | undefined;
+    let vectorHits: ReturnType<typeof vectorRankPages> = [];
+    let vectorRows: ReturnType<typeof readAllChunkVectors> | undefined;
+    const embeddingCfg = options.embedding ?? null;
+
+    // Upgrade path: an existing wiki whose index.db predates page_chunk has no
+    // evidence. Backfill lazily on first search (no LLM), then reopen the read
+    // connection because reindex evicts it. Deduped per (wiki, embedding model).
+    const backfillKey = `${name}\u0000${embeddingCfg?.model ?? "bm25"}`;
+    if (!evidenceAttempted.has(backfillKey)) {
+      try {
+        const result = await ensureEvidence(name, embeddingCfg);
+        // Only successful / definitive outcomes are cached. A transient error
+        // must be retried by a later search instead of being pinned forever.
+        if (result.reason !== "error") evidenceAttempted.add(backfillKey);
+        if (result.backfilled) {
+          db = getReadDb(name, state.path);
+          log.info("检索前 evidence 已回填", { name, chunks: result.chunks, vectors: result.vectors });
+        }
+      } catch (err) {
+        log.warn("检索前 evidence 回填失败，继续检索（下次请求会重试）", { name, error: String(err) });
+      }
     }
 
-    const { pg, metaById } = loadReadModel(db);
+    if (embeddingCfg) {
+      try {
+        const storedModel = readMeta(db, "embedding_model");
+        const rows = readAllChunkVectors(db);
+        if (storedModel && storedModel !== embeddingCfg.model) {
+          log.warn("索引 embedding 模型与当前配置不一致，跳过向量召回", {
+            name,
+            indexed: storedModel,
+            configured: embeddingCfg.model,
+          });
+        } else if (rows.length > 0) {
+          const [qv] = await embedTexts(embeddingCfg, [query]);
+          if (qv && qv.length > 0) {
+            queryVec = qv;
+            vectorRows = rows;
+            const chunkRows = readPageChunks(db);
+            const byKey = new Map(chunkRows.map((c) => [chunkKey(c), c]));
+            const docs: VectorDoc[] = [];
+            for (const row of rows) {
+              const chunk = byKey.get(chunkKey(row));
+              if (!chunk) continue;
+              const vec = blobToVector(row.vec);
+              if (vec.length !== qv.length) continue;
+              docs.push({
+                page_id: chunk.page_id,
+                source_file: chunk.source_file,
+                chunk_index: chunk.chunk_index,
+                start_line: chunk.start_line,
+                end_line: chunk.end_line,
+                text: chunk.text,
+                vec,
+              });
+            }
+            vectorHits = vectorRankPages(docs, qv, Math.max(seedPoolSize * 2, 40));
+          }
+        }
+      } catch (err) {
+        log.warn("query embedding 失败，降级纯 BM25", { name, error: String(err) });
+        queryVec = undefined;
+        vectorHits = [];
+      }
+    }
 
-    let hits: { id: string; score: number; hop: number; via?: string }[];
-    if (hop === 0) {
-      hits = rawSeeds.slice(0, finalLimit).map((s) => ({ id: s.id, score: s.score, hop: 0 }));
+    // ── Fuse BM25 ⊕ vector with RRF (k=60), then expand the graph ──
+    interface Seed {
+      id: string;
+      score: number;
+    }
+    let seeds: Seed[];
+    if (vectorHits.length > 0) {
+      const bm25Ids = bm25.map((h) => h.id);
+      const vecIds = vectorHits.map((h) => h.id);
+      const fused = rrfFuse([bm25Ids, vecIds]);
+      const maxBm25 = bm25.reduce((m, h) => Math.max(m, h.score), 0);
+      const maxFused = Math.max(0, ...fused.values());
+      // Keep scores on the same scale as BM25 so hop/decay/minScore keep their
+      // existing meaning (RRF raw scores are ~0.01–0.03 and would all be dropped
+      // by the default minScore=0.1).
+      const scale = maxFused > 0 ? Math.max(maxBm25, 1) / maxFused : 1;
+      seeds = [...fused.entries()]
+        .map(([id, score]) => ({ id, score: score * scale }))
+        .sort((a, b) => b.score - a.score)
+        .slice(0, seedPoolSize);
+      log.debug("wiki 混合检索 RRF", {
+        name,
+        bm25: bm25.length,
+        vector: vectorHits.length,
+        fused: seeds.length,
+      });
     } else {
-      hits = graphMultiHopSearch(pg.graph, rawSeeds, { hop, decay, minScore, maxNodes: EXPANSION_CAP });
-      hits = hits.slice(0, finalLimit);
+      // No embedding/vector data → exactly the legacy BM25 path.
+      seeds = bm25.map((h) => ({ id: h.id, score: h.score }));
+    }
+    if (seeds.length === 0) return empty;
+
+    // Graph/read-model failure must degrade to direct text hits, never 500.
+    let pg: PageGraph;
+    let metaById: Map<string, PageMeta>;
+    try {
+      const model = loadReadModel(db);
+      pg = model.pg;
+      metaById = model.metaById;
+    } catch (err) {
+      log.warn("读取 wiki 图模型失败，降级为直接命中（不做图扩展）", {
+        name,
+        error: String(err),
+      });
+      pg = emptyPageGraph();
+      try {
+        metaById = loadMetaById(db);
+      } catch (metaErr) {
+        log.warn("读取 page_meta 失败，结果将为空", { name, error: String(metaErr) });
+        metaById = new Map();
+      }
+    }
+    seeds = seeds.filter((s) => metaById.has(s.id));
+    if (options.seedLimit !== undefined && options.seedLimit > 0) {
+      seeds = seeds.slice(0, options.seedLimit);
+    }
+
+    let hits: GraphSearchHit[];
+    if (hop === 0) {
+      hits = seeds.slice(0, finalLimit).map((s) => ({ id: s.id, score: s.score, hop: 0 }));
+    } else {
+      try {
+        hits =
+          options.graphMode === "bfs"
+            ? graphMultiHopSearch(pg.graph, seeds, {
+                hop,
+                decay,
+                minScore,
+                maxNodes: EXPANSION_CAP,
+              }).slice(0, finalLimit)
+            : pprSearch(pg.digraph, seeds, {
+                hop,
+                decay,
+                minScore,
+                maxNodes: EXPANSION_CAP,
+                damping: 0.85,
+                fallbackGraph: pg.graph,
+              }).slice(0, finalLimit);
+      } catch (err) {
+        log.warn("图扩展失败，降级为直接命中", { name, error: String(err) });
+        hits = [];
+      }
+      // PPR failure/empty graph → pure text retrieval (phase-1 behaviour).
+      if (hits.length === 0) {
+        hits = seeds.slice(0, finalLimit).map((s) => ({ id: s.id, score: s.score, hop: 0 }));
+      }
+    }
+
+    // ── Evidence from source chunks (phase 1) ──
+    const resultPageIds = hits.map((h) => h.id);
+    let chunkRows: PageChunkRow[] = [];
+    try {
+      chunkRows = readPageChunks(db, resultPageIds);
+    } catch (err) {
+      log.warn("读取 page_chunk 失败，结果不带 evidence", { name, error: String(err) });
+    }
+    const chunksByPage = new Map<string, ChunkDoc[]>();
+    for (const row of chunkRows) {
+      const list = chunksByPage.get(row.page_id);
+      const doc: ChunkDoc = {
+        page_id: row.page_id,
+        source_file: row.source_file,
+        chunk_index: row.chunk_index,
+        start_line: row.start_line,
+        end_line: row.end_line,
+        text: row.text,
+      };
+      if (list) list.push(doc);
+      else chunksByPage.set(row.page_id, [doc]);
+    }
+    let vectorsByKey: Map<string, Float32Array> | undefined;
+    if (queryVec && vectorRows) {
+      try {
+        vectorsByKey = new Map();
+        for (const row of vectorRows) {
+          vectorsByKey.set(chunkKey(row), blobToVector(row.vec));
+        }
+      } catch (err) {
+        log.warn("chunk 向量解码失败，evidence 降级为词面匹配", { name, error: String(err) });
+        vectorsByKey = undefined;
+      }
     }
 
     const results: SearchResult[] = [];
@@ -1017,16 +1656,28 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     for (const hit of hits) {
       const meta = metaById.get(hit.id);
       if (!meta) continue;
+      let evidence: ReturnType<typeof pickEvidence> = [];
+      try {
+        evidence = pickEvidence(chunksByPage.get(meta.id) ?? [], tokens, {
+          queryVec,
+          vectors: vectorsByKey,
+          maxPerPage: 3,
+        });
+      } catch (err) {
+        log.debug("evidence 生成失败，回退页面摘要", { name, page: meta.id, error: String(err) });
+      }
       const result: SearchResult = {
         path: meta.relPath,
         title: meta.title,
-        snippet: meta.snippet,
+        // Prefer the matched source fragment; fall back to the static page summary.
+        snippet: evidence[0]?.quote ?? meta.snippet,
         score: hit.score,
         type: meta.type,
         hop: hit.hop,
         related: buildRelated(meta.id, pg, metaById),
       };
       if (hit.hop > 0 && hit.via) result.via = hit.via;
+      if (evidence.length > 0) result.evidence = evidence;
       results.push(result);
       resultIds.push(meta.id);
     }
@@ -1057,9 +1708,20 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     }
     try {
       const pages = scanWikiDir(state.path);
-      state.graphStats = rebuildIndex(name, pages);
+      // Startup is a *verification*, not a rebuild: index.db is persistent and
+      // schema-versioned. Only rewrite when pages/sources/schema actually changed.
+      initIndexDb(state.path);
+      if (indexSignatureCurrent(name, pages)) {
+        restored++;
+        log.info("Verified wiki index (no rewrite)", { name, pageCount: pages.length });
+        continue;
+      }
+      // Signature mismatch: rebuild derived tables too, otherwise stale chunk
+      // evidence/vectors for changed pages could be paired with the new index.
+      // Lazy ensureEvidence() re-chunks from disk on the next search.
+      state.graphStats = rebuildIndex(name, pages, { rebuildChunks: true });
       restored++;
-      log.info("Restored wiki index", { name, pageCount: pages.length });
+      log.info("Restored wiki index (rebuilt)", { name, pageCount: pages.length });
     } catch (err) {
       failed++;
       log.error("Failed to restore wiki index", { name, error: err instanceof Error ? err.message : String(err) });
@@ -1090,7 +1752,13 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const t0 = Date.now();
     try {
       const pages = scanWikiDir(state.path);
-      state.graphStats = rebuildIndex(name, pages);
+      state.graphStats = rebuildIndex(name, pages, { rebuildChunks: true });
+      // sync cleared page_chunk/chunk_vec; allow lazy ensureEvidence to run
+      // again on the next search instead of being suppressed by the per-process
+      // dedupe cache.
+      for (const key of evidenceAttempted) {
+        if (key.startsWith(`${name}\u0000`)) evidenceAttempted.delete(key);
+      }
       state.status = "ready"; state.pageCount = pages.length; state.lastSyncAt = new Date().toISOString(); state.error = undefined;
       log.info("sync 完成（索引已重建）", { name, pageCount: pages.length, ms: Date.now() - t0 });
     } catch (err) {
@@ -1120,6 +1788,39 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       /* 库刚建 / 无 source 行 → 全部视为新增 */
     }
 
+    // Fast path before extraction: all sources unchanged AND the persisted index
+    // matches disk → skip LLM, chunk/vector/edge recomputation and index rewrite.
+    try {
+      const sourcesDir = join(projectPath, "raw", "sources");
+      if (oldStates.size > 0 && existsSync(sourcesDir)) {
+        const disk = findSourceFiles(sourcesDir).map((abs) => {
+          const bytes = readFileSync(abs);
+          return {
+            filename: relative(sourcesDir, abs).replace(/\\/g, "/"),
+            sha256: sha256Bytes(bytes),
+          };
+        });
+        const cls = classifySources(disk, oldStates);
+        const pagesNow = scanWikiDir(projectPath);
+        if (cls.toIngest.length === 0 && cls.deleted.length === 0 && indexSignatureCurrent(name, pagesNow)) {
+          log.info("ingest 增量跳过：未变源，跳过抽取与索引重写", {
+            name,
+            skipped: cls.skipped.length,
+            pageCount: pagesNow.length,
+          });
+          state.status = "ready";
+          state.pageCount = pagesNow.length;
+          state.lastSyncAt = new Date().toISOString();
+          state.error = undefined;
+          persist();
+          return [];
+        }
+      }
+    } catch (err) {
+      // A failed pre-check must never block the normal ingest path.
+      log.debug("ingest 增量预检失败，继续完整流程", { error: String(err) });
+    }
+
     const outcome = await withSpan("wiki-ingest", async (span) => {
       span.setAttribute("wiki.name", name);
       return runIngestIncremental(
@@ -1128,6 +1829,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         llmConfig,
         opts?.onProgress,
         opts?.globalLlmLimit,
+        opts?.llm,
       );
     });
 
@@ -1136,8 +1838,43 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const t0 = Date.now();
     try {
       const pages = scanWikiDir(projectPath);
+      const sourceFiles = listSourceFileNames(projectPath);
+
+      // Phase-3 incremental fast path: nothing changed → verify, don't rewrite.
+      if (
+        outcome.processed.length === 0 &&
+        outcome.deletedSources.length === 0 &&
+        indexSignatureCurrent(name, pages)
+      ) {
+        log.info("ingest 增量跳过：未变源，索引/证据/向量均未重算", {
+          name,
+          pageCount: pages.length,
+        });
+        state.status = "ready";
+        state.pageCount = pages.length;
+        state.lastSyncAt = new Date().toISOString();
+        state.error = undefined;
+        persist();
+        return outcome.results;
+      }
+
+// Chunk evidence + embeddings for successfully re-extracted/merged sources
+      // only. Failed sources (extraction failure or all-merge-failed) keep their
+      // previous pages/evidence instead of being invalidated.
+      const { chunks, extractions, invalidateSources } = selectIngestArtifacts(outcome);
+      const artifacts = await prepareChunkArtifacts(pages, chunks, opts?.embedding);
+      const entityEdges = buildEntityEdges(pages, extractions);
+
       const stats = withWriteDb(projectPath, (db) => {
-        const s = writeIndex(db, pages);
+        const s = writeIndex(db, pages, {
+          chunks: artifacts.chunks,
+          vectors: artifacts.vectors,
+          entityEdges,
+          invalidateSources,
+          sourceFiles,
+          buildSignature: computeIndexSignature(pages, sourceFiles),
+          embeddingModel: opts?.embedding?.model,
+        });
         for (const p of outcome.processed) recordSourceIngestResult(db, p);
         if (outcome.deletedSources.length > 0) deleteSources(db, outcome.deletedSources);
         return s;
@@ -1177,8 +1914,103 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     return outcome.results;
   }
 
+  /** Rebuild all derived index data from disk without calling the LLM. */
+  async function reindexInternal(
+    name: string,
+    embedding?: EmbeddingConfig | null,
+  ): Promise<WikiGraphStats> {
+    const state = sources.get(name);
+    if (!state) throw new Error(`Not found: ${name}`);
+    initIndexDb(state.path);
+    const pages = scanWikiDir(state.path);
+    // Re-chunk every source from disk (no LLM) and optionally embed.
+    const chunks = await collectChunksFromDisk(state.path, pages);
+    const artifacts = await prepareChunkArtifacts(pages, chunks, embedding);
+    const stats = rebuildIndex(name, pages, {
+      chunks: artifacts.chunks,
+      vectors: artifacts.vectors,
+      rebuildChunks: true,
+      embeddingModel: embedding?.model,
+    });
+    state.graphStats = stats;
+    state.pageCount = pages.length;
+    state.lastSyncAt = new Date().toISOString();
+    persist();
+    return stats;
+  }
+
+  const evidenceInFlight = new Map<string, Promise<EvidenceBackfillResult>>();
+  const evidenceAttempted = new Set<string>();
+
+  async function ensureEvidenceInternal(
+    name: string,
+    embedding?: EmbeddingConfig | null,
+  ): Promise<EvidenceBackfillResult> {
+    const state = sources.get(name);
+    if (!state) return { backfilled: false, pages: 0, chunks: 0, vectors: 0, reason: "error" };
+    const sourceFiles = listSourceFileNames(state.path);
+    if (sourceFiles.length === 0) {
+      return { backfilled: false, pages: 0, chunks: 0, vectors: 0, reason: "no-sources" };
+    }
+    let chunkCount = 0;
+    let vecCount = 0;
+    try {
+      const db = getReadDb(name, state.path);
+      chunkCount = (db.prepare("SELECT COUNT(*) AS n FROM page_chunk").get() as { n: number }).n;
+      vecCount = (db.prepare("SELECT COUNT(*) AS n FROM chunk_vec").get() as { n: number }).n;
+    } catch {
+      /* missing/old index.db → backfill creates the tables via reindex */
+    }
+    const needVectors = !!embedding && vecCount < chunkCount;
+    if (chunkCount > 0 && !needVectors) {
+      return {
+        backfilled: false,
+        pages: state.pageCount ?? 0,
+        chunks: chunkCount,
+        vectors: vecCount,
+        reason: "already-present",
+      };
+    }
+    try {
+      const stats = await reindexInternal(name, embedding);
+      let chunks = 0;
+      let vectors = 0;
+      try {
+        const db = getReadDb(name, state.path);
+        chunks = (db.prepare("SELECT COUNT(*) AS n FROM page_chunk").get() as { n: number }).n;
+        vectors = (db.prepare("SELECT COUNT(*) AS n FROM chunk_vec").get() as { n: number }).n;
+      } catch {
+        /* best-effort counters */
+      }
+      log.info("evidence 回填完成（不调 LLM）", { name, pages: stats.pages, chunks, vectors });
+      return { backfilled: true, pages: stats.pages, chunks, vectors };
+    } catch (err) {
+      log.warn("evidence 回填失败（检索仍可用，仅缺 evidence/向量）", { name, error: String(err) });
+      return {
+        backfilled: false,
+        pages: state.pageCount ?? 0,
+        chunks: chunkCount,
+        vectors: vecCount,
+        reason: "error",
+      };
+    }
+  }
+
+  function ensureEvidence(
+    name: string,
+    embedding?: EmbeddingConfig | null,
+  ): Promise<EvidenceBackfillResult> {
+    const running = evidenceInFlight.get(name);
+    if (running) return running;
+    const job = ensureEvidenceInternal(name, embedding).finally(() => evidenceInFlight.delete(name));
+    evidenceInFlight.set(name, job);
+    return job;
+  }
+
   return {
     register, sync, init, ingest,
+    reindex: reindexInternal,
+    ensureEvidence,
     get: (name) => sources.get(name),
     list: () => [...sources.values()],
     remove: (name) => {

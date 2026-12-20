@@ -54,6 +54,13 @@ export function createLlmBindingRoutes(deps: LlmBindingRouteDeps): Hono {
     const apiKey = asOptString(body.api_key);
     const proxyBaseUrl = asOptString(body.proxy_base_url);
     const baseUrl = asOptString(body.base_url);
+    const embeddingBaseUrl = asOptString(body.embedding_base_url);
+    const embeddingApiKey = asOptString(body.embedding_api_key);
+    const embeddingModel = asOptString(body.embedding_model);
+    const embeddingDimensions =
+      typeof body.embedding_dimensions === "number" && Number.isInteger(body.embedding_dimensions) && body.embedding_dimensions > 0
+        ? body.embedding_dimensions
+        : undefined;
     const enabled = body.enabled === undefined ? undefined : body.enabled !== false;
 
     // proxy_base_url / base_url 始终必填（KS 调 LLM 需要地址）
@@ -78,6 +85,10 @@ export function createLlmBindingRoutes(deps: LlmBindingRouteDeps): Hono {
       // asOptString 返回 string | undefined；upsert 层把 undefined 解释为"保留原值"
       api_key: apiKey,
       base_url: baseUrl ?? null,
+      embedding_base_url: embeddingBaseUrl,
+      embedding_api_key: embeddingApiKey,
+      embedding_model: embeddingModel,
+      embedding_dimensions: embeddingDimensions,
       enabled,
     });
 
@@ -108,6 +119,10 @@ export function createLlmBindingRoutes(deps: LlmBindingRouteDeps): Hono {
       proxy_base_url: r.proxy_base_url,
       base_url: r.base_url,
       has_api_key: !!r.api_key && r.api_key.length > 0,
+      embedding_base_url: r.embedding_base_url,
+      embedding_model: r.embedding_model,
+      embedding_dimensions: r.embedding_dimensions,
+      has_embedding_api_key: !!r.embedding_api_key && r.embedding_api_key.length > 0,
       enabled: r.enabled,
     }));
     return c.json(wrapOk({ items }));

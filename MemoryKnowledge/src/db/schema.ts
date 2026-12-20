@@ -164,6 +164,11 @@ export const llmBinding = sqliteTable("llm_binding", {
   proxyBaseUrl: text("proxy_base_url"),
   apiKey: text("api_key"),
   baseUrl: text("base_url"),
+  /** Optional per-instance embedding endpoint (OpenAI-compatible /embeddings). */
+  embeddingBaseUrl: text("embedding_base_url"),
+  embeddingApiKey: text("embedding_api_key"),
+  embeddingModel: text("embedding_model"),
+  embeddingDimensions: integer("embedding_dimensions"),
   enabled: integer("enabled").notNull().default(1),
   updatedAt: text("updated_at").notNull(),
 });

@@ -1,7 +1,7 @@
 /**
- * Wiki Routes — 15 endpoints (Hono rewrite).
+ * Wiki Routes — 18 endpoints (Hono rewrite).
  *
- * Asset (5): create / get / list / delete / ingest
+ * Asset (6): create / get / list / delete / ingest / reindex
  * File (8): raw/{ls,read,write,rm} + page/{ls,read,write,rm}
  * Derived (2): graph / search
  *
@@ -20,6 +20,8 @@ import { Hono } from "hono";
 
 import type { WikiService, RawContent } from "../store/index.js";
 import type { WikiSourceManager } from "../engines/wiki/index.js";
+import { embeddingFromLlmConfig } from "../engines/wiki/embedding.js";
+import type { LlmConfig } from "../config.js";
 import type { WikiStatus } from "../store/index.js";
 import { maxBytesOf, toWireFormats } from "../document-converter/format-registry.js";
 import {
@@ -36,6 +38,8 @@ export interface WikiRouteDeps {
   wikiMgr: WikiSourceManager;
   /** Public base URL for service_url; should already include the API prefix (e.g. http://host:8421/v3). */
   publicBaseUrl: string;
+  /** Effective LLM/embedding config per service_id (optional for tests/back-compat). */
+  resolveLlm?: (serviceId: string) => LlmConfig;
 }
 
 /** Handle WriteOutcome error codes → HTTP response. Returns Response if handled, null otherwise. */
@@ -50,7 +54,7 @@ function maybeWriteError(outcome: unknown): Response | null {
 
 export function createWikiRoutes(deps: WikiRouteDeps): Hono {
   const app = new Hono();
-  const { wikiService, wikiMgr, publicBaseUrl } = deps;
+  const { wikiService, wikiMgr, publicBaseUrl, resolveLlm } = deps;
 
   // ═══════════════════ Asset Layer ═══════════════════
 
@@ -510,6 +514,45 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
 
   // ═══════════════════ Derived Views (id-only) ═══════════════════
 
+  /**
+   * Rebuild derived index data (BM25/meta/graph + evidence chunks/vectors)
+   * from raw/sources without calling the LLM. Used to backfill evidence for
+   * wikis whose index.db predates page_chunk, or after manual file changes.
+   * Service-key auth applies (this is not in the read-only whitelist).
+   */
+  app.post("/reindex", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>();
+    const serviceId = c.req.header("x-tdai-service-id");
+    if (!isValidIdSegment(serviceId)) return c.json(wrapError(400, "x-tdai-service-id header is required"), 400);
+    const wikiId = body.wiki_id;
+    if (!isValidIdSegment(wikiId)) return c.json(wrapError(400, "wiki_id is required"), 400);
+
+    const row = wikiService.getById(serviceId, wikiId);
+    if (!row) return c.json(wrapError(404, "wiki not found"), 404);
+    if (row.status === "processing" || row.status === "pending") {
+      return c.json(wrapError(409, `wiki is ${row.status}; reindex is not allowed during build`), 409);
+    }
+
+    const withEmbedding = body.with_embedding !== false;
+    const embedding = withEmbedding ? embeddingFromLlmConfig(resolveLlm?.(serviceId)) : null;
+    try {
+      const stats = await wikiMgr.reindex(wikiId, embedding);
+      return c.json(
+        wrapOk({
+          wiki_id: wikiId,
+          page_count: stats.pages,
+          edges: stats.edges,
+          broken_links: stats.brokenLinks,
+          orphan_pages: stats.orphanPages,
+          embedding_used: !!embedding,
+        }),
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return c.json(wrapError(400, msg), 400);
+    }
+  });
+
   app.post("/graph", async (c) => {
     const body = await c.req.json<Record<string, unknown>>();
     const serviceId = c.req.header("x-tdai-service-id");
@@ -571,7 +614,8 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
       minScore = body.minScore;
     }
 
-    const response = wikiMgr.search(wikiId, query, limit, { hop, decay, minScore });
+    const embedding = embeddingFromLlmConfig(resolveLlm?.(serviceId));
+    const response = await wikiMgr.search(wikiId, query, limit, { hop, decay, minScore, embedding });
     return c.json(wrapOk(response));
   });
 

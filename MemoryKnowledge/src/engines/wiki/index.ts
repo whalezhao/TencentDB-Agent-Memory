@@ -17,6 +17,7 @@ export type {
   GraphEdge,
   CommunityInfo,
   SearchResult,
+  SearchEvidence,
   SearchResponse,
   RelatedPage,
   ResultLink,

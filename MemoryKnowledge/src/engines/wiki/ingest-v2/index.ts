@@ -23,15 +23,51 @@ import {
 import { parseFileBlocks } from "./file-protocol.js";
 import { parseFrontmatter, buildPage } from "./frontmatter.js";
 import { mergePage, type MergeOptions } from "./merge.js";
-import { chunkText } from "./chunker.js";
+import { chunkTextWithLines } from "./chunker.js";
+import {
+  parseStructuredExtraction,
+  type ExtractedEntity,
+  type ExtractedRelation,
+} from "./structured.js";
 import { slugify, dirForType } from "./slug.js";
 import { isInsideRoot } from "./safe-path.js";
 import { rebuildIndexFile } from "./index-builder.js";
 import { appendIngestLog, appendIngestLogBatch } from "./log-writer.js";
 import { createLogger } from "../../../logger.js";
 import { toSourceText } from "../../../document-converter/index.js";
+import { sha256 } from "../index-db.js";
 
 const log = createLogger("wiki-ingest");
+
+/** A source chunk recorded for evidence/vector retrieval (phase 1). */
+export interface IngestedChunk {
+  /** Source filename relative to raw/sources/ (posix). */
+  sourceFile: string;
+  /** Zero-based chunk index within the source. */
+  chunkIndex: number;
+  /** 1-based inclusive source line range. */
+  startLine: number;
+  endLine: number;
+  text: string;
+  sha: string;
+  /** Wiki page ids produced from this chunk (empty for chunks with no FILE blocks). */
+  pageIds: string[];
+}
+
+/** Structured entities/relations extracted from one chunk's analysis output. */
+export interface ChunkExtraction {
+  sourceFile: string;
+  chunkIndex: number;
+  sourceChunk: string;
+  entities: ExtractedEntity[];
+  relations: ExtractedRelation[];
+}
+
+export interface DetailedExtractResult {
+  candidates: Map<string, string>;
+  chunks: IngestedChunk[];
+  extractions: ChunkExtraction[];
+}
 
 /** generate 解析失败时落盘原文，便于 FILE 协议排查（不改变成功路径）。 */
 export function dumpGenerateFailure(args: {
@@ -90,6 +126,12 @@ export interface IngestOptions {
    *   - "single-stage"：源全文直接产出 FILE 块（少一次 LLM 调用，省 token）。
    */
   mode?: "two-stage" | "single-stage";
+  /**
+   * Source filename used for chunk provenance and frontmatter `sources`.
+   * Defaults to `basename(sourcePath)` (legacy behaviour). runIngestIncremental
+   * passes the posix path relative to raw/sources/ so nested files stay unique.
+   */
+  sourceName?: string;
 }
 
 export interface CommitResult {
@@ -111,21 +153,21 @@ export interface CommitOptions extends MergeOptions {
  *
  * 空候选语义：candidates.size === 0 视为失败（throw），与现有行为一致。
  */
-export async function extractSource(
+export async function extractSourceDetailed(
   projectPath: string,
   sourcePath: string,
   llmConfig: RawLlmConfig,
   existingPages: ExistingPageInfo[],
   options: IngestOptions = {},
-): Promise<Map<string, string>> {
+): Promise<DetailedExtractResult> {
   if (!existsSync(sourcePath)) throw new Error(`源文件不存在: ${sourcePath}`);
   // 原始文件原样落盘，此处按字节读出后交给转换层：
   // 文本类直通，富文档类（docx/pdf/...）转纯文本。转换失败抛 ConvertError，
   // 由 runIngestIncremental 的 try/catch 标记该源 failed，不影响同批其它源。
-  const sourceName = basename(sourcePath);
+  const sourceName = options.sourceName ?? basename(sourcePath);
   const { text: sourceText } = await toSourceText({
     bytes: readFileSync(sourcePath),
-    filename: sourceName,
+    filename: basename(sourcePath),
   });
   // 转换层对空产物已抛明确错误（如扫描件 PDF → SCANNED_PDF_UNSUPPORTED），
   // 此处只是兜底：走到这里说明转换成功但内容确实为空（例如空白的 txt）。
@@ -136,10 +178,17 @@ export async function extractSource(
   const systemPrompt = buildSystemPrompt(template);
   const mode = options.mode ?? "two-stage";
 
-  const chunks =
-    sourceText.length > SOURCE_CHAR_BUDGET
-      ? chunkText(sourceText, { targetChars: SOURCE_CHAR_BUDGET })
-      : [sourceText];
+  // 始终用带行号的 chunker：短源也产生 1 条，供 page_chunk/evidence 落库。
+  const chunks = chunkTextWithLines(sourceText, { targetChars: SOURCE_CHAR_BUDGET });
+  const ingestedChunks: IngestedChunk[] = chunks.map((c, i) => ({
+    sourceFile: sourceName,
+    chunkIndex: i,
+    startLine: c.startLine,
+    endLine: c.endLine,
+    text: c.text,
+    sha: sha256(c.text),
+    pageIds: [],
+  }));
 
   log.info("extractSource 开始", {
     source: sourceName,
@@ -151,9 +200,11 @@ export async function extractSource(
   });
 
   const candidates = new Map<string, string>();
+  const extractions: ChunkExtraction[] = [];
   const warnings: string[] = [];
 
   for (let i = 0; i < chunks.length; i++) {
+    const chunkText = chunks[i].text;
     const chunkLabel = chunks.length > 1 ? `${sourceName} (chunk ${i + 1}/${chunks.length})` : sourceName;
     const tag = chunks.length > 1 ? `${sourceName}#${i + 1}` : sourceName;
 
@@ -162,18 +213,30 @@ export async function extractSource(
       log.debug("阶段A 分析开始", { chunk: tag });
       const analysis = await llm.chat({
         system: buildAnalysisSystemPrompt(template),
-        prompt: buildAnalysisPrompt({ sourceName: chunkLabel, sourceText: chunks[i], existingPages }),
+        prompt: buildAnalysisPrompt({ sourceName: chunkLabel, sourceText: chunkText, existingPages }),
         label: `analysis:${tag}`,
       });
       log.debug("阶段A 分析完成", { chunk: tag, analysisChars: analysis.length, empty: !analysis.trim() });
       log.debug("阶段A 分析内容预览", { chunk: tag, preview: analysis.slice(0, 200) });
+      if (analysis.trim()) {
+        const parsed = parseStructuredExtraction(analysis);
+        if (parsed.entities.length > 0 || parsed.relations.length > 0) {
+          extractions.push({
+            sourceFile: sourceName,
+            chunkIndex: i,
+            sourceChunk: `${sourceName}#${i}`,
+            entities: parsed.entities,
+            relations: parsed.relations,
+          });
+        }
+      }
       const genPrompt = analysis.trim()
-        ? buildGenerateFromAnalysisPrompt({ sourceName: chunkLabel, sourceText: chunks[i], analysis, existingPages })
-        : buildGeneratePrompt({ sourceName: chunkLabel, sourceText: chunks[i], existingPages });
+        ? buildGenerateFromAnalysisPrompt({ sourceName: chunkLabel, sourceText: chunkText, analysis, existingPages })
+        : buildGeneratePrompt({ sourceName: chunkLabel, sourceText: chunkText, existingPages });
       if (!analysis.trim()) log.warn("分析为空，降级单阶段生成", { chunk: tag });
       out = await llm.chat({ system: systemPrompt, prompt: genPrompt, label: `generate:${tag}` });
     } else {
-      const prompt = buildGeneratePrompt({ sourceName: chunkLabel, sourceText: chunks[i], existingPages });
+      const prompt = buildGeneratePrompt({ sourceName: chunkLabel, sourceText: chunkText, existingPages });
       out = await llm.chat({ system: systemPrompt, prompt, label: `generate:${tag}` });
     }
 
@@ -190,6 +253,7 @@ export async function extractSource(
       });
       if (dumpPath) log.warn("generate 无合法 FILE，已落盘", { source: sourceName, dumpPath });
     }
+    const pageIds = new Set<string>();
     for (const f of files) {
       const canonicalPath = canonicalizePagePath(f.path, f.content);
       if (STRUCTURAL_FILES.has(canonicalPath)) {
@@ -197,7 +261,9 @@ export async function extractSource(
         continue;
       }
       candidates.set(canonicalPath, ensureSources(f.content, sourceName));
+      pageIds.add(canonicalPath.replace(/^wiki\//, "").replace(/\.md$/, ""));
     }
+    ingestedChunks[i].pageIds = [...pageIds];
   }
 
   if (candidates.size === 0) {
@@ -207,7 +273,34 @@ export async function extractSource(
     );
   }
 
-  log.info("extractSource 完成", { source: sourceName, candidates: candidates.size, warnings: warnings.length });
+  log.info("extractSource 完成", {
+    source: sourceName,
+    candidates: candidates.size,
+    chunks: ingestedChunks.length,
+    extractions: extractions.length,
+    warnings: warnings.length,
+  });
+  return { candidates, chunks: ingestedChunks, extractions };
+}
+
+/**
+ * 阶段1 兼容入口：只要候选页 Map（现有单测/外部调用不变）。
+ * 新代码应使用 extractSourceDetailed 以取得证据 chunk 与结构化实体关系。
+ */
+export async function extractSource(
+  projectPath: string,
+  sourcePath: string,
+  llmConfig: RawLlmConfig,
+  existingPages: ExistingPageInfo[],
+  options: IngestOptions = {},
+): Promise<Map<string, string>> {
+  const { candidates } = await extractSourceDetailed(
+    projectPath,
+    sourcePath,
+    llmConfig,
+    existingPages,
+    options,
+  );
   return candidates;
 }
 

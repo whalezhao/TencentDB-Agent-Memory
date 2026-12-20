@@ -22,6 +22,7 @@ import {
   type ILlmBindingStore,
 } from "./store/llm-binding-store.js";
 import { createWikiSourceManager, type WikiSourceManager } from "./engines/wiki/index.js";
+import { embeddingFromLlmConfig } from "./engines/wiki/embedding.js";
 import { indexProject, openIndex, syncIndex, getStats, closeIndex, type CodeGraphInstance } from "./engines/code/index.js";
 import { SourceFetcherRegistry } from "./source-fetcher/index.js";
 import { createLogger } from "./logger.js";
@@ -111,6 +112,8 @@ export interface KnowledgeModule {
   instancePool: CodeGraphInstancePool;
   /** Per-instance LLM routing binding (proxy/byo), keyed by service_id. */
   llmBindingStore: ILlmBindingStore;
+  /** Effective LLM + embedding config for a service_id (binding > global env). */
+  resolveLlm: (serviceId: string) => LlmConfig;
   /** 定时自动同步调度器（需显式 start/stop）。 */
   autoSyncScheduler: AutoSyncScheduler;
   /** 定时自动同步的解析后配置（挂载 admin 路由时透出）。 */
@@ -418,7 +421,11 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
         timeoutMs: effectiveLlm.timeoutMs,
         stream: effectiveLlm.stream ?? false,
       },
-      { onProgress, globalLlmLimit },
+      {
+        onProgress,
+        globalLlmLimit,
+        embedding: embeddingFromLlmConfig(effectiveLlm),
+      },
     );
     setInternalStatus("rebuilding-index");
 
@@ -504,7 +511,15 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
           if (pages.length > 0) {
             store.updateWikiStatus(row.service_id, row.wiki_id, { page_count: pages.length });
           }
-          log.info(`[wiki] restored index ${row.wiki_id} (${pages.length} pages)`);
+          // Upgrade path: old index.db has no page_chunk. Backfill chunks and
+          // (when configured) vectors from raw/sources without calling the LLM.
+          const evidence = await wikiMgr.ensureEvidence(
+            row.wiki_id,
+            embeddingFromLlmConfig(resolveLlm(row.service_id)),
+          );
+          log.info(
+            `[wiki] restored index ${row.wiki_id} (${pages.length} pages, evidence backfilled=${evidence.backfilled}: ${evidence.chunks} chunks / ${evidence.vectors} vectors)`,
+          );
         } catch (err) {
           log.warn(`[wiki] failed to restore ${row.wiki_id}: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -537,7 +552,7 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
 
   return {
     wikiService, cgService, wikiMgr, store, instancePool,
-    llmBindingStore, autoSyncScheduler, autoSyncConfig, credentialStore,
+    llmBindingStore, resolveLlm, autoSyncScheduler, autoSyncConfig, credentialStore,
     codeSourceRegistry, wikiSourceRegistry, sshKeyStore,
   };
 }

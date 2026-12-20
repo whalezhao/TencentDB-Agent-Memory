@@ -176,6 +176,10 @@ export function migrate(_db: Db, raw: Database.Database): void {
       api_key        TEXT,
       model          TEXT,
       base_url       TEXT,
+      embedding_base_url   TEXT,
+      embedding_api_key    TEXT,
+      embedding_model      TEXT,
+      embedding_dimensions INTEGER,
       enabled        INTEGER NOT NULL DEFAULT 1,
       updated_at     TEXT NOT NULL
     );
@@ -190,6 +194,11 @@ export function migrate(_db: Db, raw: Database.Database): void {
   // service_id on audit tables is nullable → safe to add to existing dev DBs.
   addColumnIfMissing(raw, "knowledge_wiki_audit", "service_id", "TEXT");
   addColumnIfMissing(raw, "knowledge_code_graph_audit", "service_id", "TEXT");
+  // Per-instance embedding override (optional; global env remains the default).
+  addColumnIfMissing(raw, "llm_binding", "embedding_base_url", "TEXT");
+  addColumnIfMissing(raw, "llm_binding", "embedding_api_key", "TEXT");
+  addColumnIfMissing(raw, "llm_binding", "embedding_model", "TEXT");
+  addColumnIfMissing(raw, "llm_binding", "embedding_dimensions", "INTEGER");
 }
 
 /** True iff the given table exists in the DB. */

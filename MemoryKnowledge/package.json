@@ -17,7 +17,8 @@
     "test:coverage": "vitest run --coverage",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "eval:wiki": "tsx eval/run-wiki-eval.ts"
   },
   "engines": {
     "node": ">=22.0.0"

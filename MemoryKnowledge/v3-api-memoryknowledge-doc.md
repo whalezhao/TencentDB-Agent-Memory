@@ -87,19 +87,19 @@ KS 走 **内网信任模型**，与 MemoryCore 的 user-key 体系不同：
 
 | 模块 | 接口数 | 前缀 |
 |---|---|---|
-| Wiki | 16 | `/v3/wiki/*` |
+| Wiki | 18 | `/v3/wiki/*` |
 | Code-Graph | 14 | `/v3/code-graph/*` |
 | Tools（Agent 自发现） | 2 | `/v3/tools/*` |
 | Internal LLM-Binding | 3 | `/v3/internal/llm-binding/*` |
 | Auto-Sync | 2 | `/v3/auto-sync/*` |
 
-**合计 37 个接口。**
+**合计 39 个接口。**
 
 ---
 
 ## 3. 接口明细
 
-## 3.1 Wiki（16）
+## 3.1 Wiki（18）
 
 > 注释写"15 endpoints"，实际代码 16 个（多一个 `update-meta`）。
 > 分两类：**id-only**（仅 `x-tdai-service-id` + `wiki_id`，跨租户 404）与 **with-team**（需 `team_id`）。
@@ -314,7 +314,13 @@ POST /v3/wiki/raw/write
 
 ### POST /v3/wiki/search
 
-全文搜索（BM25，id-only）。**非 `ready` 返回空结果（非错误）**。
+混合检索（id-only）：页面级 BM25 + 源文件 chunk 向量召回，使用 RRF（k=60）融合；
+可选图扩展在融合结果上跑 Personalized PageRank（damping 0.85）。**非 `ready` 返回空结果（非错误）**。
+
+- 未配置 embedding（`LLM_EMBEDDING_BASE_URL`/`MODEL` 或 per-instance binding）或调用失败时，
+  自动降级为**纯 BM25**，行为与改造前一致。
+- 每条结果带 `evidence`：命中源文件、1-based 行号区间与原文片段；没有 chunk 索引时省略。
+- `snippet` 改为命中源片段（无 evidence 时回退页面摘要），字段类型不变。
 
 **请求体**
 
@@ -323,11 +329,20 @@ POST /v3/wiki/raw/write
 | wiki_id | string | 是 | Wiki ID |
 | query | string | 是 | 检索词 |
 | limit | number | 否 | 默认 20 |
-| hop | number | 否 | 图谱扩展跳数，整数 0–5 |
-| decay | number | 否 | 衰减系数 0–1 |
-| minScore | number | 否 | 最低相关度（非负） |
+| hop | number | 否 | 图扩展跳数，整数 0–5（>0 走 PPR） |
+| decay | number | 否 | 每跳衰减系数 0–1（兼容旧 BFS 语义） |
+| minScore | number | 否 | 最低最终得分（非负；融合分已归一到 BM25 量级） |
 
-**响应** `data`：`{ results, links, count }`。
+**响应** `data`：`{ results, links, count }`。`results[]` 主要字段：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| path / title / type | string | 页面路径、标题、类型 |
+| score | number | 融合后的相关度（查询内相对值） |
+| hop / via | number / string | 命中页距种子页的跳数与上一跳标题 |
+| snippet | string | 命中源片段（query 居中截断）；无 evidence 时为页面摘要 |
+| evidence | `{file,start_line,end_line,quote,chunk_index?}[]` | 原始来源定位（最多 3 条） |
+| related | `{title,path,type,direction}[]` | wikilink 邻居 |
 
 **错误**：`400`(query 缺失 / hop/decay/minScore 越界)、`404`。
 
@@ -339,7 +354,61 @@ POST /v3/wiki/search
 { "wiki_id": "wiki-a1b2c3d4", "query": "发版", "limit": 10 }
 
 // 响应
-{ "code": 0, "message": "ok", "data": { "results": [ { "ref": "page/发版计划", "title": "发版计划" } ], "links": [], "count": 1 } }
+{
+  "code": 0, "message": "ok",
+  "data": {
+    "results": [{
+      "path": "wiki/concepts/发版计划.md",
+      "title": "发版计划",
+      "type": "concept",
+      "score": 12.4,
+      "hop": 0,
+      "snippet": "……每周四发版，灰度 10% 观察 30 分钟……",
+      "evidence": [{
+        "file": "release.md",
+        "start_line": 12,
+        "end_line": 28,
+        "quote": "……每周四发版，灰度 10% 观察 30 分钟……",
+        "chunk_index": 0
+      }],
+      "related": []
+    }],
+    "links": [],
+    "count": 1
+  }
+}
+```
+
+### POST /v3/wiki/reindex
+
+从 `raw/sources/` 重新切块并重建索引（BM25 / page_meta / 图 / evidence chunk，配置了
+embedding 时同时重建向量），**不调用 ingest LLM**。用于存量 wiki 升级后补 evidence，
+或手工改文件后重建。需要 `x-tdai-service-id`；服务端启用 `KNOWLEDGE_SERVICE_KEY` 时
+该端点不在只读白名单，需正常 Bearer 鉴权。
+
+**请求体**
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| wiki_id | string | 是 | Wiki ID |
+| with_embedding | boolean | 否 | 默认 true；false 时只重建 chunk，不调 embedding |
+
+**响应** `data`：`{ wiki_id, page_count, edges, broken_links, orphan_pages, embedding_used }`。
+
+**错误**：`400`（参数/重建失败）、`404`、`409`（wiki 正在 build）。
+
+> 升级路径会自动回填：服务启动时对每个 ready wiki 检查 `page_chunk`，为空则用同一
+> reindex 逻辑从 `raw/sources/` 补齐；首次检索也会触发一次懒回填（进程内按 wiki+模型去重）。
+
+**示例**
+
+```json
+// 请求
+POST /v3/wiki/reindex
+{ "wiki_id": "wiki-a1b2c3d4", "with_embedding": true }
+
+// 响应
+{ "code": 0, "message": "ok", "data": { "wiki_id": "wiki-a1b2c3d4", "page_count": 42, "edges": 87, "broken_links": 2, "orphan_pages": 5, "embedding_used": true } }
 ```
 
 ---
@@ -588,7 +657,14 @@ upsert binding（`proxy`\|`byo`）。**幂等**：重复 set 覆盖。
 | proxy_base_url | string | proxy 必填 | 代理 LLM 地址 |
 | base_url | string | byo 必填 | 自建 LLM 地址 |
 | api_key | string | 首次必填 | 已存在记录不传则保留原值 |
+| embedding_base_url | string | 否 | 该实例的 OpenAI 兼容 embedding 地址；不传保留原值 |
+| embedding_api_key | string | 否 | embedding key；不传保留原值，null 清空 |
+| embedding_model | string | 否 | embedding 模型名；不传保留原值 |
+| embedding_dimensions | number | 否 | 可选输出维度 |
 | enabled | boolean | 否 | 默认 true |
+
+> embedding 字段是**可选覆盖**：未配置时回落到全局 `LLM_EMBEDDING_*` 环境变量；
+> 两者都缺失则 wiki 检索走纯 BM25（不报错）。
 
 **响应** `data`：`{ service_id, mode, enabled, updated_at }`（**不含 api_key**）。
 
@@ -605,6 +681,7 @@ upsert binding（`proxy`\|`byo`）。**幂等**：重复 set 覆盖。
 | bound | boolean | 是否已配置 binding |
 | mode | string\|null | `proxy` / `byo`；未配置为 `null` |
 | enabled | boolean | 是否启用；未配置为 `false` |
+| embedding_configured | boolean | 该 binding 是否配置了 embedding 地址+模型 |
 
 > 未配置时返回 `{ bound: false, mode: null, enabled: false }`。
 
@@ -612,7 +689,7 @@ upsert binding（`proxy`\|`byo`）。**幂等**：重复 set 覆盖。
 
 列出全部 binding（**不需要 `x-tdai-service-id` 头**）。
 
-**响应** `data`：`{ items: [{ service_id, mode, proxy_base_url, base_url, has_api_key, enabled }] }`。
+**响应** `data`：`{ items: [{ service_id, mode, proxy_base_url, base_url, has_api_key, embedding_base_url, embedding_model, embedding_dimensions, has_embedding_api_key, enabled }] }`。
 
 ---
 
@@ -650,7 +727,7 @@ upsert binding（`proxy`\|`byo`）。**幂等**：重复 set 覆盖。
 
 | 文件 | 注释声明 | 实际 | 差异 |
 |---|---|---|---|
-| `wiki.ts` | 15 endpoints | 16 | 多 `update-meta` |
+| `wiki.ts` | 15 endpoints | 18 | 多 `formats` / `update-meta` / `reindex` |
 | `code-graph.ts` | 13 endpoints | 14 | 多 `update-meta` |
 
 ### 4.3 幂等约定汇总

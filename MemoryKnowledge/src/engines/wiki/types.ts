@@ -35,6 +35,10 @@ export interface GraphEdge {
   source: string;
   target: string;
   weight: number;
+  /** Typed entity edge label (phase 2); absent for plain [[wikilink]] edges. */
+  label?: string;
+  /** Coarse edge kind, e.g. "wikilink" | "uses" | "part_of". */
+  kind?: string;
 }
 
 export interface CommunityInfo {
@@ -67,18 +71,35 @@ export interface ResultLink {
   weight: number;
 }
 
+/** Source-level evidence for a hit: original file + 1-based line range + quote. */
+export interface SearchEvidence {
+  /** Source file (relative to raw/sources/), e.g. "redis.md". */
+  file: string;
+  /** 1-based, inclusive. */
+  start_line: number;
+  /** 1-based, inclusive. */
+  end_line: number;
+  /** Snippet from the matched chunk (query-centred, truncated). */
+  quote: string;
+  /** Zero-based chunk index within the source file (diagnostic). */
+  chunk_index?: number;
+}
+
 export interface SearchResult {
   path: string;
   title: string;
+  /** Query-centred snippet from the best-matching source chunk; falls back to page summary. */
   snippet: string;
   score: number;
   type: string;
-  /** Min hop distance from a BM25 seed. 0 = direct BM25 hit, >0 = graph-expanded. */
+  /** Min hop distance from a BM25/vector seed. 0 = direct text hit, >0 = graph-expanded. */
   hop?: number;
   /** Title of the previous-hop page on the shortest path (only when hop > 0). */
   via?: string;
   /** Wikilink neighbours (out + in), de-duplicated and capped. */
   related?: RelatedPage[];
+  /** Original-source snippets backing this hit (phase 1). Absent when no chunk is indexed. */
+  evidence?: SearchEvidence[];
 }
 
 export interface SearchResponse {
