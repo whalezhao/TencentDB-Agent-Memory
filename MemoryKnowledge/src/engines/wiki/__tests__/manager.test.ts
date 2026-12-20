@@ -557,3 +557,99 @@ describe("failed extraction preserves evidence", () => {
     }
   });
 });
+
+
+describe("allMergeFailed preserves previous evidence", () => {
+  it("does not invalidate or rewrite chunks when every merge fails", async () => {
+    const root = mkdtempSync(join(tmpdir(), "wiki-merge-fail-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "wiki-data-"));
+    const concepts = join(root, "wiki", "concepts");
+    const sources = join(root, "raw", "sources");
+    mkdirSync(concepts, { recursive: true });
+    mkdirSync(sources, { recursive: true });
+    writeFileSync(join(sources, "cache.md"), "## Cache\n\nNew source v2.");
+    writeFileSync(
+      join(concepts, "cache.md"),
+      buildPage({ type: "concept", title: "Cache", sources: ["cache.md"] }, "Old cache body about eviction."),
+    );
+    writeFileSync(
+      join(concepts, "other.md"),
+      buildPage({ type: "concept", title: "Other" }, "Other page."),
+    );
+
+    const mgr = createWikiSourceManager(dataDir);
+    try {
+      mgr.register({ name: "w", path: root });
+      withWriteDb(root, (db) => {
+        writePageChunks(db, [
+          {
+            page_id: "concepts/cache",
+            source_file: "cache.md",
+            chunk_index: 0,
+            start_line: 1,
+            end_line: 1,
+            text: "Old evidence.",
+            sha: "old-sha",
+          },
+        ]);
+        writeEntityEdges(db, [
+          {
+            source_id: "concepts/cache",
+            target_id: "concepts/other",
+            label: "related",
+            kind: "related",
+            source_file: "cache.md",
+            source_chunk: "cache.md#0",
+            weight: 1,
+          },
+        ]);
+      });
+      evictWikiDb("w");
+
+      const fakeLlm = {
+        config: {
+          protocol: "openai",
+          baseUrl: "http://unused",
+          apiKey: "x",
+          model: "fake",
+          maxTokens: 1000,
+          timeoutMs: 1000,
+          stream: false,
+        },
+        async chat(params: { label?: string }) {
+          const label = params.label ?? "";
+          if (label.startsWith("analysis:")) return "Analysis: Cache entity.";
+          if (label.startsWith("generate:")) {
+            return [
+              '<<<FILE path="wiki/concepts/cache.md">>>',
+              "---",
+              "type: concept",
+              "title: Cache",
+              "sources: [cache.md]",
+              "---",
+              "",
+              "New candidate body about cache.",
+              "<<<END>>>",
+            ].join("\n");
+          }
+          if (label.startsWith("merge-")) throw new Error("merge failure");
+          return "";
+        },
+      } as never;
+
+      await expect(mgr.ingest("w", {}, { llm: fakeLlm })).rejects.toThrow(/failed to ingest/);
+
+      const preserved = withWriteDb(root, (db) => ({
+        chunks: readPageChunks(db),
+        edges: readEntityEdges(db),
+      }));
+      expect(preserved.chunks.map((c) => c.source_file)).toContain("cache.md");
+      expect(preserved.edges).toHaveLength(1);
+      expect(preserved.edges[0]).toMatchObject({ source_file: "cache.md", target_id: "concepts/other" });
+    } finally {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});

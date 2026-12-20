@@ -72,6 +72,7 @@ import {
 } from "./hybrid-search.js";
 import { chunkTextWithLines } from "./ingest-v2/chunker.js";
 import type { IngestedChunk, ChunkExtraction } from "./ingest-v2/index.js";
+import type { LlmClient } from "./ingest-v2/llm.js";
 import { createLogger } from "../../logger.js";
 import { withSpan } from "../../telemetry.js";
 import { getIngestConcurrency } from "../../config.js";
@@ -206,6 +207,8 @@ export interface IngestExecOptions {
   globalLlmLimit?: LimitFunction;
   /** Optional embedding config for chunk vectors (absent/failing → BM25 only). */
   embedding?: EmbeddingConfig | null;
+  /** Test-only injected LLM client (bypasses llmConfig/createLlmClient). */
+  llm?: LlmClient;
 }
 
 export interface EvidenceBackfillResult {
@@ -871,6 +874,7 @@ export async function runIngestIncremental(
   llmConfig: any,
   onProgress?: ProgressFn,
   globalLlmLimit?: LimitFunction,
+  injectedLlm?: LlmClient,
 ): Promise<IngestOutcome> {
   const { extractSourceDetailed, commitCandidates, scanExistingPages } = await import("./ingest-v2/index.js");
   const report = createThrottledProgressFn(onProgress);
@@ -929,7 +933,10 @@ export async function runIngestIncremental(
         const detail = await withSpan("ingest-source", async (span) => {
           span.setAttribute("source.name", d.filename);
           const run = () =>
-            extractSourceDetailed(projectPath, d.abs, llmConfig, existingPages, { sourceName: d.filename });
+            extractSourceDetailed(projectPath, d.abs, llmConfig, existingPages, {
+              sourceName: d.filename,
+              ...(injectedLlm ? { llm: injectedLlm } : {}),
+            });
           return globalLlmLimit ? globalLlmLimit(run) : run();
         });
         completed++;
@@ -1010,8 +1017,8 @@ export async function runIngestIncremental(
 
   // B-1：仅在有候选需 merge/overview 时建 client；失败不 throw，保证上层仍能写 source 状态。
   // 纯 no-op（toIngest=0）或抽取全失败时不建 client（commit 只 rebuild index，不调 LLM）。
-  let llm: import("./ingest-v2/llm.js").LlmClient | undefined;
-  if (allCandidates.length > 0) {
+  let llm: import("./ingest-v2/llm.js").LlmClient | undefined = injectedLlm;
+  if (!llm && allCandidates.length > 0) {
     try {
       const { createLlmClient } = await import("./ingest-v2/llm.js");
       llm = createLlmClient(llmConfig);
@@ -1822,6 +1829,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         llmConfig,
         opts?.onProgress,
         opts?.globalLlmLimit,
+        opts?.llm,
       );
     });
 
@@ -1850,7 +1858,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         return outcome.results;
       }
 
-      // Chunk evidence + embeddings for successfully re-extracted/merged sources
+// Chunk evidence + embeddings for successfully re-extracted/merged sources
       // only. Failed sources (extraction failure or all-merge-failed) keep their
       // previous pages/evidence instead of being invalidated.
       const { chunks, extractions, invalidateSources } = selectIngestArtifacts(outcome);
