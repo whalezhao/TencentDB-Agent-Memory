@@ -4,6 +4,7 @@ import {
   buildEntityGraphEdges,
   entityNodeId,
   entityPprSearch,
+  fuseEntityPprWithPagePpr,
   rankEntityPprWithBfs,
 } from "../entity-graph.js";
 import type { WikiPage } from "../types.js";
@@ -142,6 +143,29 @@ describe("entity graph", () => {
       noFallback: true,
     });
     expect(hits).toEqual([]);
+  });
+
+  it("treats page-PPR results as a strict floor and appends only entity-PPR extras", () => {
+    const pagePpr = [
+      { id: "a", score: 10, hop: 0 },
+      { id: "b", score: 5, hop: 1 },
+      { id: "c", score: 4, hop: 1 },
+    ];
+    const entityPpr = [
+      { id: "c", score: 99, hop: 2 },
+      { id: "d", score: 3, hop: 2 },
+      { id: "e", score: 2, hop: 2 },
+    ];
+    // Page-PPR order and scores are never promoted/demoted by entity-PPR.
+    expect(fuseEntityPprWithPagePpr(pagePpr, entityPpr, 4)).toEqual([
+      pagePpr[0],
+      pagePpr[1],
+      pagePpr[2],
+      entityPpr[1],
+    ]);
+    // Full page-PPR top-K (>= limit) ignores entity-PPR entirely.
+    expect(fuseEntityPprWithPagePpr(pagePpr, entityPpr, 2)).toEqual(pagePpr.slice(0, 2));
+    expect(fuseEntityPprWithPagePpr(pagePpr, entityPpr, 0)).toEqual([]);
   });
 
   it("keeps BFS candidates in the union and boosts query-relevant pages", () => {

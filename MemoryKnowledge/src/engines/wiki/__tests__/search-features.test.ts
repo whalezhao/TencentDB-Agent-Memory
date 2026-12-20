@@ -166,6 +166,24 @@ describe("search feature integration", () => {
     expect(beta).toBeDefined();
     expect(beta!.hop).toBe(2);
     expect(beta!.score).toBeGreaterThan(0);
+
+    // Entity-PPR never demotes the page-PPR baseline: its full result list is
+    // preserved verbatim as the prefix, extras only fill unused slots.
+    const ppr = await mgr.search("w", "Alpha", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding: null,
+      graphMode: "ppr",
+    });
+    expect(ppr.results.length).toBeLessThan(10);
+    expect(res.results.slice(0, ppr.results.length).map((r) => r.path)).toEqual(
+      ppr.results.map((r) => r.path),
+    );
+    expect(res.results.slice(0, ppr.results.length).map((r) => r.score)).toEqual(
+      ppr.results.map((r) => r.score),
+    );
   });
 
   it("force backfill never prunes source_chunk, page_chunk_link or chunk_vec", async () => {

@@ -37,7 +37,7 @@ import {
   ensureEntityNode,
   isEntityNodeId,
   entityPprSearch,
-  rankEntityPprWithBfs,
+  fuseEntityPprWithPagePpr,
 } from "./entity-graph.js";
 import { rerankFromLlmConfig, rerankHits, type RerankConfig } from "./rerank.js";
 import { rewriteFromLlmConfig, rewriteQuery, type QueryRewriteConfig } from "./query-rewrite.js";
@@ -1625,18 +1625,28 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         }
         if (expandedLists.length > 0) {
           const originalIds = bm25Ranked.map((h) => h.id);
-          const fused = rrfFuseWeighted([
-            { ids: originalIds, weight: 2 },
-            ...expandedLists.map((ids) => ({ ids, weight: 1 })),
-          ]);
-          const maxOrig = bm25Ranked.reduce((m, h) => Math.max(m, h.score), 0);
-          const maxFused = Math.max(0, ...fused.values());
-          const scale = maxFused > 0 ? Math.max(maxOrig, 1) / maxFused : 1;
-          const fusedList = [...fused.entries()]
-            .map(([id, score]) => ({ id, score: score * scale }))
-            .sort((a, b) => b.score - a.score);
-          bm25Ranked = fusedList;
-          bm25 = fusedList;
+          const originalSet = new Set(originalIds);
+          // Expansions only supplement results the original query missed. Keep
+          // every original hit in its exact original order: 5 expanded keyword
+          // lists must never outvote and reorder the original top-K.
+          const expandedFused = rrfFuseWeighted(
+            expandedLists.map((ids) => ({ ids, weight: 1 })),
+          );
+          const extra = [...expandedFused.entries()]
+            .filter(([id]) => !originalSet.has(id))
+            .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+          if (extra.length > 0) {
+            const positiveScores = bm25Ranked.map((h) => h.score).filter((s) => s > 0);
+            const tail =
+              positiveScores.length > 0
+                ? Math.min(...positiveScores) * 0.5
+                : 1;
+            const maxExtra = Math.max(0, ...extra.map(([, score]) => score));
+            const scale = maxExtra > 0 ? tail / maxExtra : 1;
+            const extraHits = extra.map(([id, score]) => ({ id, score: score * scale }));
+            bm25Ranked = [...bm25Ranked, ...extraHits];
+            bm25 = bm25Ranked;
+          }
         }
       }
     }
@@ -1837,11 +1847,38 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       try {
         const bfsOpts = { hop, decay, minScore, maxNodes: EXPANSION_CAP };
         const bfsHits = graphMultiHopSearch(pg.graph, seeds, bfsOpts).slice(0, finalLimit);
+        // Page-PPR result used as both the default graph mode and the strict
+        // floor for explicit entity-ppr (so entity mode never ranks below PPR).
+        const pagePprForQuery = (pure: boolean): GraphSearchHit[] => {
+          const pprAll = pprSearch(pg.digraph, seeds, {
+            ...bfsOpts,
+            damping: 0.85,
+            fallbackGraph: pg.graph,
+          });
+          const pprHits = pprAll.slice(0, finalLimit);
+          if (pure) return pprHits;
+          // PPR safety + query-aware rerank: if PPR covers the BFS top-K,
+          // use its order; otherwise keep the BFS candidate set (no recall
+          // regression) and re-rank it with PPR mass + query title/snippet
+          // relevance (so a query-relevant two-hop target can beat BFS order).
+          const pprIds = new Set(pprHits.map((h) => h.id));
+          const coversBfs = bfsHits.every((h) => pprIds.has(h.id));
+          if (coversBfs) return pprHits;
+          const relevance = new Map<string, number>();
+          for (const h of bfsHits) {
+            const meta = metaById.get(h.id);
+            if (!meta) continue;
+            relevance.set(h.id, lexicalChunkScore(`${meta.title} ${meta.snippet}`, tokens));
+          }
+          const maxSeed = seeds.reduce((m, s) => Math.max(m, s.score), 0);
+          return rerankPprWithQuery(bfsHits, pprAll, relevance, maxSeed * decay);
+        };
         // Explicit opt-in only: default graph expansion stays identical to baseline.
         const useEntityPpr = options.graphMode === "entity-ppr";
         if (options.graphMode === "bfs") {
           hits = bfsHits;
         } else if (useEntityPpr) {
+          const pagePprHits = pagePprForQuery(false);
           const visiblePageIds = new Set<string>();
           for (const m of metaById.values()) if (!HIDDEN_TYPES.has(m.type)) visiblePageIds.add(m.id);
           const entityHits = entityPprSearch(pg.entityDigraph, seeds, {
@@ -1851,54 +1888,12 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
             pageIds: visiblePageIds,
             noFallback: true,
           });
-          if (entityHits.length > 0) {
-            const relevance = new Map<string, number>();
-            const seenIds = new Set<string>();
-            for (const h of [...bfsHits, ...entityHits]) {
-              if (seenIds.has(h.id)) continue;
-              seenIds.add(h.id);
-              const meta = metaById.get(h.id);
-              if (!meta) continue;
-              relevance.set(h.id, lexicalChunkScore(`${meta.title} ${meta.snippet}`, tokens));
-            }
-            const maxSeed = seeds.reduce((m, s) => Math.max(m, s.score), 0);
-            hits = rankEntityPprWithBfs(bfsHits, entityHits, relevance, maxSeed * decay).slice(
-              0,
-              finalLimit,
-            );
-          } else {
-            // Entity graph failed/unavailable → BFS safety floor.
-            hits = bfsHits;
-          }
+          // Keep page-PPR order verbatim as the floor; append entity-only
+          // discoveries when page-PPR reaches fewer than `finalLimit` pages.
+          hits = fuseEntityPprWithPagePpr(pagePprHits, entityHits, finalLimit);
+          if (hits.length === 0) hits = bfsHits;
         } else {
-          const pprAll = pprSearch(pg.digraph, seeds, {
-            ...bfsOpts,
-            damping: 0.85,
-            fallbackGraph: pg.graph,
-          });
-          const pprHits = pprAll.slice(0, finalLimit);
-          if (options.graphMode === "ppr-pure") {
-            hits = pprHits;
-          } else {
-            // PPR safety + query-aware rerank: if PPR covers the BFS top-K,
-            // use its order; otherwise keep the BFS candidate set (no recall
-            // regression) and re-rank it with PPR mass + query title/snippet
-            // relevance (so a query-relevant two-hop target can beat BFS order).
-            const pprIds = new Set(pprHits.map((h) => h.id));
-            const coversBfs = bfsHits.every((h) => pprIds.has(h.id));
-            if (coversBfs) {
-              hits = pprHits;
-            } else {
-              const relevance = new Map<string, number>();
-              for (const h of bfsHits) {
-                const meta = metaById.get(h.id);
-                if (!meta) continue;
-                relevance.set(h.id, lexicalChunkScore(`${meta.title} ${meta.snippet}`, tokens));
-              }
-              const maxSeed = seeds.reduce((m, s) => Math.max(m, s.score), 0);
-              hits = rerankPprWithQuery(bfsHits, pprAll, relevance, maxSeed * decay);
-            }
-          }
+          hits = pagePprForQuery(options.graphMode === "ppr-pure");
         }
       } catch (err) {
         log.warn("图扩展失败，降级为直接命中", { name, error: String(err) });

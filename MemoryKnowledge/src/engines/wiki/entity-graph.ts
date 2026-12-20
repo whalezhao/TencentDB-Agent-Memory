@@ -437,6 +437,40 @@ export function entityPprSearch(
 }
 
 /**
+ * Preserve the page-PPR result as a strict floor, then append entity-PPR
+ * discoveries only in unused result slots. Returning the page-PPR ordering
+ * verbatim for the full top-K guarantees entity-ppr never regresses below PPR;
+ * entity-only pages still surface when page-PPR reaches fewer than `limit`
+ * pages (e.g. no wikilinks, only shared entities).
+ */
+export function fuseEntityPprWithPagePpr(
+  pagePprHits: GraphSearchHit[],
+  entityPprHits: GraphSearchHit[],
+  limit: number,
+): GraphSearchHit[] {
+  const max = Math.max(0, limit);
+  if (max === 0) return [];
+  const out: GraphSearchHit[] = [];
+  const seen = new Set<string>();
+  for (const hit of pagePprHits) {
+    if (out.length >= max) return out;
+    if (seen.has(hit.id)) continue;
+    seen.add(hit.id);
+    out.push(hit);
+  }
+  if (out.length >= max) return out;
+  const extras = [...entityPprHits]
+    .filter((hit) => !seen.has(hit.id))
+    .sort((a, b) => b.score - a.score || a.hop - b.hop || a.id.localeCompare(b.id));
+  for (const hit of extras) {
+    if (out.length >= max) break;
+    seen.add(hit.id);
+    out.push(hit);
+  }
+  return out;
+}
+
+/**
  * Union BFS top-K (safety candidate floor) with entity-PPR discoveries and
  * rerank using query relevance. BFS hits keep their score when PPR has none;
  * PPR hits use their PPR score; query relevance adds a bounded boost.
