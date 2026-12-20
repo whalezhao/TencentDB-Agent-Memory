@@ -843,6 +843,21 @@ interface IngestOutcome {
 }
 
 /**
+ * 只从成功源产出 chunk/edge 并清理其旧衍生行。
+ * 抽取失败或 all-merge-failed 的源保留既有可检索证据，不能被 invalidate。
+ */
+export function selectIngestArtifacts(
+  outcome: Pick<IngestOutcome, "processed" | "chunks" | "extractions">,
+): { chunks: IngestedChunk[]; extractions: ChunkExtraction[]; invalidateSources: string[] } {
+  const okSources = new Set(outcome.processed.filter((p) => p.ok).map((p) => p.filename));
+  return {
+    chunks: outcome.chunks.filter((c) => okSources.has(c.sourceFile)),
+    extractions: outcome.extractions.filter((e) => okSources.has(e.sourceFile)),
+    invalidateSources: [...okSources],
+  };
+}
+
+/**
  * 增量抽取（设计 003 §3.6 + wiki-ingest-optimization）：
  * 阶段1 并行 LLM 抽取 → 已删源级联清理 → 阶段2 串行 merge 落盘 → overview。
  * 不在此更新 source 表 / 不重建索引——那些交由 ingest() 在同一事务内完成（强一致）。
@@ -1835,17 +1850,12 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         return outcome.results;
       }
 
-      // Chunk evidence + embeddings for re-extracted sources only (unchanged
-      // sources keep their page_chunk/chunk_vec rows untouched).
-      const artifacts = await prepareChunkArtifacts(pages, outcome.chunks, opts?.embedding);
-      const entityEdges = buildEntityEdges(pages, outcome.extractions);
-      // Only replace derived rows for sources we actually re-extracted/merged.
-      // A source whose LLM extraction failed keeps its previous pages/evidence,
-      // so invalidating it would silently drop searchable chunk/vector/edge data.
-      const chunkedSources = new Set(outcome.chunks.map((c) => c.sourceFile));
-      const invalidateSources = outcome.processed
-        .filter((p) => p.ok || chunkedSources.has(p.filename))
-        .map((p) => p.filename);
+      // Chunk evidence + embeddings for successfully re-extracted/merged sources
+      // only. Failed sources (extraction failure or all-merge-failed) keep their
+      // previous pages/evidence instead of being invalidated.
+      const { chunks, extractions, invalidateSources } = selectIngestArtifacts(outcome);
+      const artifacts = await prepareChunkArtifacts(pages, chunks, opts?.embedding);
+      const entityEdges = buildEntityEdges(pages, extractions);
 
       const stats = withWriteDb(projectPath, (db) => {
         const s = writeIndex(db, pages, {

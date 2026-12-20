@@ -3,7 +3,7 @@ import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildEntityEdges, createWikiSourceManager } from "../manager.js";
+import { buildEntityEdges, createWikiSourceManager, selectIngestArtifacts } from "../manager.js";
 import { buildPage } from "../ingest-v2/frontmatter.js";
 import {
   evictWikiDb,
@@ -204,6 +204,40 @@ describe("incremental ingest failure isolation", () => {
       rmSync(root, { recursive: true, force: true });
       rmSync(dataDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("allMergeFailed source preserves evidence", () => {
+  it("excludes all-merge-failed sources from invalidation and new artifacts", () => {
+    const chunk = (sourceFile: string, pageId: string) => ({
+      sourceFile,
+      chunkIndex: 0,
+      startLine: 1,
+      endLine: 1,
+      text: "evidence text",
+      sha: `sha-${sourceFile}`,
+      pageIds: [pageId],
+    });
+    const extraction = (sourceFile: string): ChunkExtraction => ({
+      sourceFile,
+      chunkIndex: 0,
+      sourceChunk: `${sourceFile}#0`,
+      entities: [],
+      relations: [],
+    });
+    const outcome = {
+      processed: [
+        { filename: "ok.md", sha256: "ok", size: 1, ok: true, error: null },
+        { filename: "merge-failed.md", sha256: "fail", size: 1, ok: false, error: "all candidates merge failed" },
+      ],
+      chunks: [chunk("ok.md", "concepts/ok"), chunk("merge-failed.md", "concepts/old")],
+      extractions: [extraction("ok.md"), extraction("merge-failed.md")],
+    };
+
+    const selected = selectIngestArtifacts(outcome);
+    expect(selected.invalidateSources).toEqual(["ok.md"]);
+    expect(selected.chunks.map((c) => c.sourceFile)).toEqual(["ok.md"]);
+    expect(selected.extractions.map((e) => e.sourceFile)).toEqual(["ok.md"]);
   });
 });
 
