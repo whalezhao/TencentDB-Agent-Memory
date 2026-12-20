@@ -4,21 +4,21 @@ import { graphMultiHopSearch, pprSearch } from "../graph-search.js";
 
 function typedGraph(): Graph {
   const g = new Graph({ multi: false, type: "directed" });
-  for (const id of ["seed", "l1", "l2", "l3", "l4", "hub", "far"]) {
+  for (const id of ["seed", "a", "b", "x", "y"]) {
     g.addNode(id, { label: id });
   }
-  // Four outgoing wiki paths converge on `hub`: PPR should rank `hub` above
-  // any single-path branch because it receives mass from all of them.
-  for (const id of ["l1", "l2", "l3", "l4"]) {
-    g.addEdge("seed", id, { weight: 1, kind: "wikilink" });
-    g.addEdge(id, "hub", { weight: 1, kind: "uses" });
-  }
-  g.addEdge("hub", "far", { weight: 1, kind: "related" });
+  // `x` is reached at hop 2 through two paths (a and b); `y` through one (a).
+  // PPR should rank the multi-path node above the single-path node in that layer.
+  g.addEdge("seed", "a", { weight: 1, kind: "wikilink" });
+  g.addEdge("seed", "b", { weight: 1, kind: "wikilink" });
+  g.addEdge("a", "x", { weight: 1, kind: "uses" });
+  g.addEdge("b", "x", { weight: 1, kind: "uses" });
+  g.addEdge("a", "y", { weight: 1, kind: "related" });
   return g;
 }
 
 describe("pprSearch", () => {
-  it("ranks a node reached through multiple entity edges above single-path nodes", () => {
+  it("ranks a node reached through multiple paths above a single-path node in the same layer", () => {
     const hits = pprSearch(typedGraph(), [{ id: "seed", score: 10 }], {
       hop: 3,
       decay: 1,
@@ -27,12 +27,11 @@ describe("pprSearch", () => {
     });
     const score = (id: string) => hits.find((h) => h.id === id)?.score ?? -1;
 
-    expect(score("hub")).toBeGreaterThan(score("l1"));
-    expect(score("hub")).toBeGreaterThan(score("l2"));
-    expect(score("far")).toBeGreaterThan(0);
+    expect(score("x")).toBeGreaterThan(score("y"));
+    expect(score("y")).toBeGreaterThan(0);
     // Seeds stay at hop 0 and keep their original score.
     expect(hits.find((h) => h.id === "seed")).toMatchObject({ hop: 0, score: 10 });
-    expect(hits.find((h) => h.id === "hub")?.hop).toBe(2);
+    expect(hits.find((h) => h.id === "x")?.hop).toBe(2);
   });
 
   it("maps decay/minScore/hop onto the PPR result", () => {
@@ -45,11 +44,31 @@ describe("pprSearch", () => {
     // decay=0 zeroes every expanded node; only the seed survives.
     expect(withDecay.map((h) => h.id)).toEqual(["seed"]);
 
-    const withMin = pprSearch(typedGraph(), [{ id: "seed", score: 10 }], { ...base, minScore: 5 });
+    const withMin = pprSearch(typedGraph(), [{ id: "seed", score: 10 }], {
+      ...base,
+      decay: 0.5,
+      minScore: 6,
+    });
     expect(withMin.map((h) => h.id)).toEqual(["seed"]);
 
     const oneHop = pprSearch(typedGraph(), [{ id: "seed", score: 10 }], { ...base, hop: 1 });
-    expect(oneHop.map((h) => h.id).sort()).toEqual(["l1", "l2", "l3", "l4", "seed"]);
+    expect(oneHop.map((h) => h.id).sort()).toEqual(["a", "b", "seed"]);
+  });
+
+  it("reaches pages that only link *into* a seed (legacy BFS reachability)", () => {
+    const incomingOnly = new Graph({ multi: false, type: "directed" });
+    incomingOnly.addNode("seed", { label: "seed" });
+    incomingOnly.addNode("incoming", { label: "incoming" });
+    incomingOnly.addEdge("incoming", "seed", { weight: 1 });
+
+    const hits = pprSearch(incomingOnly, [{ id: "seed", score: 5 }], {
+      hop: 1,
+      decay: 0.5,
+      minScore: 0,
+    });
+    const incoming = hits.find((h) => h.id === "incoming");
+    expect(incoming?.hop).toBe(1);
+    expect(incoming?.score).toBeGreaterThan(0);
   });
 
   it("falls back to the undirected BFS graph on an unusable graph", () => {
@@ -58,12 +77,10 @@ describe("pprSearch", () => {
     undirected.addNode("b", { label: "b" });
     undirected.addEdge("a", "b", { weight: 1 });
 
-    const incomingOnly = new Graph({ multi: false, type: "directed" });
-    incomingOnly.addNode("a", { label: "a" });
-    incomingOnly.addNode("b", { label: "b" });
-    incomingOnly.addEdge("b", "a", { weight: 1 }); // a cannot reach b
+    const isolated = new Graph({ multi: false, type: "directed" });
+    isolated.addNode("a", { label: "a" });
 
-    const hits = pprSearch(incomingOnly, [{ id: "a", score: 5 }], {
+    const hits = pprSearch(isolated, [{ id: "a", score: 5 }], {
       hop: 1,
       decay: 0.5,
       minScore: 0,
@@ -73,11 +90,38 @@ describe("pprSearch", () => {
     expect(hits.find((h) => h.id === "b")?.score).toBe(2.5);
   });
 
+  it("does not throw when the BFS fallback itself throws", () => {
+    const broken = new Graph({ multi: false, type: "directed" });
+    broken.addNode("a", { label: "a" });
+    const boom = (): never => {
+      throw new Error("graph unavailable");
+    };
+    broken.outNeighbors = boom as unknown as typeof broken.outNeighbors;
+    broken.neighbors = boom as unknown as typeof broken.neighbors;
+
+    expect(() =>
+      pprSearch(broken, [{ id: "a", score: 1 }], {
+        hop: 1,
+        decay: 0.5,
+        minScore: 0,
+        fallbackGraph: broken,
+      }),
+    ).not.toThrow();
+    expect(
+      pprSearch(broken, [{ id: "a", score: 1 }], {
+        hop: 1,
+        decay: 0.5,
+        minScore: 0,
+        fallbackGraph: broken,
+      }),
+    ).toEqual([]);
+  });
+
   it("keeps BFS behaviour intact and does not mutate input seeds", () => {
     const g = typedGraph();
     const seeds = [{ id: "seed", score: 3 }];
     const bfs = graphMultiHopSearch(g, seeds, { hop: 1, decay: 0.5, minScore: 0 });
-    expect(bfs.map((h) => h.id).sort()).toEqual(["l1", "l2", "l3", "l4", "seed"]);
+    expect(bfs.map((h) => h.id).sort()).toEqual(["a", "b", "seed"]);
     expect(seeds).toEqual([{ id: "seed", score: 3 }]);
   });
 });

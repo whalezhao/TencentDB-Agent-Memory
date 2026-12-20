@@ -511,7 +511,15 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
           if (pages.length > 0) {
             store.updateWikiStatus(row.service_id, row.wiki_id, { page_count: pages.length });
           }
-          log.info(`[wiki] restored index ${row.wiki_id} (${pages.length} pages)`);
+          // Upgrade path: old index.db has no page_chunk. Backfill chunks and
+          // (when configured) vectors from raw/sources without calling the LLM.
+          const evidence = await wikiMgr.ensureEvidence(
+            row.wiki_id,
+            embeddingFromLlmConfig(resolveLlm(row.service_id)),
+          );
+          log.info(
+            `[wiki] restored index ${row.wiki_id} (${pages.length} pages, evidence backfilled=${evidence.backfilled}: ${evidence.chunks} chunks / ${evidence.vectors} vectors)`,
+          );
         } catch (err) {
           log.warn(`[wiki] failed to restore ${row.wiki_id}: ${err instanceof Error ? err.message : String(err)}`);
         }

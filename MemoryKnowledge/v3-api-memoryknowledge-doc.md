@@ -87,19 +87,19 @@ KS 走 **内网信任模型**，与 MemoryCore 的 user-key 体系不同：
 
 | 模块 | 接口数 | 前缀 |
 |---|---|---|
-| Wiki | 16 | `/v3/wiki/*` |
+| Wiki | 18 | `/v3/wiki/*` |
 | Code-Graph | 14 | `/v3/code-graph/*` |
 | Tools（Agent 自发现） | 2 | `/v3/tools/*` |
 | Internal LLM-Binding | 3 | `/v3/internal/llm-binding/*` |
 | Auto-Sync | 2 | `/v3/auto-sync/*` |
 
-**合计 37 个接口。**
+**合计 39 个接口。**
 
 ---
 
 ## 3. 接口明细
 
-## 3.1 Wiki（16）
+## 3.1 Wiki（18）
 
 > 注释写"15 endpoints"，实际代码 16 个（多一个 `update-meta`）。
 > 分两类：**id-only**（仅 `x-tdai-service-id` + `wiki_id`，跨租户 404）与 **with-team**（需 `team_id`）。
@@ -377,6 +377,38 @@ POST /v3/wiki/search
     "count": 1
   }
 }
+```
+
+### POST /v3/wiki/reindex
+
+从 `raw/sources/` 重新切块并重建索引（BM25 / page_meta / 图 / evidence chunk，配置了
+embedding 时同时重建向量），**不调用 ingest LLM**。用于存量 wiki 升级后补 evidence，
+或手工改文件后重建。需要 `x-tdai-service-id`；服务端启用 `KNOWLEDGE_SERVICE_KEY` 时
+该端点不在只读白名单，需正常 Bearer 鉴权。
+
+**请求体**
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| wiki_id | string | 是 | Wiki ID |
+| with_embedding | boolean | 否 | 默认 true；false 时只重建 chunk，不调 embedding |
+
+**响应** `data`：`{ wiki_id, page_count, edges, broken_links, orphan_pages, embedding_used }`。
+
+**错误**：`400`（参数/重建失败）、`404`、`409`（wiki 正在 build）。
+
+> 升级路径会自动回填：服务启动时对每个 ready wiki 检查 `page_chunk`，为空则用同一
+> reindex 逻辑从 `raw/sources/` 补齐；首次检索也会触发一次懒回填（进程内按 wiki+模型去重）。
+
+**示例**
+
+```json
+// 请求
+POST /v3/wiki/reindex
+{ "wiki_id": "wiki-a1b2c3d4", "with_embedding": true }
+
+// 响应
+{ "code": 0, "message": "ok", "data": { "wiki_id": "wiki-a1b2c3d4", "page_count": 42, "edges": 87, "broken_links": 2, "orphan_pages": 5, "embedding_used": true } }
 ```
 
 ---
@@ -695,7 +727,7 @@ upsert binding（`proxy`\|`byo`）。**幂等**：重复 set 覆盖。
 
 | 文件 | 注释声明 | 实际 | 差异 |
 |---|---|---|---|
-| `wiki.ts` | 15 endpoints | 16 | 多 `update-meta` |
+| `wiki.ts` | 15 endpoints | 18 | 多 `formats` / `update-meta` / `reindex` |
 | `code-graph.ts` | 13 endpoints | 14 | 多 `update-meta` |
 
 ### 4.3 幂等约定汇总

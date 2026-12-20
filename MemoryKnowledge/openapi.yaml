@@ -47,7 +47,7 @@ tags:
 
 paths:
   # ═══════════════════════════════════════════════
-  # LLM-Wiki (15 endpoints)
+  # LLM-Wiki (16 endpoints)
   # ═══════════════════════════════════════════════
 
   /wiki/create:
@@ -439,6 +439,43 @@ paths:
           description: Missing query
         '404':
           description: Wiki not found
+        default:
+          $ref: '#/components/responses/ErrorResponse'
+
+  /wiki/reindex:
+    post:
+      tags: [LLM-Wiki]
+      summary: Rebuild wiki index + evidence chunks from raw sources (no LLM)
+      description: |
+        Re-chunks every raw source, rebuilds BM25/page_meta/graph and (when an
+        embedding profile is configured) chunk vectors, without calling the
+        ingestion LLM. Used to backfill `evidence` for wikis whose index.db
+        predates `page_chunk`, or after manual file changes. Requires the
+        service key when KNOWLEDGE_SERVICE_KEY is set.
+      operationId: reindexWiki
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [wiki_id]
+              properties:
+                wiki_id:
+                  type: string
+                with_embedding:
+                  type: boolean
+                  default: true
+                  description: Set false to rebuild chunks only (skip vector calls).
+      responses:
+        '200':
+          description: Reindexed
+        '400':
+          description: Invalid parameters or reindex failure
+        '404':
+          description: Wiki not found
+        '409':
+          description: Wiki is currently building
         default:
           $ref: '#/components/responses/ErrorResponse'
 

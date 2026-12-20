@@ -39,6 +39,8 @@ interface EvalQuery {
   query: string;
   expected: string[];
   kind?: string;
+  /** >0 marks a relation query used for the PPR vs legacy-BFS comparison. */
+  hop?: number;
 }
 
 interface EvalSet {
@@ -118,6 +120,11 @@ async function evaluate(queries: EvalQuery[], search: (q: string) => Promise<Sea
     const res = await search(q.query);
     const top = res.results.slice(0, 5);
     const ids = top.map((r) => resultId(r.path));
+    if (process.env.DEBUG_EVAL) {
+      console.log(
+        `[eval] ${q.query} hop=${q.hop ?? 0} → ${top.map((r) => `${resultId(r.path)}:${r.score.toFixed(3)}`).join(", ")}`,
+      );
+    }
     const rank = ids.findIndex((id) => q.expected.includes(id));
     if (rank >= 0) {
       recallHits++;
@@ -174,11 +181,21 @@ async function main(): Promise<void> {
     mgr.register({ name: "eval", path: root });
     await mgr.reindex("eval", embedding);
 
-    const baseline = await evaluate(evalSet.queries, (q) =>
-      mgr.search("eval", q, 5, { embedding: null }),
+    // Retrieval quality is measured with hop=0 so graph expansion cannot mask it.
+    const answerQueries = evalSet.queries.filter((q) => !q.hop);
+    const relationQueries = evalSet.queries.filter((q) => (q.hop ?? 0) > 0);
+
+    const baseline = await evaluate(answerQueries, (q) =>
+      mgr.search("eval", q, 5, { embedding: null, hop: 0 }),
     );
-    const hybrid = await evaluate(evalSet.queries, (q) =>
-      mgr.search("eval", q, 5, { embedding }),
+    const hybrid = await evaluate(answerQueries, (q) =>
+      mgr.search("eval", q, 5, { embedding, hop: 0 }),
+    );
+    const ppr = await evaluate(relationQueries, (q) =>
+      mgr.search("eval", q, 5, { embedding, hop: q.hop ?? 2, graphMode: "ppr" }),
+    );
+    const bfs = await evaluate(relationQueries, (q) =>
+      mgr.search("eval", q, 5, { embedding, hop: q.hop ?? 2, graphMode: "bfs" }),
     );
 
     const backend = mock
@@ -186,22 +203,31 @@ async function main(): Promise<void> {
       : `real endpoint ${realEmbedding?.baseUrl} (${realEmbedding?.model})`;
 
     console.log("=== wiki retrieval eval ===");
-    console.log(`corpus: ${evalSet.docs.length} pages, ${evalSet.queries.length} queries (${evalPath})`);
+    console.log(
+      `corpus: ${evalSet.docs.length} pages, ${answerQueries.length} answer queries + ${relationQueries.length} relation queries (${evalPath})`,
+    );
     console.log(`embedding: ${backend}`);
     console.log("");
     console.log(`baseline BM25 : recall@5=${pct(baseline.recall5)}  MRR=${baseline.mrr.toFixed(3)}`);
     console.log(`hybrid (RRF)  : recall@5=${pct(hybrid.recall5)}  MRR=${hybrid.mrr.toFixed(3)}`);
     console.log(
-      `evidence      : ${hybrid.evidenceHits}/${evalSet.queries.length} recall hits carry source file + line range + quote`,
+      `evidence      : ${hybrid.evidenceHits}/${answerQueries.length} recall hits carry source file + line range + quote`,
     );
     if (hybrid.evidenceExample) console.log(`example       : ${hybrid.evidenceExample}`);
+    console.log("");
+    console.log(`graph expansion (${relationQueries.length} relation queries, hop=2, hybrid seeds):`);
+    console.log(`  PPR  hop=2 : recall@5=${pct(ppr.recall5)}  MRR=${ppr.mrr.toFixed(3)}`);
+    console.log(`  BFS  hop=2 : recall@5=${pct(bfs.recall5)}  MRR=${bfs.mrr.toFixed(3)}`);
+    if (ppr.misses.length > 0) {
+      console.log(`  PPR misses: ${ppr.misses.join("; ")}`);
+    }
     console.log("");
     if (baseline.misses.length > 0) {
       console.log(`BM25 misses (${baseline.misses.length}):`);
       for (const miss of baseline.misses) console.log(`  - ${miss}`);
       console.log("");
     }
-    const recovered = evalSet.queries.filter((q) => {
+    const recovered = answerQueries.filter((q) => {
       const inBaseline = !baseline.misses.some((m) => m.startsWith(`${q.query} (`));
       const inHybrid = !hybrid.misses.some((m) => m.startsWith(`${q.query} (`));
       return !inBaseline && inHybrid;

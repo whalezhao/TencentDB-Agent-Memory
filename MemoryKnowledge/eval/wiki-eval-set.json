@@ -7,7 +7,7 @@
       "title": "Cache",
       "source": "cache.md",
       "sourceText": "# Cache\n\nA cache stores hot data in fast memory. The hit ratio measures the fraction of requests served without touching the backing store. A cache avalanche happens when many keys expire at once and the origin is flooded.\n\nCaches keep the working set bounded; when it grows too large an eviction policy removes entries.",
-      "body": "A cache stores hot data and improves the hit ratio. A cache avalanche happens when many entries expire together."
+      "body": "A cache stores hot data and improves the hit ratio. A cache avalanche happens when many entries expire together. A cache depends on [[Redis]] for storage and [[Eviction]] to bound memory. See [[Latency]] for tail effects."
     },
     {
       "id": "concepts/latency",
@@ -15,7 +15,7 @@
       "title": "Latency",
       "source": "latency.md",
       "sourceText": "# Latency\n\nLatency is the time to first response. Tail latency at p99 captures slow outliers that averages hide. When an endpoint feels slow, trace the request path and look for queueing before blaming the database.",
-      "body": "Latency measures response time; p99 tail latency exposes slow outliers."
+      "body": "Latency measures response time; p99 tail latency exposes slow outliers. Latency is visible through [[Observability]]."
     },
     {
       "id": "entities/redis",
@@ -23,7 +23,7 @@
       "title": "Redis",
       "source": "redis.md",
       "sourceText": "# Redis\n\nRedis is an in-memory key-value store. It keeps the working set in RAM and supports optional persistence. Keys can expire with a TTL, which makes Redis a common cache backend.",
-      "body": "Redis is an in-memory key-value store often used as a cache with TTL expiry."
+      "body": "Redis is an in-memory key-value store often used as a cache with TTL expiry. Redis often backs a [[Cache]]."
     },
     {
       "id": "concepts/eviction",
@@ -31,7 +31,7 @@
       "title": "Eviction",
       "source": "eviction.md",
       "sourceText": "# Eviction\n\nEviction removes entries when memory is full. LRU evicts the least recently used entry; LFU prefers items with the lowest access frequency. Choosing a policy depends on whether recency or frequency predicts the next access.",
-      "body": "Eviction removes entries when memory is full. LRU and LFU are common policies."
+      "body": "Eviction removes entries when memory is full. LRU and LFU are common policies. Eviction relates to [[Cache]]."
     },
     {
       "id": "concepts/hybrid-retrieval",
@@ -39,7 +39,7 @@
       "title": "Hybrid Retrieval",
       "source": "hybrid-retrieval.md",
       "sourceText": "# Hybrid Retrieval\n\nHybrid retrieval fuses lexical BM25 with vector similarity. Reciprocal rank fusion combines the two ranked lists using 1/(k + rank); k is typically 60. Embeddings provide semantic recall for paraphrases that share no keywords.",
-      "body": "Hybrid retrieval fuses BM25 and vector recall with reciprocal rank fusion (RRF)."
+      "body": "Hybrid retrieval fuses BM25 and vector recall with reciprocal rank fusion (RRF). Hybrid retrieval combines [[Cache]] and [[Latency]] signals."
     },
     {
       "id": "concepts/consistency",
@@ -47,7 +47,7 @@
       "title": "Consistency",
       "source": "consistency.md",
       "sourceText": "# Consistency\n\nEventual consistency lets replicas converge over time. Quorum reads and writes trade latency for stronger guarantees. A consensus protocol is needed when replicas must agree on an ordered log.",
-      "body": "Eventual consistency converges over time; quorum and consensus provide stronger guarantees."
+      "body": "Eventual consistency converges over time; quorum and consensus provide stronger guarantees. Consistency interacts with [[Rate Limiting]]."
     },
     {
       "id": "concepts/rate-limiting",
@@ -55,7 +55,7 @@
       "title": "Rate Limiting",
       "source": "rate-limiting.md",
       "sourceText": "# Rate Limiting\n\nA token bucket rate limiter allows bursts up to the bucket size and refills tokens at a fixed rate. Reject or queue requests once the bucket is empty to protect downstream services.",
-      "body": "A token bucket rate limiter refills tokens at a fixed rate and allows bursts."
+      "body": "A token bucket rate limiter refills tokens at a fixed rate and allows bursts. Rate limiting is monitored via [[Observability]]."
     },
     {
       "id": "concepts/observability",
@@ -63,38 +63,260 @@
       "title": "Observability",
       "source": "observability.md",
       "sourceText": "# Observability\n\nObservability combines metrics, logs and distributed tracing. Tracing follows a request across services so on-call engineers can find the slow hop. Dashboards and alerts turn metrics into actionable signals.",
-      "body": "Observability uses metrics, logs and distributed tracing to find slow hops."
+      "body": "Observability uses metrics, logs and distributed tracing to find slow hops. Observability tracks [[Latency]]."
     }
   ],
   "queries": [
-    { "query": "延迟", "expected": ["concepts/latency"], "kind": "synonym" },
-    { "query": "响应时间", "expected": ["concepts/latency"], "kind": "synonym" },
-    { "query": "尾延迟", "expected": ["concepts/latency"], "kind": "synonym" },
-    { "query": "接口慢怎么排查", "expected": ["concepts/latency"], "kind": "synonym" },
-    { "query": "缓存", "expected": ["concepts/cache"], "kind": "synonym" },
-    { "query": "命中率", "expected": ["concepts/cache"], "kind": "synonym" },
-    { "query": "缓存雪崩", "expected": ["concepts/cache"], "kind": "synonym" },
-    { "query": "内存数据库", "expected": ["entities/redis"], "kind": "synonym" },
-    { "query": "键值存储", "expected": ["entities/redis"], "kind": "synonym" },
-    { "query": "淘汰策略", "expected": ["concepts/eviction"], "kind": "synonym" },
-    { "query": "最近最少使用", "expected": ["concepts/eviction"], "kind": "synonym" },
-    { "query": "语义检索", "expected": ["concepts/hybrid-retrieval"], "kind": "synonym" },
-    { "query": "向量相似度", "expected": ["concepts/hybrid-retrieval"], "kind": "synonym" },
-    { "query": "融合排序", "expected": ["concepts/hybrid-retrieval"], "kind": "synonym" },
-    { "query": "最终一致性", "expected": ["concepts/consistency"], "kind": "synonym" },
-    { "query": "共识算法", "expected": ["concepts/consistency"], "kind": "synonym" },
-    { "query": "限流", "expected": ["concepts/rate-limiting"], "kind": "synonym" },
-    { "query": "令牌桶", "expected": ["concepts/rate-limiting"], "kind": "synonym" },
-    { "query": "调用链", "expected": ["concepts/observability"], "kind": "synonym" },
-    { "query": "可观测性", "expected": ["concepts/observability"], "kind": "synonym" },
-    { "query": "监控指标", "expected": ["concepts/observability"], "kind": "synonym" },
-    { "query": "tail latency", "expected": ["concepts/latency"], "kind": "keyword" },
-    { "query": "LRU", "expected": ["concepts/eviction"], "kind": "keyword" },
-    { "query": "Redis", "expected": ["entities/redis"], "kind": "keyword" },
-    { "query": "BM25", "expected": ["concepts/hybrid-retrieval"], "kind": "keyword" },
-    { "query": "quorum", "expected": ["concepts/consistency"], "kind": "keyword" },
-    { "query": "token bucket", "expected": ["concepts/rate-limiting"], "kind": "keyword" },
-    { "query": "tracing", "expected": ["concepts/observability"], "kind": "keyword" },
-    { "query": "cache", "expected": ["concepts/cache"], "kind": "keyword" }
+    {
+      "query": "延迟",
+      "expected": [
+        "concepts/latency"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "响应时间",
+      "expected": [
+        "concepts/latency"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "尾延迟",
+      "expected": [
+        "concepts/latency"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "接口慢怎么排查",
+      "expected": [
+        "concepts/latency"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "缓存",
+      "expected": [
+        "concepts/cache"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "命中率",
+      "expected": [
+        "concepts/cache"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "缓存雪崩",
+      "expected": [
+        "concepts/cache"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "内存数据库",
+      "expected": [
+        "entities/redis"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "键值存储",
+      "expected": [
+        "entities/redis"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "淘汰策略",
+      "expected": [
+        "concepts/eviction"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "最近最少使用",
+      "expected": [
+        "concepts/eviction"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "语义检索",
+      "expected": [
+        "concepts/hybrid-retrieval"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "向量相似度",
+      "expected": [
+        "concepts/hybrid-retrieval"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "融合排序",
+      "expected": [
+        "concepts/hybrid-retrieval"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "最终一致性",
+      "expected": [
+        "concepts/consistency"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "共识算法",
+      "expected": [
+        "concepts/consistency"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "限流",
+      "expected": [
+        "concepts/rate-limiting"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "令牌桶",
+      "expected": [
+        "concepts/rate-limiting"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "调用链",
+      "expected": [
+        "concepts/observability"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "可观测性",
+      "expected": [
+        "concepts/observability"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "监控指标",
+      "expected": [
+        "concepts/observability"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "tail latency",
+      "expected": [
+        "concepts/latency"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "LRU",
+      "expected": [
+        "concepts/eviction"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "Redis",
+      "expected": [
+        "entities/redis"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "BM25",
+      "expected": [
+        "concepts/hybrid-retrieval"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "quorum",
+      "expected": [
+        "concepts/consistency"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "token bucket",
+      "expected": [
+        "concepts/rate-limiting"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "tracing",
+      "expected": [
+        "concepts/observability"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "cache",
+      "expected": [
+        "concepts/cache"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "hit ratio",
+      "expected": [
+        "concepts/observability"
+      ],
+      "kind": "relation",
+      "hop": 2
+    },
+    {
+      "query": "in-memory key-value",
+      "expected": [
+        "concepts/latency"
+      ],
+      "kind": "relation",
+      "hop": 2
+    },
+    {
+      "query": "reciprocal rank fusion",
+      "expected": [
+        "concepts/observability"
+      ],
+      "kind": "relation",
+      "hop": 2
+    },
+    {
+      "query": "eventual consistency",
+      "expected": [
+        "concepts/observability"
+      ],
+      "kind": "relation",
+      "hop": 2
+    },
+    {
+      "query": "token bucket",
+      "expected": [
+        "concepts/latency"
+      ],
+      "kind": "relation",
+      "hop": 2
+    },
+    {
+      "query": "tail latency",
+      "expected": [
+        "concepts/rate-limiting"
+      ],
+      "kind": "relation",
+      "hop": 2
+    }
   ]
 }

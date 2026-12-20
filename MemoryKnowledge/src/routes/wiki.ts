@@ -1,7 +1,7 @@
 /**
- * Wiki Routes — 15 endpoints (Hono rewrite).
+ * Wiki Routes — 18 endpoints (Hono rewrite).
  *
- * Asset (5): create / get / list / delete / ingest
+ * Asset (6): create / get / list / delete / ingest / reindex
  * File (8): raw/{ls,read,write,rm} + page/{ls,read,write,rm}
  * Derived (2): graph / search
  *
@@ -513,6 +513,45 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
   });
 
   // ═══════════════════ Derived Views (id-only) ═══════════════════
+
+  /**
+   * Rebuild derived index data (BM25/meta/graph + evidence chunks/vectors)
+   * from raw/sources without calling the LLM. Used to backfill evidence for
+   * wikis whose index.db predates page_chunk, or after manual file changes.
+   * Service-key auth applies (this is not in the read-only whitelist).
+   */
+  app.post("/reindex", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>();
+    const serviceId = c.req.header("x-tdai-service-id");
+    if (!isValidIdSegment(serviceId)) return c.json(wrapError(400, "x-tdai-service-id header is required"), 400);
+    const wikiId = body.wiki_id;
+    if (!isValidIdSegment(wikiId)) return c.json(wrapError(400, "wiki_id is required"), 400);
+
+    const row = wikiService.getById(serviceId, wikiId);
+    if (!row) return c.json(wrapError(404, "wiki not found"), 404);
+    if (row.status === "processing" || row.status === "pending") {
+      return c.json(wrapError(409, `wiki is ${row.status}; reindex is not allowed during build`), 409);
+    }
+
+    const withEmbedding = body.with_embedding !== false;
+    const embedding = withEmbedding ? embeddingFromLlmConfig(resolveLlm?.(serviceId)) : null;
+    try {
+      const stats = await wikiMgr.reindex(wikiId, embedding);
+      return c.json(
+        wrapOk({
+          wiki_id: wikiId,
+          page_count: stats.pages,
+          edges: stats.edges,
+          broken_links: stats.brokenLinks,
+          orphan_pages: stats.orphanPages,
+          embedding_used: !!embedding,
+        }),
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return c.json(wrapError(400, msg), 400);
+    }
+  });
 
   app.post("/graph", async (c) => {
     const body = await c.req.json<Record<string, unknown>>();

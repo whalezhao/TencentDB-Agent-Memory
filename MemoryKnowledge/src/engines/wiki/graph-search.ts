@@ -123,7 +123,15 @@ export function pprSearch(
   seeds: GraphSearchSeed[],
   opts: PprSearchOptions,
 ): GraphSearchHit[] {
-  const fallback = (): GraphSearchHit[] => graphMultiHopSearch(opts.fallbackGraph ?? graph, seeds, opts);
+  // Any exception in PPR or in the BFS fallback must never escape: search has
+  // to return whatever text retrieval found rather than 500.
+  const fallback = (): GraphSearchHit[] => {
+    try {
+      return graphMultiHopSearch(opts.fallbackGraph ?? graph, seeds, opts);
+    } catch {
+      return [];
+    }
+  };
   try {
     if (opts.hop <= 0 || seeds.length === 0 || graph.order === 0) return fallback();
 
@@ -140,22 +148,34 @@ export function pprSearch(
     }
     if (seedScore.size === 0) return [];
 
-    // Directed adjacency (weighted) + incoming adjacency for PPR.
-    const outAdj = new Map<string, WeightedEdge[]>();
-    const inAdj = new Map<string, WeightedEdge[]>();
-    const addEdge = (s: string, t: string, weight: number): void => {
+    // Reachability parity with the legacy BFS: the old graph was undirected,
+    // so a page that only links *into* a seed is still 1 hop away. Build a
+    // symmetric adjacency (max weight per direction) instead of following only
+    // wikilink/entity out-edges.
+    const adjacency = new Map<string, Map<string, number>>();
+    const link = (s: string, t: string, weight: number): void => {
       if (!graph.hasNode(s) || !graph.hasNode(t) || s === t) return;
-      if (!outAdj.has(s)) outAdj.set(s, []);
-      if (!inAdj.has(t)) inAdj.set(t, []);
-      outAdj.get(s)!.push({ target: t, weight });
-      inAdj.get(t)!.push({ target: s, weight });
+      let row = adjacency.get(s);
+      if (!row) {
+        row = new Map();
+        adjacency.set(s, row);
+      }
+      row.set(t, Math.max(row.get(t) ?? 0, weight));
     };
     for (const node of graph.nodes()) {
       if (graph.getNodeAttribute(node, "hidden") === true) continue;
       for (const nb of graph.outNeighbors(node)) {
         const w = Number(graph.getEdgeAttribute(node, nb, "weight")) || 1;
-        addEdge(node, nb, w);
+        link(node, nb, w);
+        link(nb, node, w);
       }
+    }
+    const outAdj = new Map<string, WeightedEdge[]>();
+    for (const [node, targets] of adjacency) {
+      outAdj.set(
+        node,
+        [...targets.entries()].map(([target, weight]) => ({ target, weight })),
+      );
     }
 
     // BFS from seeds on out-edges: reachable set, distance, via, node cap.
@@ -223,18 +243,31 @@ export function pprSearch(
       p = next;
     }
 
+    // Per-hop-layer PPR normalization keeps the legacy score scale: the best
+    // node at distance d gets seedTotal * decay^d (exactly the old BFS layer
+    // score), while PPR mass orders nodes within the same layer. Without this,
+    // raw PPR probabilities (~0.01–0.1) would be dropped by the default
+    // minScore=0.1 even though they are reachable, breaking hop>0 parity.
+    const maxPprByDistance = new Map<number, number>();
+    for (const node of order) {
+      const dist = distance.get(node) ?? opts.hop;
+      const mass = p.get(node) ?? 0;
+      maxPprByDistance.set(dist, Math.max(maxPprByDistance.get(dist) ?? 0, mass));
+    }
+
     const hits: GraphSearchHit[] = [];
     for (const node of order) {
       const dist = distance.get(node) ?? opts.hop;
-      const mass = (p.get(node) ?? 0) * seedTotal;
-      let score = mass * Math.pow(opts.decay, dist);
+      const mass = p.get(node) ?? 0;
+      const layerMax = maxPprByDistance.get(dist) ?? 0;
+      const relative = layerMax > 0 ? mass / layerMax : 0;
+      const pprScore = relative * seedTotal * Math.pow(opts.decay, dist);
       const seed = seedScore.get(node);
       if (seed !== undefined) {
-        score = Math.max(seed, score);
-        hits.push({ id: node, score, hop: 0 });
+        hits.push({ id: node, score: Math.max(seed, pprScore), hop: 0 });
       } else {
         const prev = via.get(node);
-        const hit: GraphSearchHit = { id: node, score, hop: dist };
+        const hit: GraphSearchHit = { id: node, score: pprScore, hop: dist };
         if (prev) hit.via = (graph.getNodeAttribute(prev, "label") as string | undefined) ?? prev;
         hits.push(hit);
       }

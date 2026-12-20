@@ -29,7 +29,7 @@ import type {
   RelatedPage,
   ResultLink,
 } from "./types.js";
-import { pprSearch, type GraphSearchHit } from "./graph-search.js";
+import { graphMultiHopSearch, pprSearch, type GraphSearchHit } from "./graph-search.js";
 import {
   initIndexDb,
   getReadDb,
@@ -146,6 +146,11 @@ export interface SearchOptions {
    * exactly as before this feature.
    */
   embedding?: EmbeddingConfig | null;
+  /**
+   * Graph expansion algorithm when hop>0. Default "ppr"; "bfs" is the legacy
+   * decayed BFS and is kept for eval comparison / diagnostics.
+   */
+  graphMode?: "ppr" | "bfs";
 }
 
 /** ingest 进度回调载荷（KS → Panel）。 */
@@ -197,6 +202,15 @@ export interface IngestExecOptions {
   embedding?: EmbeddingConfig | null;
 }
 
+export interface EvidenceBackfillResult {
+  /** True when reindex actually ran (chunks/vectors were missing). */
+  backfilled: boolean;
+  pages: number;
+  chunks: number;
+  vectors: number;
+  reason?: "no-sources" | "already-present" | "error";
+}
+
 export interface WikiSourceManager {
   register(config: WikiSourceConfig): WikiSourceState;
   sync(name: string): WikiSourceState;
@@ -206,6 +220,12 @@ export interface WikiSourceManager {
   search(name: string, query: string, limit?: number, options?: SearchOptions): Promise<SearchResponse>;
   /** Rebuild page_meta/BM25/graph + evidence chunks from disk, without calling the LLM. */
   reindex(name: string, embedding?: EmbeddingConfig | null): Promise<WikiGraphStats>;
+  /**
+   * Backfill evidence for an existing wiki when page_chunk is empty (upgrade /
+   * legacy index.db), or vectors are missing while embedding is configured.
+   * Reuses reindex/collectChunksFromDisk; never calls the LLM.
+   */
+  ensureEvidence(name: string, embedding?: EmbeddingConfig | null): Promise<EvidenceBackfillResult>;
   graph(name: string): {
     nodes: GraphNode[];
     edges: GraphEdge[];
@@ -649,8 +669,8 @@ function writeIndex(
   return { pages: pages.length, edges: edges.length, brokenLinks, orphanPages };
 }
 
-/** 从读连接加载读模型：页元数据表 + 图（graph_edge + entity_edge 构建的内存图）。 */
-function loadReadModel(db: DatabaseType.Database): { pg: PageGraph; metaById: Map<string, PageMeta> } {
+/** Page metadata only (used as a degraded path when graph loading fails). */
+function loadMetaById(db: DatabaseType.Database): Map<string, PageMeta> {
   const metaRows = db
     .prepare("SELECT page_id, title, type, rel_path, snippet FROM page_meta ORDER BY page_id")
     .all() as Array<{ page_id: string; title: string | null; type: string | null; rel_path: string | null; snippet: string | null }>;
@@ -664,6 +684,24 @@ function loadReadModel(db: DatabaseType.Database): { pg: PageGraph; metaById: Ma
       snippet: r.snippet ?? "",
     });
   }
+  return metaById;
+}
+
+/** Empty graph used when index graph data is corrupt/unreadable. */
+function emptyPageGraph(): PageGraph {
+  return {
+    view: { nodes: [], edges: [], communities: [] },
+    graph: new Graph({ multi: false, type: "undirected" }),
+    digraph: new Graph({ multi: false, type: "directed" }),
+    outAdj: new Map(),
+    inAdj: new Map(),
+    degree: new Map(),
+  };
+}
+
+/** 从读连接加载读模型：页元数据表 + 图（graph_edge + entity_edge 构建的内存图）。 */
+function loadReadModel(db: DatabaseType.Database): { pg: PageGraph; metaById: Map<string, PageMeta> } {
+  const metaById = loadMetaById(db);
   const edgeRows = db.prepare("SELECT source_id, target_id FROM graph_edge").all() as Array<{
     source_id: string;
     target_id: string;
@@ -1384,7 +1422,14 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     // Pull a slightly oversized seed pool so fusion/graph expansion still has
     // something to walk from when `limit` is small but `hop>0` is requested.
     const seedPoolSize = Math.max(finalLimit, hop > 0 ? finalLimit * 2 : finalLimit, 40);
-    const bm25 = ftsSearch(db, query, seedPoolSize);
+    let bm25: Array<{ id: string; score: number }> = [];
+    try {
+      bm25 = ftsSearch(db, query, seedPoolSize);
+    } catch (err) {
+      // Corrupt/missing FTS should not fail the request; vector recall may
+      // still return results, otherwise the response is an empty result set.
+      log.warn("FTS 检索失败，降级为空 BM25 集合", { name, error: String(err) });
+    }
     const tokens = tokenize(query);
 
     // ── Optional vector recall (phase 1) ──
@@ -1392,6 +1437,24 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     let vectorHits: ReturnType<typeof vectorRankPages> = [];
     let vectorRows: ReturnType<typeof readAllChunkVectors> | undefined;
     const embeddingCfg = options.embedding ?? null;
+
+    // Upgrade path: an existing wiki whose index.db predates page_chunk has no
+    // evidence. Backfill lazily on first search (no LLM), then reopen the read
+    // connection because reindex evicts it. Deduped per (wiki, embedding model).
+    const backfillKey = `${name}\u0000${embeddingCfg?.model ?? "bm25"}`;
+    if (!evidenceAttempted.has(backfillKey)) {
+      evidenceAttempted.add(backfillKey);
+      try {
+        const result = await ensureEvidence(name, embeddingCfg);
+        if (result.backfilled) {
+          db = getReadDb(name, state.path);
+          log.info("检索前 evidence 已回填", { name, chunks: result.chunks, vectors: result.vectors });
+        }
+      } catch (err) {
+        log.warn("检索前 evidence 回填失败，继续检索", { name, error: String(err) });
+      }
+    }
+
     if (embeddingCfg) {
       try {
         const storedModel = readMeta(db, "embedding_model");
@@ -1467,26 +1530,67 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     }
     if (seeds.length === 0) return empty;
 
-    const { pg, metaById } = loadReadModel(db);
+    // Graph/read-model failure must degrade to direct text hits, never 500.
+    let pg: PageGraph;
+    let metaById: Map<string, PageMeta>;
+    try {
+      const model = loadReadModel(db);
+      pg = model.pg;
+      metaById = model.metaById;
+    } catch (err) {
+      log.warn("读取 wiki 图模型失败，降级为直接命中（不做图扩展）", {
+        name,
+        error: String(err),
+      });
+      pg = emptyPageGraph();
+      try {
+        metaById = loadMetaById(db);
+      } catch (metaErr) {
+        log.warn("读取 page_meta 失败，结果将为空", { name, error: String(metaErr) });
+        metaById = new Map();
+      }
+    }
     seeds = seeds.filter((s) => metaById.has(s.id));
 
     let hits: GraphSearchHit[];
     if (hop === 0) {
       hits = seeds.slice(0, finalLimit).map((s) => ({ id: s.id, score: s.score, hop: 0 }));
     } else {
-      hits = pprSearch(pg.digraph, seeds, {
-        hop,
-        decay,
-        minScore,
-        maxNodes: EXPANSION_CAP,
-        damping: 0.85,
-        fallbackGraph: pg.graph,
-      }).slice(0, finalLimit);
+      try {
+        hits =
+          options.graphMode === "bfs"
+            ? graphMultiHopSearch(pg.graph, seeds, {
+                hop,
+                decay,
+                minScore,
+                maxNodes: EXPANSION_CAP,
+              }).slice(0, finalLimit)
+            : pprSearch(pg.digraph, seeds, {
+                hop,
+                decay,
+                minScore,
+                maxNodes: EXPANSION_CAP,
+                damping: 0.85,
+                fallbackGraph: pg.graph,
+              }).slice(0, finalLimit);
+      } catch (err) {
+        log.warn("图扩展失败，降级为直接命中", { name, error: String(err) });
+        hits = [];
+      }
+      // PPR failure/empty graph → pure text retrieval (phase-1 behaviour).
+      if (hits.length === 0) {
+        hits = seeds.slice(0, finalLimit).map((s) => ({ id: s.id, score: s.score, hop: 0 }));
+      }
     }
 
     // ── Evidence from source chunks (phase 1) ──
     const resultPageIds = hits.map((h) => h.id);
-    const chunkRows = readPageChunks(db, resultPageIds);
+    let chunkRows: PageChunkRow[] = [];
+    try {
+      chunkRows = readPageChunks(db, resultPageIds);
+    } catch (err) {
+      log.warn("读取 page_chunk 失败，结果不带 evidence", { name, error: String(err) });
+    }
     const chunksByPage = new Map<string, ChunkDoc[]>();
     for (const row of chunkRows) {
       const list = chunksByPage.get(row.page_id);
@@ -1503,9 +1607,14 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     }
     let vectorsByKey: Map<string, Float32Array> | undefined;
     if (queryVec && vectorRows) {
-      vectorsByKey = new Map();
-      for (const row of vectorRows) {
-        vectorsByKey.set(chunkKey(row), blobToVector(row.vec));
+      try {
+        vectorsByKey = new Map();
+        for (const row of vectorRows) {
+          vectorsByKey.set(chunkKey(row), blobToVector(row.vec));
+        }
+      } catch (err) {
+        log.warn("chunk 向量解码失败，evidence 降级为词面匹配", { name, error: String(err) });
+        vectorsByKey = undefined;
       }
     }
 
@@ -1514,11 +1623,16 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     for (const hit of hits) {
       const meta = metaById.get(hit.id);
       if (!meta) continue;
-      const evidence = pickEvidence(chunksByPage.get(meta.id) ?? [], tokens, {
-        queryVec,
-        vectors: vectorsByKey,
-        maxPerPage: 3,
-      });
+      let evidence: ReturnType<typeof pickEvidence> = [];
+      try {
+        evidence = pickEvidence(chunksByPage.get(meta.id) ?? [], tokens, {
+          queryVec,
+          vectors: vectorsByKey,
+          maxPerPage: 3,
+        });
+      } catch (err) {
+        log.debug("evidence 生成失败，回退页面摘要", { name, page: meta.id, error: String(err) });
+      }
       const result: SearchResult = {
         path: meta.relPath,
         title: meta.title,
@@ -1756,28 +1870,103 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     return outcome.results;
   }
 
+  /** Rebuild all derived index data from disk without calling the LLM. */
+  async function reindexInternal(
+    name: string,
+    embedding?: EmbeddingConfig | null,
+  ): Promise<WikiGraphStats> {
+    const state = sources.get(name);
+    if (!state) throw new Error(`Not found: ${name}`);
+    initIndexDb(state.path);
+    const pages = scanWikiDir(state.path);
+    // Re-chunk every source from disk (no LLM) and optionally embed.
+    const chunks = await collectChunksFromDisk(state.path, pages);
+    const artifacts = await prepareChunkArtifacts(pages, chunks, embedding);
+    const stats = rebuildIndex(name, pages, {
+      chunks: artifacts.chunks,
+      vectors: artifacts.vectors,
+      rebuildChunks: true,
+      embeddingModel: embedding?.model,
+    });
+    state.graphStats = stats;
+    state.pageCount = pages.length;
+    state.lastSyncAt = new Date().toISOString();
+    persist();
+    return stats;
+  }
+
+  const evidenceInFlight = new Map<string, Promise<EvidenceBackfillResult>>();
+  const evidenceAttempted = new Set<string>();
+
+  async function ensureEvidenceInternal(
+    name: string,
+    embedding?: EmbeddingConfig | null,
+  ): Promise<EvidenceBackfillResult> {
+    const state = sources.get(name);
+    if (!state) return { backfilled: false, pages: 0, chunks: 0, vectors: 0, reason: "error" };
+    const sourceFiles = listSourceFileNames(state.path);
+    if (sourceFiles.length === 0) {
+      return { backfilled: false, pages: 0, chunks: 0, vectors: 0, reason: "no-sources" };
+    }
+    let chunkCount = 0;
+    let vecCount = 0;
+    try {
+      const db = getReadDb(name, state.path);
+      chunkCount = (db.prepare("SELECT COUNT(*) AS n FROM page_chunk").get() as { n: number }).n;
+      vecCount = (db.prepare("SELECT COUNT(*) AS n FROM chunk_vec").get() as { n: number }).n;
+    } catch {
+      /* missing/old index.db → backfill creates the tables via reindex */
+    }
+    const needVectors = !!embedding && vecCount < chunkCount;
+    if (chunkCount > 0 && !needVectors) {
+      return {
+        backfilled: false,
+        pages: state.pageCount ?? 0,
+        chunks: chunkCount,
+        vectors: vecCount,
+        reason: "already-present",
+      };
+    }
+    try {
+      const stats = await reindexInternal(name, embedding);
+      let chunks = 0;
+      let vectors = 0;
+      try {
+        const db = getReadDb(name, state.path);
+        chunks = (db.prepare("SELECT COUNT(*) AS n FROM page_chunk").get() as { n: number }).n;
+        vectors = (db.prepare("SELECT COUNT(*) AS n FROM chunk_vec").get() as { n: number }).n;
+      } catch {
+        /* best-effort counters */
+      }
+      log.info("evidence 回填完成（不调 LLM）", { name, pages: stats.pages, chunks, vectors });
+      return { backfilled: true, pages: stats.pages, chunks, vectors };
+    } catch (err) {
+      log.warn("evidence 回填失败（检索仍可用，仅缺 evidence/向量）", { name, error: String(err) });
+      return {
+        backfilled: false,
+        pages: state.pageCount ?? 0,
+        chunks: chunkCount,
+        vectors: vecCount,
+        reason: "error",
+      };
+    }
+  }
+
+  function ensureEvidence(
+    name: string,
+    embedding?: EmbeddingConfig | null,
+  ): Promise<EvidenceBackfillResult> {
+    const running = evidenceInFlight.get(name);
+    if (running) return running;
+    const job = ensureEvidenceInternal(name, embedding).finally(() => evidenceInFlight.delete(name));
+    evidenceInFlight.set(name, job);
+    return job;
+  }
+
   return {
     register, sync, init, ingest,
-    reindex: async (name, embedding) => {
-      const state = sources.get(name);
-      if (!state) throw new Error(`Not found: ${name}`);
-      initIndexDb(state.path);
-      const pages = scanWikiDir(state.path);
-      // Re-chunk every source from disk (no LLM) and optionally embed.
-      const chunks = await collectChunksFromDisk(state.path, pages);
-      const artifacts = await prepareChunkArtifacts(pages, chunks, embedding);
-      const stats = rebuildIndex(name, pages, {
-        chunks: artifacts.chunks,
-        vectors: artifacts.vectors,
-        rebuildChunks: true,
-        embeddingModel: embedding?.model,
-      });
-      state.graphStats = stats;
-      state.pageCount = pages.length;
-      state.lastSyncAt = new Date().toISOString();
-      persist();
-      return stats;
-    },
+    reindex: reindexInternal,
+    ensureEvidence,
     get: (name) => sources.get(name),
     list: () => [...sources.values()],
     remove: (name) => {

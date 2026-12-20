@@ -194,17 +194,32 @@ export function resolveLlmConfig(
   binding: LlmBindingRow | null,
   fallback: LlmConfig,
 ): LlmConfig {
-  // Embedding is deployment-level by default; a usable binding may override
-  // each field independently. It never inherits the chat endpoint implicitly.
+  // Embedding is deployment-level by default. If a binding overrides the
+  // embedding base URL, the whole embedding profile belongs to that binding:
+  // its api_key is used as-is (missing → no Authorization header, i.e. degrade)
+  // and model/dimensions never borrow from the global env. This prevents an
+  // instance-scoped endpoint from ever receiving the deployment's global key.
+  // Only when the binding does NOT override the base URL do we fall back to the
+  // global LLM_EMBEDDING_* profile.
   const embedding = (b: LlmBindingRow | null): Pick<
     LlmConfig,
     "embeddingBaseUrl" | "embeddingApiKey" | "embeddingModel" | "embeddingDimensions"
-  > => ({
-    embeddingBaseUrl: b?.embedding_base_url ?? fallback.embeddingBaseUrl,
-    embeddingApiKey: b?.embedding_api_key ?? fallback.embeddingApiKey,
-    embeddingModel: b?.embedding_model ?? fallback.embeddingModel,
-    embeddingDimensions: b?.embedding_dimensions ?? fallback.embeddingDimensions,
-  });
+  > => {
+    if (b?.embedding_base_url) {
+      return {
+        embeddingBaseUrl: b.embedding_base_url,
+        embeddingApiKey: b.embedding_api_key ?? "",
+        embeddingModel: b.embedding_model ?? "",
+        embeddingDimensions: b.embedding_dimensions ?? undefined,
+      };
+    }
+    return {
+      embeddingBaseUrl: fallback.embeddingBaseUrl,
+      embeddingApiKey: fallback.embeddingApiKey,
+      embeddingModel: fallback.embeddingModel,
+      embeddingDimensions: fallback.embeddingDimensions,
+    };
+  };
 
   // Global default when no per-instance binding is usable.
   const globalDefault = (): LlmConfig =>

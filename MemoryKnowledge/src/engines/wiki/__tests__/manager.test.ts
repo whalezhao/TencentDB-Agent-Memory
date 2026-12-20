@@ -272,3 +272,133 @@ describe("hybrid search with an embedding endpoint", () => {
     }
   });
 });
+
+describe("legacy index evidence backfill", () => {
+  it("fills page_chunk on first search so upgraded wikis return evidence immediately", async () => {
+    const root = mkdtempSync(join(tmpdir(), "wiki-backfill-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "wiki-data-"));
+    const concepts = join(root, "wiki", "concepts");
+    const sources = join(root, "raw", "sources");
+    mkdirSync(concepts, { recursive: true });
+    mkdirSync(sources, { recursive: true });
+    writeFileSync(join(sources, "cache.md"), "## Cache\n\nA cache stores hot data for fast reads.");
+    writeFileSync(
+      join(concepts, "cache.md"),
+      buildPage({ type: "concept", title: "Cache", sources: ["cache.md"] }, "Cache stores hot data."),
+    );
+
+    const mgr = createWikiSourceManager(dataDir);
+    try {
+      mgr.register({ name: "w", path: root }); // index v2, no page_chunk yet
+      const res = await mgr.search("w", "cache");
+      expect(res.count).toBe(1);
+      expect(res.results[0].evidence?.[0]).toMatchObject({
+        file: "cache.md",
+        start_line: 1,
+        end_line: 3,
+      });
+
+      const explicit = await mgr.ensureEvidence("w", null);
+      expect(explicit).toMatchObject({ backfilled: false, reason: "already-present" });
+    } finally {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("search degradation", () => {
+  it("still returns BM25 results when graph loading throws", async () => {
+    const root = mkdtempSync(join(tmpdir(), "wiki-badgraph-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "wiki-data-"));
+    const concepts = join(root, "wiki", "concepts");
+    mkdirSync(concepts, { recursive: true });
+    writeFileSync(
+      join(concepts, "cache.md"),
+      buildPage({ type: "concept", title: "Cache" }, "Redis cache stores hot data."),
+    );
+
+    const mgr = createWikiSourceManager(dataDir);
+    try {
+      mgr.register({ name: "w", path: root });
+      withWriteDb(root, (db) => {
+        db.exec("DROP TABLE graph_edge");
+        db.exec("DROP TABLE entity_edge");
+      });
+      evictWikiDb("w");
+
+      const res = await mgr.search("w", "redis cache");
+      expect(res.count).toBe(1);
+      expect(res.results[0].title).toBe("Cache");
+    } finally {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("degrades to the same BM25 results on embedding 500/bad JSON/timeout/dimension mismatch", async () => {
+    const root = mkdtempSync(join(tmpdir(), "wiki-embfail-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "wiki-data-"));
+    const concepts = join(root, "wiki", "concepts");
+    const sources = join(root, "raw", "sources");
+    mkdirSync(concepts, { recursive: true });
+    mkdirSync(sources, { recursive: true });
+    writeFileSync(join(sources, "cache.md"), "## Cache\n\nA cache stores hot data for fast reads.");
+    writeFileSync(
+      join(concepts, "cache.md"),
+      buildPage({ type: "concept", title: "Cache", sources: ["cache.md"] }, "Cache stores hot data."),
+    );
+
+    type Mode = "ok" | "500" | "badjson" | "wrongdim" | "timeout";
+    let mode: Mode = "ok";
+    const server: Server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        if (mode === "timeout") {
+          setTimeout(() => res.end("{}"), 200);
+          return;
+        }
+        if (mode === "500") {
+          res.statusCode = 500;
+          res.end("upstream down");
+          return;
+        }
+        if (mode === "badjson") {
+          res.end("this is not json");
+          return;
+        }
+        const json = JSON.parse(body || "{}") as { input?: string | string[] };
+        const inputs = Array.isArray(json.input) ? json.input : [json.input ?? ""];
+        const vec = mode === "wrongdim" ? [1, 0] : [1, 0, 0];
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ data: inputs.map((_t, index) => ({ index, embedding: vec })) }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const embedding = { baseUrl: `http://127.0.0.1:${port}/v1`, model: "mock-fail", timeoutMs: 20 };
+
+    const mgr = createWikiSourceManager(dataDir);
+    try {
+      mgr.register({ name: "w", path: root });
+      await mgr.reindex("w", embedding);
+      const baseline = await mgr.search("w", "cache hot data", 5, { embedding: null });
+      expect(baseline.count).toBeGreaterThan(0);
+
+      for (const m of ["500", "badjson", "wrongdim", "timeout"] as Mode[]) {
+        mode = m;
+        const failed = await mgr.search("w", "cache hot data", 5, { embedding });
+        expect(failed.results.map((r) => r.path)).toEqual(baseline.results.map((r) => r.path));
+        expect(failed.results.map((r) => r.score)).toEqual(baseline.results.map((r) => r.score));
+      }
+    } finally {
+      mgr.remove("w");
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});

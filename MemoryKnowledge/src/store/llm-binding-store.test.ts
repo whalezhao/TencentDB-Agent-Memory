@@ -1,0 +1,113 @@
+import { describe, expect, it } from "vitest";
+import { resolveLlmConfig, type LlmBindingRow } from "./llm-binding-store.js";
+import type { LlmConfig } from "../config.js";
+
+const fallback: LlmConfig = {
+  mode: "custom",
+  protocol: "openai",
+  provider: "custom",
+  apiKey: "global-chat-key",
+  model: "chat-model",
+  baseUrl: "https://chat.example/v1",
+  maxTokens: 1000,
+  timeoutMs: 1000,
+  embeddingBaseUrl: "https://embed.global/v1",
+  embeddingApiKey: "global-embed-key",
+  embeddingModel: "global-embed-model",
+  embeddingDimensions: 1536,
+};
+
+function binding(overrides: Partial<LlmBindingRow> = {}): LlmBindingRow {
+  return {
+    service_id: "svc-1",
+    mode: "byo",
+    proxy_base_url: null,
+    api_key: "byo-key",
+    base_url: "https://byo.example/v1",
+    embedding_base_url: null,
+    embedding_api_key: null,
+    embedding_model: null,
+    embedding_dimensions: null,
+    enabled: true,
+    updated_at: "2026-01-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+describe("resolveLlmConfig embedding isolation", () => {
+  it("falls back to the global embedding profile when the binding does not override the base URL", () => {
+    const cfg = resolveLlmConfig("svc-1", binding(), fallback);
+    expect(cfg.embeddingBaseUrl).toBe("https://embed.global/v1");
+    expect(cfg.embeddingApiKey).toBe("global-embed-key");
+    expect(cfg.embeddingModel).toBe("global-embed-model");
+    expect(cfg.embeddingDimensions).toBe(1536);
+  });
+
+  it("uses only the binding's key when it overrides the embedding base URL", () => {
+    const cfg = resolveLlmConfig(
+      "svc-1",
+      binding({
+        embedding_base_url: "https://embed.binding/v1",
+        embedding_api_key: "binding-embed-key",
+        embedding_model: "binding-embed-model",
+        embedding_dimensions: 8,
+      }),
+      fallback,
+    );
+    expect(cfg.embeddingBaseUrl).toBe("https://embed.binding/v1");
+    expect(cfg.embeddingApiKey).toBe("binding-embed-key");
+    expect(cfg.embeddingModel).toBe("binding-embed-model");
+    expect(cfg.embeddingDimensions).toBe(8);
+  });
+
+  it("never leaks the global embedding key/model when the binding base URL has no own key/model", () => {
+    const cfg = resolveLlmConfig(
+      "svc-1",
+      binding({
+        embedding_base_url: "https://embed.binding/v1",
+        embedding_api_key: null,
+        embedding_model: null,
+      }),
+      fallback,
+    );
+    expect(cfg.embeddingBaseUrl).toBe("https://embed.binding/v1");
+    expect(cfg.embeddingApiKey).toBe("");
+    // Missing model means embeddingFromLlmConfig() returns null → silent BM25.
+    expect(cfg.embeddingModel).toBe("");
+    expect(cfg.embeddingDimensions).toBeUndefined();
+  });
+
+  it("uses the binding's embedding profile in proxy mode (not the proxy chat key)", () => {
+    const cfg = resolveLlmConfig(
+      "svc-1",
+      binding({
+        mode: "proxy",
+        proxy_base_url: "https://proxy.example",
+        api_key: "proxy-chat-key",
+        base_url: null,
+        embedding_base_url: "https://embed.binding/v1",
+        embedding_api_key: "binding-embed-key",
+        embedding_model: "binding-embed-model",
+      }),
+      fallback,
+    );
+    expect(cfg.baseUrl).toBe("https://proxy.example/proxy/svc-1/v1");
+    expect(cfg.apiKey).toBe("proxy-chat-key");
+    expect(cfg.embeddingApiKey).toBe("binding-embed-key");
+    expect(cfg.embeddingModel).toBe("binding-embed-model");
+  });
+
+  it("uses the global embedding profile when the binding is disabled", () => {
+    const cfg = resolveLlmConfig(
+      "svc-1",
+      binding({
+        enabled: false,
+        embedding_base_url: "https://embed.binding/v1",
+        embedding_api_key: "binding-embed-key",
+      }),
+      fallback,
+    );
+    expect(cfg.embeddingBaseUrl).toBe("https://embed.global/v1");
+    expect(cfg.embeddingApiKey).toBe("global-embed-key");
+  });
+});
