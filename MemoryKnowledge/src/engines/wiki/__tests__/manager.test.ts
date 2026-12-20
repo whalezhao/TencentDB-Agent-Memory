@@ -156,6 +156,49 @@ describe("createWikiSourceManager", () => {
   });
 });
 
+describe("incremental ingest failure isolation", () => {
+  it("keeps previous chunk evidence when a source's LLM extraction fails", async () => {
+    const root = mkdtempSync(join(tmpdir(), "wiki-fail-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "wiki-data-"));
+    const concepts = join(root, "wiki", "concepts");
+    const sources = join(root, "raw", "sources");
+    mkdirSync(concepts, { recursive: true });
+    mkdirSync(sources, { recursive: true });
+    writeFileSync(join(sources, "cache.md"), "## Cache\n\nA cache stores hot data.");
+    writeFileSync(
+      join(concepts, "cache.md"),
+      buildPage({ type: "concept", title: "Cache", sources: ["cache.md"] }, "Cache overview."),
+    );
+
+    const mgr = createWikiSourceManager(dataDir);
+    try {
+      mgr.init({ name: "w", path: root });
+      await mgr.reindex("w");
+      let before = 0;
+      withWriteDb(root, (db) => {
+        before = (db.prepare("SELECT COUNT(*) AS n FROM page_chunk").get() as { n: number }).n;
+      });
+      expect(before).toBeGreaterThan(0);
+
+      // Change source bytes → re-ingest → LLM config missing apiKey → extraction fails.
+      writeFileSync(join(sources, "cache.md"), "## Cache\n\nA cache stores hot data. v2");
+      await expect(mgr.ingest("w", {})).rejects.toThrow(/failed to ingest/);
+
+      let after = 0;
+      withWriteDb(root, (db) => {
+        after = (db.prepare("SELECT COUNT(*) AS n FROM page_chunk").get() as { n: number }).n;
+      });
+      expect(after).toBe(before);
+      const res = await mgr.search("w", "cache stores");
+      expect(res.results[0]?.evidence?.length).toBeGreaterThan(0);
+    } finally {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("buildEntityEdges", () => {
   const page = (id: string, title: string): WikiPage => ({
     id,

@@ -112,8 +112,13 @@ interface WeightedEdge {
  *   - `hop` still caps graph distance from a seed (nodes farther away are dropped);
  *   - `decay` still discounts score per hop (`score = pprMass * decay^distance`);
  *   - `minScore` filters the final scaled scores, whose magnitude is kept on the
- *     same scale as the seed scores (sum of seed scores);
+ *     same scale as the seed scores;
  *   - seeds are frozen at hop=0 and never score below their seed score.
+ *
+ * Each seed runs its own PPR and is normalized within its own hop layers, then
+ * takes the max per node. Doing it per seed keeps a high-scoring seed from
+ * suppressing unrelated seeds/components (the old global layer normalization
+ * coupled them and broke seed-score independence).
  *
  * Any unusable graph/seed condition falls back to `graphMultiHopSearch`, so a
  * PPR failure can never break search.
@@ -178,101 +183,130 @@ export function pprSearch(
       );
     }
 
-    // BFS from seeds on out-edges: reachable set, distance, via, node cap.
-    const distance = new Map<string, number>();
-    const via = new Map<string, string>();
-    const order: string[] = [];
-    let frontier = [...seedScore.keys()];
-    for (const id of frontier) {
-      distance.set(id, 0);
-      order.push(id);
+    interface SeedReach {
+      id: string;
+      score: number;
+      distance: Map<string, number>;
+      via: Map<string, string>;
+      /** Insertion-ordered reachable nodes (BFS order). */
+      nodes: string[];
     }
-    for (let h = 1; h <= opts.hop && frontier.length > 0 && order.length < maxNodes; h++) {
-      const nextFrontier: string[] = [];
-      for (const cur of frontier) {
-        for (const edge of outAdj.get(cur) ?? []) {
-          if (distance.has(edge.target)) continue;
-          if (order.length >= maxNodes) break;
-          distance.set(edge.target, h);
-          via.set(edge.target, cur);
-          order.push(edge.target);
-          nextFrontier.push(edge.target);
+
+    const reaches: SeedReach[] = [];
+    const seenGlobal = new Set<string>();
+    const globalOrder: string[] = [];
+    const includeNode = (n: string): void => {
+      if (seenGlobal.has(n)) return;
+      seenGlobal.add(n);
+      globalOrder.push(n);
+    };
+    for (const [seedId, score] of [...seedScore.entries()].sort((a, b) => b[1] - a[1])) {
+      if (globalOrder.length >= maxNodes && !seenGlobal.has(seedId)) continue;
+      includeNode(seedId);
+      const distance = new Map<string, number>([[seedId, 0]]);
+      const via = new Map<string, string>();
+      const nodes: string[] = [seedId];
+      let frontier = [seedId];
+      let capped = false;
+      for (let h = 1; h <= opts.hop && frontier.length > 0 && !capped; h++) {
+        const nextFrontier: string[] = [];
+        for (const cur of frontier) {
+          for (const edge of outAdj.get(cur) ?? []) {
+            if (distance.has(edge.target)) continue;
+            if (seenGlobal.size >= maxNodes) {
+              capped = true;
+              break;
+            }
+            distance.set(edge.target, h);
+            via.set(edge.target, cur);
+            nodes.push(edge.target);
+            includeNode(edge.target);
+            nextFrontier.push(edge.target);
+          }
+          if (capped) break;
         }
+        frontier = nextFrontier;
       }
-      frontier = nextFrontier;
+      reaches.push({ id: seedId, score, distance, via, nodes });
     }
-    if (order.length <= seedScore.size) {
+
+    if (!globalOrder.some((n) => !seedScore.has(n))) {
       // No expandable edges → same result as pure seeds (BFS semantics).
       return fallback();
     }
-    const nodes = new Set(order);
+    const nodes = new Set(globalOrder);
 
-    // Personalization: normalized seed scores.
-    const seedTotal = [...seedScore.values()].reduce((a, b) => a + b, 0);
-    if (!(seedTotal > 0)) return fallback();
-    const personalization = new Map<string, number>();
-    for (const [id, score] of seedScore) personalization.set(id, score / seedTotal);
+    const best = new Map<string, GraphSearchHit>();
+    for (const reach of reaches) {
+      const reachSet = new Set(reach.nodes);
+      // PPR over this seed's hop-limited component. Personalization is a point
+      // mass on the seed; dangling mass re-enters at the seed.
+      let p = new Map<string, number>([[reach.id, 1]]);
+      for (let iter = 0; iter < iterations; iter++) {
+        const next = new Map<string, number>();
+        for (const node of reach.nodes) next.set(node, 0);
+        let dangling = 0;
+        for (const node of reach.nodes) {
+          const mass = p.get(node) ?? 0;
+          if (mass === 0) continue;
+          // Only follow edges whose target is in this seed's reachable set.
+          let totalW = 0;
+          for (const e of outAdj.get(node) ?? []) {
+            if (reachSet.has(e.target) && nodes.has(e.target)) totalW += e.weight;
+          }
+          if (totalW <= 0) {
+            dangling += mass;
+            continue;
+          }
+          for (const e of outAdj.get(node) ?? []) {
+            if (!reachSet.has(e.target) || !nodes.has(e.target)) continue;
+            next.set(e.target, (next.get(e.target) ?? 0) + (mass * e.weight) / totalW);
+          }
+        }
+        for (const node of reach.nodes) {
+          const base = node === reach.id ? 1 : 0;
+          next.set(
+            node,
+            (1 - damping) * base + damping * ((next.get(node) ?? 0) + dangling * base),
+          );
+        }
+        p = next;
+      }
 
-    let p = new Map(personalization);
-    for (let iter = 0; iter < iterations; iter++) {
-      const next = new Map<string, number>();
-      for (const node of order) next.set(node, 0);
-      // Dangling personalization mass is redistributed via the personalization vector.
-      let dangling = 0;
-      for (const node of order) {
+      // Per-hop-layer normalization: within this seed's reach the best node at
+      // distance d gets seedScore * decay^d, preserving the legacy BFS scale
+      // while PPR mass orders nodes inside the layer.
+      const maxPprByDistance = new Map<number, number>();
+      for (const node of reach.nodes) {
+        const dist = reach.distance.get(node) ?? opts.hop;
         const mass = p.get(node) ?? 0;
-        if (mass === 0) continue;
-        const edges = outAdj.get(node) ?? [];
-        const totalW = edges.reduce((a, e) => a + e.weight, 0);
-        if (totalW <= 0) {
-          dangling += mass;
-          continue;
+        maxPprByDistance.set(dist, Math.max(maxPprByDistance.get(dist) ?? 0, mass));
+      }
+      for (const node of reach.nodes) {
+        const dist = reach.distance.get(node) ?? opts.hop;
+        const mass = p.get(node) ?? 0;
+        const layerMax = maxPprByDistance.get(dist) ?? 0;
+        const relative = layerMax > 0 ? mass / layerMax : 0;
+        const pprScore = relative * reach.score * Math.pow(opts.decay, dist);
+        const originalSeed = seedScore.get(node);
+        let score = pprScore;
+        let hop = dist;
+        if (originalSeed !== undefined) {
+          // Seeds are frozen at hop=0 with their original score (PRD AC-1).
+          score = originalSeed;
+          hop = 0;
         }
-        for (const edge of edges) {
-          if (!nodes.has(edge.target)) continue;
-          next.set(edge.target, (next.get(edge.target) ?? 0) + (mass * edge.weight) / totalW);
+        const existing = best.get(node);
+        if (!existing || score > existing.score) {
+          const hit: GraphSearchHit = { id: node, score, hop };
+          const prev = hop > 0 ? reach.via.get(node) : undefined;
+          if (prev) hit.via = (graph.getNodeAttribute(prev, "label") as string | undefined) ?? prev;
+          best.set(node, hit);
         }
       }
-      for (const node of order) {
-        const base = personalization.get(node) ?? 0;
-        next.set(
-          node,
-          (1 - damping) * base + damping * ((next.get(node) ?? 0) + dangling * base),
-        );
-      }
-      p = next;
     }
 
-    // Per-hop-layer PPR normalization keeps the legacy score scale: the best
-    // node at distance d gets seedTotal * decay^d (exactly the old BFS layer
-    // score), while PPR mass orders nodes within the same layer. Without this,
-    // raw PPR probabilities (~0.01–0.1) would be dropped by the default
-    // minScore=0.1 even though they are reachable, breaking hop>0 parity.
-    const maxPprByDistance = new Map<number, number>();
-    for (const node of order) {
-      const dist = distance.get(node) ?? opts.hop;
-      const mass = p.get(node) ?? 0;
-      maxPprByDistance.set(dist, Math.max(maxPprByDistance.get(dist) ?? 0, mass));
-    }
-
-    const hits: GraphSearchHit[] = [];
-    for (const node of order) {
-      const dist = distance.get(node) ?? opts.hop;
-      const mass = p.get(node) ?? 0;
-      const layerMax = maxPprByDistance.get(dist) ?? 0;
-      const relative = layerMax > 0 ? mass / layerMax : 0;
-      const pprScore = relative * seedTotal * Math.pow(opts.decay, dist);
-      const seed = seedScore.get(node);
-      if (seed !== undefined) {
-        hits.push({ id: node, score: Math.max(seed, pprScore), hop: 0 });
-      } else {
-        const prev = via.get(node);
-        const hit: GraphSearchHit = { id: node, score: pprScore, hop: dist };
-        if (prev) hit.via = (graph.getNodeAttribute(prev, "label") as string | undefined) ?? prev;
-        hits.push(hit);
-      }
-    }
-    const out = hits.filter((h) => h.score >= opts.minScore);
+    const out = [...best.values()].filter((h) => h.score >= opts.minScore);
     out.sort((a, b) => b.score - a.score);
     return out.length > 0 ? out : fallback();
   } catch {

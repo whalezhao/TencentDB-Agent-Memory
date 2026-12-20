@@ -71,6 +71,45 @@ describe("pprSearch", () => {
     expect(incoming?.score).toBeGreaterThan(0);
   });
 
+  it("scores multiple seeds independently (no cross-component suppression)", () => {
+    const g = new Graph({ multi: false, type: "directed" });
+    for (const id of ["s1", "a", "s2", "b"]) g.addNode(id, { label: id });
+    g.addEdge("s1", "a", { weight: 1 });
+    g.addEdge("s2", "b", { weight: 1 });
+
+    const hits = pprSearch(
+      g,
+      [
+        { id: "s1", score: 10 },
+        { id: "s2", score: 1 },
+      ],
+      { hop: 1, decay: 0.5, minScore: 0, damping: 0.85 },
+    );
+    const score = (id: string) => hits.find((h) => h.id === id)?.score ?? -1;
+    // Each seed's layer is scaled by its own score, matching legacy BFS parity.
+    expect(score("a")).toBeCloseTo(5);
+    expect(score("b")).toBeCloseTo(0.5);
+    expect(score("s1")).toBe(10);
+    expect(score("s2")).toBe(1);
+  });
+
+  it("keeps a seed at its original score even when another seed reaches it", () => {
+    const g = new Graph({ multi: false, type: "directed" });
+    for (const id of ["s1", "s2", "a"]) g.addNode(id, { label: id });
+    g.addEdge("s1", "s2", { weight: 1 });
+    g.addEdge("s2", "a", { weight: 1 });
+
+    const hits = pprSearch(
+      g,
+      [
+        { id: "s1", score: 10 },
+        { id: "s2", score: 1 },
+      ],
+      { hop: 2, decay: 0.5, minScore: 0, damping: 0.85 },
+    );
+    expect(hits.find((h) => h.id === "s2")).toMatchObject({ hop: 0, score: 1 });
+  });
+
   it("falls back to the undirected BFS graph on an unusable graph", () => {
     const undirected = new Graph({ multi: false, type: "undirected" });
     undirected.addNode("a", { label: "a" });

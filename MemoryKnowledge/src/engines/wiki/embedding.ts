@@ -68,7 +68,11 @@ export async function embedTexts(
   opts: { signal?: AbortSignal } = {},
 ): Promise<Float32Array[]> {
   if (texts.length === 0) return [];
-  const batchSize = Math.max(1, Math.min(config.batchSize ?? DEFAULT_BATCH_SIZE, 64));
+  const rawBatch = config.batchSize;
+  const batchSize =
+    typeof rawBatch === "number" && Number.isFinite(rawBatch)
+      ? Math.max(1, Math.min(Math.floor(rawBatch), 64))
+      : DEFAULT_BATCH_SIZE;
   const out: Float32Array[] = [];
   for (let start = 0; start < texts.length; start += batchSize) {
     const batch = texts.slice(start, start + batchSize);
@@ -82,7 +86,10 @@ async function embedBatch(
   batch: string[],
   externalSignal?: AbortSignal,
 ): Promise<Float32Array[]> {
-  const timeoutMs = config.timeoutMs ?? DEFAULT_EMBEDDING_TIMEOUT_MS;
+  const timeoutMs =
+    typeof config.timeoutMs === "number" && Number.isFinite(config.timeoutMs) && config.timeoutMs > 0
+      ? config.timeoutMs
+      : DEFAULT_EMBEDDING_TIMEOUT_MS;
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const signal = externalSignal
     ? AbortSignal.any([timeoutSignal, externalSignal])

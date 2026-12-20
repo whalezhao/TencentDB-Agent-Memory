@@ -1683,7 +1683,10 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         log.info("Verified wiki index (no rewrite)", { name, pageCount: pages.length });
         continue;
       }
-      state.graphStats = rebuildIndex(name, pages);
+      // Signature mismatch: rebuild derived tables too, otherwise stale chunk
+      // evidence/vectors for changed pages could be paired with the new index.
+      // Lazy ensureEvidence() re-chunks from disk on the next search.
+      state.graphStats = rebuildIndex(name, pages, { rebuildChunks: true });
       restored++;
       log.info("Restored wiki index (rebuilt)", { name, pageCount: pages.length });
     } catch (err) {
@@ -1716,7 +1719,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const t0 = Date.now();
     try {
       const pages = scanWikiDir(state.path);
-      state.graphStats = rebuildIndex(name, pages);
+      state.graphStats = rebuildIndex(name, pages, { rebuildChunks: true });
       state.status = "ready"; state.pageCount = pages.length; state.lastSyncAt = new Date().toISOString(); state.error = undefined;
       log.info("sync 完成（索引已重建）", { name, pageCount: pages.length, ms: Date.now() - t0 });
     } catch (err) {
@@ -1819,7 +1822,13 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       // sources keep their page_chunk/chunk_vec rows untouched).
       const artifacts = await prepareChunkArtifacts(pages, outcome.chunks, opts?.embedding);
       const entityEdges = buildEntityEdges(pages, outcome.extractions);
-      const invalidateSources = outcome.processed.map((p) => p.filename);
+      // Only replace derived rows for sources we actually re-extracted/merged.
+      // A source whose LLM extraction failed keeps its previous pages/evidence,
+      // so invalidating it would silently drop searchable chunk/vector/edge data.
+      const chunkedSources = new Set(outcome.chunks.map((c) => c.sourceFile));
+      const invalidateSources = outcome.processed
+        .filter((p) => p.ok || chunkedSources.has(p.filename))
+        .map((p) => p.filename);
 
       const stats = withWriteDb(projectPath, (db) => {
         const s = writeIndex(db, pages, {
