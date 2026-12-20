@@ -15,6 +15,8 @@ const fallback: LlmConfig = {
   embeddingApiKey: "global-embed-key",
   embeddingModel: "global-embed-model",
   embeddingDimensions: 1536,
+  embeddingTimeoutMs: 12_345,
+  embeddingBatchSize: 7,
 };
 
 function binding(overrides: Partial<LlmBindingRow> = {}): LlmBindingRow {
@@ -41,6 +43,8 @@ describe("resolveLlmConfig embedding isolation", () => {
     expect(cfg.embeddingApiKey).toBe("global-embed-key");
     expect(cfg.embeddingModel).toBe("global-embed-model");
     expect(cfg.embeddingDimensions).toBe(1536);
+    expect(cfg.embeddingTimeoutMs).toBe(12_345);
+    expect(cfg.embeddingBatchSize).toBe(7);
   });
 
   it("uses only the binding's key when it overrides the embedding base URL", () => {
@@ -58,6 +62,8 @@ describe("resolveLlmConfig embedding isolation", () => {
     expect(cfg.embeddingApiKey).toBe("binding-embed-key");
     expect(cfg.embeddingModel).toBe("binding-embed-model");
     expect(cfg.embeddingDimensions).toBe(8);
+    expect(cfg.embeddingTimeoutMs).toBe(12_345);
+    expect(cfg.embeddingBatchSize).toBe(7);
   });
 
   it("never leaks the global embedding key/model when the binding base URL has no own key/model", () => {

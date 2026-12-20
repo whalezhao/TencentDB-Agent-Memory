@@ -55,6 +55,26 @@ describe("pprSearch", () => {
     expect(oneHop.map((h) => h.id).sort()).toEqual(["a", "b", "seed"]);
   });
 
+  it("anchors multi-seed scores to maxSeed so hop-1 never exceeds maxSeed*decay", () => {
+    const g = new Graph({ multi: false, type: "directed" });
+    for (const id of ["a", "b", "x", "y"]) g.addNode(id, { label: id });
+    g.addEdge("a", "x", { weight: 1 });
+    g.addEdge("b", "x", { weight: 1 });
+    g.addEdge("x", "y", { weight: 1 });
+
+    const hits = pprSearch(g, [{ id: "a", score: 10 }, { id: "b", score: 1 }], {
+      hop: 2,
+      decay: 0.5,
+      minScore: 0,
+    });
+    const score = (id: string) => hits.find((h) => h.id === id)?.score ?? -1;
+    expect(score("a")).toBe(10); // frozen seed
+    expect(score("b")).toBe(1); // frozen seed
+    expect(score("x")).toBeLessThanOrEqual(10 * 0.5);
+    expect(score("y")).toBeLessThanOrEqual(10 * 0.5 * 0.5);
+    expect(hits.find((h) => h.id === "x")?.hop).toBe(1);
+  });
+
   it("reaches pages that only link *into* a seed (legacy BFS reachability)", () => {
     const incomingOnly = new Graph({ multi: false, type: "directed" });
     incomingOnly.addNode("seed", { label: "seed" });

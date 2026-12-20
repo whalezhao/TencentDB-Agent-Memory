@@ -52,6 +52,14 @@ export interface LlmConfig {
   embeddingModel?: string;
   embeddingDimensions?: number;
   embeddingTimeoutMs?: number;
+  /**
+   * Per-input character cap before calling /embeddings (default 2000).
+   * Evidence keeps the full chunk; only the embedding input is truncated so
+   * small-context local models (e.g. n_ctx=3072) do not reject 12k-char chunks.
+   */
+  embeddingMaxInputChars?: number;
+  /** Texts per /embeddings request (default 16). Reduce for small-context local servers. */
+  embeddingBatchSize?: number;
 }
 
 export interface ClickHouseTelemetryConfig {
@@ -266,6 +274,8 @@ export function loadConfig(): ServiceConfig {
       embeddingModel: env("LLM_EMBEDDING_MODEL", ""),
       embeddingDimensions: envOptionalInt("LLM_EMBEDDING_DIMENSIONS"),
       embeddingTimeoutMs: envOptionalInt("LLM_EMBEDDING_TIMEOUT_MS"),
+      embeddingMaxInputChars: envOptionalInt("LLM_EMBEDDING_MAX_INPUT_CHARS"),
+      embeddingBatchSize: envOptionalInt("LLM_EMBEDDING_BATCH_SIZE"),
     },
   };
 }

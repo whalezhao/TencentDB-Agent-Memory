@@ -203,7 +203,7 @@ export function resolveLlmConfig(
   // global LLM_EMBEDDING_* profile.
   const embedding = (b: LlmBindingRow | null): Pick<
     LlmConfig,
-    "embeddingBaseUrl" | "embeddingApiKey" | "embeddingModel" | "embeddingDimensions"
+    "embeddingBaseUrl" | "embeddingApiKey" | "embeddingModel" | "embeddingDimensions" | "embeddingTimeoutMs" | "embeddingMaxInputChars" | "embeddingBatchSize"
   > => {
     if (b?.embedding_base_url) {
       return {
@@ -211,6 +211,11 @@ export function resolveLlmConfig(
         embeddingApiKey: b.embedding_api_key ?? "",
         embeddingModel: b.embedding_model ?? "",
         embeddingDimensions: b.embedding_dimensions ?? undefined,
+        // Timeout is a deployment-level knob (no per-binding column); keep it
+        // even when the endpoint/key/model are instance-scoped.
+        embeddingTimeoutMs: fallback.embeddingTimeoutMs,
+        embeddingMaxInputChars: fallback.embeddingMaxInputChars,
+        embeddingBatchSize: fallback.embeddingBatchSize,
       };
     }
     return {
@@ -218,6 +223,9 @@ export function resolveLlmConfig(
       embeddingApiKey: fallback.embeddingApiKey,
       embeddingModel: fallback.embeddingModel,
       embeddingDimensions: fallback.embeddingDimensions,
+      embeddingTimeoutMs: fallback.embeddingTimeoutMs,
+      embeddingMaxInputChars: fallback.embeddingMaxInputChars,
+      embeddingBatchSize: fallback.embeddingBatchSize,
     };
   };
 

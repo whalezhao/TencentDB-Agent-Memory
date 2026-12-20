@@ -19,6 +19,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { createWikiSourceManager } from "../src/engines/wiki/manager.js";
 import { buildPage } from "../src/engines/wiki/ingest-v2/frontmatter.js";
@@ -28,11 +29,15 @@ import { loadConfig } from "../src/config.js";
 
 interface EvalDoc {
   id: string;
-  type: string;
+  type?: string;
   title: string;
-  source: string;
-  sourceText: string;
-  body: string;
+  /** Synthetic docs: inline text. Real corpus docs: repo-relative path. */
+  source?: string;
+  sourceText?: string;
+  body?: string;
+  path?: string;
+  /** Optional graph edges for PPR evaluation (target page ids). */
+  links?: string[];
 }
 
 interface EvalQuery {
@@ -103,14 +108,19 @@ function resultId(path: string): string {
 }
 
 interface Metrics {
-  recall5: number;
+  recall: number;
+  k: number;
   mrr: number;
   misses: string[];
   evidenceHits: number;
   evidenceExample?: string;
 }
 
-async function evaluate(queries: EvalQuery[], search: (q: string) => Promise<SearchResponse>): Promise<Metrics> {
+async function evaluate(
+  queries: EvalQuery[],
+  search: (q: string) => Promise<SearchResponse>,
+  k = 5,
+): Promise<Metrics> {
   let recallHits = 0;
   let reciprocal = 0;
   let evidenceHits = 0;
@@ -118,7 +128,7 @@ async function evaluate(queries: EvalQuery[], search: (q: string) => Promise<Sea
   const misses: string[] = [];
   for (const q of queries) {
     const res = await search(q.query);
-    const top = res.results.slice(0, 5);
+    const top = res.results.slice(0, k);
     const ids = top.map((r) => resultId(r.path));
     if (process.env.DEBUG_EVAL) {
       console.log(
@@ -139,7 +149,8 @@ async function evaluate(queries: EvalQuery[], search: (q: string) => Promise<Sea
     }
   }
   return {
-    recall5: recallHits / Math.max(queries.length, 1),
+    recall: recallHits / Math.max(queries.length, 1),
+    k,
     mrr: reciprocal / Math.max(queries.length, 1),
     misses,
     evidenceHits,
@@ -153,29 +164,53 @@ function pct(n: number): string {
 
 async function main(): Promise<void> {
   const useMock = process.argv.includes("--mock-embedding") || process.env.EVAL_MOCK_EMBEDDING === "1";
-  const evalPath = process.argv.find((a) => a.endsWith(".json")) ?? join(process.cwd(), "eval", "wiki-eval-set.json");
+  const useReal = process.argv.includes("--real") || process.env.EVAL_REAL === "1";
+  const scriptDir = dirname(fileURLToPath(import.meta.url));
+  const repoRoot = join(scriptDir, "..", "..");
+  const defaultSet = useReal ? "wiki-real-eval-set.json" : "wiki-eval-set.json";
+  const cliPath = process.argv.find((a) => a.endsWith(".json"));
+  const evalPath = cliPath ?? join(scriptDir, defaultSet);
   const evalSet = JSON.parse(readFileSync(evalPath, "utf8")) as EvalSet;
 
   const realEmbedding = embeddingFromLlmConfig(loadConfig().llm);
-  const mock = !realEmbedding || useMock ? await startMockEmbeddingServer() : null;
-  const embedding = mock?.config ?? realEmbedding;
+  if (useReal && !realEmbedding) {
+    throw new Error(
+      "Real-corpus eval requires LLM_EMBEDDING_BASE_URL/MODEL (and optional API_KEY); refusing to fall back to mock vectors.",
+    );
+  }
+  const mock = !useReal && (!realEmbedding || useMock) ? await startMockEmbeddingServer() : null;
+  const embedding = useReal ? realEmbedding : (mock?.config ?? realEmbedding);
 
   const root = mkdtempSync(join(tmpdir(), "wiki-eval-"));
   const dataDir = mkdtempSync(join(tmpdir(), "wiki-eval-data-"));
   const mgr = createWikiSourceManager(dataDir);
   try {
     mkdirSync(join(root, "raw", "sources"), { recursive: true });
+    const docById = new Map(evalSet.docs.map((d) => [d.id, d]));
     for (const doc of evalSet.docs) {
+      const content = doc.path
+        ? readFileSync(join(repoRoot, doc.path), "utf8")
+        : (doc.sourceText ?? "");
+      if (!content.trim()) throw new Error(`empty eval doc ${doc.id} (${doc.path ?? "inline"})`);
+      const links = (doc.links ?? []).filter((id) => docById.has(id) && id !== doc.id);
+      const linkBlock = links.length > 0 ? `\n\n## Related\n\n${links.map((id) => `[[${id}]]`).join(" ")}\n` : "";
+      const body = (doc.path ? content : (doc.body ?? content)) + linkBlock;
+      const sourceName = doc.source ?? `${doc.id.replace(/\//g, "-")}.md`;
       const pagePath = join(root, "wiki", `${doc.id}.md`);
       mkdirSync(dirname(pagePath), { recursive: true });
       writeFileSync(
         pagePath,
         buildPage(
-          { type: doc.type, title: doc.title, description: doc.body, sources: [doc.source] },
-          doc.body,
+          {
+            type: doc.type ?? "source",
+            title: doc.title,
+            description: content.replace(/\s+/g, " ").slice(0, 200),
+            sources: [sourceName],
+          },
+          body,
         ),
       );
-      writeFileSync(join(root, "raw", "sources", doc.source), doc.sourceText);
+      writeFileSync(join(root, "raw", "sources", sourceName), content);
     }
 
     mgr.register({ name: "eval", path: root });
@@ -191,33 +226,41 @@ async function main(): Promise<void> {
     const hybrid = await evaluate(answerQueries, (q) =>
       mgr.search("eval", q, 5, { embedding, hop: 0 }),
     );
-    const ppr = await evaluate(relationQueries, (q) =>
-      mgr.search("eval", q, 5, { embedding, hop: q.hop ?? 2, graphMode: "ppr" }),
+    // Graph comparison uses BM25 seeds (no embedding) so the target page is not
+    // already retrieved as a direct vector hit; this isolates expansion quality.
+    const relationK = 10;
+    const ppr = await evaluate(
+      relationQueries,
+      (q) => mgr.search("eval", q, relationK, { embedding: null, hop: q.hop ?? 2, graphMode: "ppr", seedLimit: 1 }),
+      relationK,
     );
-    const bfs = await evaluate(relationQueries, (q) =>
-      mgr.search("eval", q, 5, { embedding, hop: q.hop ?? 2, graphMode: "bfs" }),
+    const bfs = await evaluate(
+      relationQueries,
+      (q) => mgr.search("eval", q, relationK, { embedding: null, hop: q.hop ?? 2, graphMode: "bfs", seedLimit: 1 }),
+      relationK,
     );
 
     const backend = mock
-      ? "mock concept vectors (synthetic; set LLM_EMBEDDING_BASE_URL/MODEL for a real model)"
+      ? "mock concept vectors (synthetic; pass --real with LLM_EMBEDDING_* for real results)"
       : `real endpoint ${realEmbedding?.baseUrl} (${realEmbedding?.model})`;
 
     console.log("=== wiki retrieval eval ===");
+    console.log(`mode: ${useReal ? "real corpus + real embedding" : "synthetic corpus"}`);
     console.log(
       `corpus: ${evalSet.docs.length} pages, ${answerQueries.length} answer queries + ${relationQueries.length} relation queries (${evalPath})`,
     );
     console.log(`embedding: ${backend}`);
     console.log("");
-    console.log(`baseline BM25 : recall@5=${pct(baseline.recall5)}  MRR=${baseline.mrr.toFixed(3)}`);
-    console.log(`hybrid (RRF)  : recall@5=${pct(hybrid.recall5)}  MRR=${hybrid.mrr.toFixed(3)}`);
+    console.log(`baseline BM25 : recall@5=${pct(baseline.recall)}  MRR=${baseline.mrr.toFixed(3)}`);
+    console.log(`hybrid (RRF)  : recall@5=${pct(hybrid.recall)}  MRR=${hybrid.mrr.toFixed(3)}`);
     console.log(
       `evidence      : ${hybrid.evidenceHits}/${answerQueries.length} recall hits carry source file + line range + quote`,
     );
     if (hybrid.evidenceExample) console.log(`example       : ${hybrid.evidenceExample}`);
     console.log("");
-    console.log(`graph expansion (${relationQueries.length} relation queries, hop=2, hybrid seeds):`);
-    console.log(`  PPR  hop=2 : recall@5=${pct(ppr.recall5)}  MRR=${ppr.mrr.toFixed(3)}`);
-    console.log(`  BFS  hop=2 : recall@5=${pct(bfs.recall5)}  MRR=${bfs.mrr.toFixed(3)}`);
+    console.log(`graph expansion (${relationQueries.length} relation queries, hop=2, BM25 top-1 seed):`);
+    console.log(`  PPR  hop=2 : recall@${relationK}=${pct(ppr.recall)}  MRR=${ppr.mrr.toFixed(3)}`);
+    console.log(`  BFS  hop=2 : recall@${relationK}=${pct(bfs.recall)}  MRR=${bfs.mrr.toFixed(3)}`);
     if (ppr.misses.length > 0) {
       console.log(`  PPR misses: ${ppr.misses.join("; ")}`);
     }

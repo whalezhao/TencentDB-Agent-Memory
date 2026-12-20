@@ -151,6 +151,12 @@ export interface SearchOptions {
    * decayed BFS and is kept for eval comparison / diagnostics.
    */
   graphMode?: "ppr" | "bfs";
+  /**
+   * Diagnostic/eval only: cap the BM25/vector seed set before graph expansion.
+   * Default = full seed pool. Relation-query eval uses 1 to isolate reachability
+   * from the many direct BM25 hits.
+   */
+  seedLimit?: number;
 }
 
 /** ingest 进度回调载荷（KS → Panel）。 */
@@ -1443,15 +1449,17 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     // connection because reindex evicts it. Deduped per (wiki, embedding model).
     const backfillKey = `${name}\u0000${embeddingCfg?.model ?? "bm25"}`;
     if (!evidenceAttempted.has(backfillKey)) {
-      evidenceAttempted.add(backfillKey);
       try {
         const result = await ensureEvidence(name, embeddingCfg);
+        // Only successful / definitive outcomes are cached. A transient error
+        // must be retried by a later search instead of being pinned forever.
+        if (result.reason !== "error") evidenceAttempted.add(backfillKey);
         if (result.backfilled) {
           db = getReadDb(name, state.path);
           log.info("检索前 evidence 已回填", { name, chunks: result.chunks, vectors: result.vectors });
         }
       } catch (err) {
-        log.warn("检索前 evidence 回填失败，继续检索", { name, error: String(err) });
+        log.warn("检索前 evidence 回填失败，继续检索（下次请求会重试）", { name, error: String(err) });
       }
     }
 
@@ -1551,6 +1559,9 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       }
     }
     seeds = seeds.filter((s) => metaById.has(s.id));
+    if (options.seedLimit !== undefined && options.seedLimit > 0) {
+      seeds = seeds.slice(0, options.seedLimit);
+    }
 
     let hits: GraphSearchHit[];
     if (hop === 0) {
@@ -1720,6 +1731,12 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     try {
       const pages = scanWikiDir(state.path);
       state.graphStats = rebuildIndex(name, pages, { rebuildChunks: true });
+      // sync cleared page_chunk/chunk_vec; allow lazy ensureEvidence to run
+      // again on the next search instead of being suppressed by the per-process
+      // dedupe cache.
+      for (const key of evidenceAttempted) {
+        if (key.startsWith(`${name}\u0000`)) evidenceAttempted.delete(key);
+      }
       state.status = "ready"; state.pageCount = pages.length; state.lastSyncAt = new Date().toISOString(); state.error = undefined;
       log.info("sync 完成（索引已重建）", { name, pageCount: pages.length, ms: Date.now() - t0 });
     } catch (err) {

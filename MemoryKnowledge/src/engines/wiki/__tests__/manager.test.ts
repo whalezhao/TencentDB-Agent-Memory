@@ -5,7 +5,15 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildEntityEdges, createWikiSourceManager } from "../manager.js";
 import { buildPage } from "../ingest-v2/frontmatter.js";
-import { evictWikiDb, sha256Bytes, withWriteDb } from "../index-db.js";
+import {
+  evictWikiDb,
+  readEntityEdges,
+  readPageChunks,
+  sha256Bytes,
+  withWriteDb,
+  writeEntityEdges,
+  writePageChunks,
+} from "../index-db.js";
 import type { WikiPage } from "../types.js";
 import type { ChunkExtraction } from "../ingest-v2/index.js";
 
@@ -343,6 +351,11 @@ describe("legacy index evidence backfill", () => {
 
       const explicit = await mgr.ensureEvidence("w", null);
       expect(explicit).toMatchObject({ backfilled: false, reason: "already-present" });
+
+      // sync clears chunk evidence; the next search must lazily re-backfill it.
+      mgr.sync("w");
+      const afterSync = await mgr.search("w", "cache");
+      expect(afterSync.results[0]?.evidence?.length).toBeGreaterThan(0);
     } finally {
       mgr.remove("w");
       rmSync(root, { recursive: true, force: true });
@@ -440,6 +453,71 @@ describe("search degradation", () => {
     } finally {
       mgr.remove("w");
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("failed extraction preserves evidence", () => {
+  it("keeps old page_chunk / entity_edge when a source re-extraction fails", async () => {
+    const root = mkdtempSync(join(tmpdir(), "wiki-fail-preserve-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "wiki-data-"));
+    const concepts = join(root, "wiki", "concepts");
+    const sources = join(root, "raw", "sources");
+    mkdirSync(concepts, { recursive: true });
+    mkdirSync(sources, { recursive: true });
+    writeFileSync(join(sources, "fail.md"), "# Source\n\nOld evidence text.");
+    writeFileSync(
+      join(concepts, "cache.md"),
+      buildPage({ type: "concept", title: "Cache", sources: ["fail.md"] }, "Cache page."),
+    );
+    writeFileSync(
+      join(concepts, "other.md"),
+      buildPage({ type: "concept", title: "Other" }, "Other page."),
+    );
+
+    const mgr = createWikiSourceManager(dataDir);
+    try {
+      mgr.register({ name: "w", path: root });
+      withWriteDb(root, (db) => {
+        writePageChunks(db, [
+          {
+            page_id: "concepts/cache",
+            source_file: "fail.md",
+            chunk_index: 0,
+            start_line: 1,
+            end_line: 3,
+            text: "Old evidence text.",
+            sha: "old-sha",
+          },
+        ]);
+        writeEntityEdges(db, [
+          {
+            source_id: "concepts/cache",
+            target_id: "concepts/other",
+            label: "related",
+            kind: "related",
+            source_file: "fail.md",
+            source_chunk: "fail.md#0",
+            weight: 1,
+          },
+        ]);
+      });
+      evictWikiDb("w");
+
+      // No LLM credentials → extraction fails; ingest rejects after writing index.
+      await expect(mgr.ingest("w", {})).rejects.toThrow(/failed to ingest|apiKey/);
+
+      const preserved = withWriteDb(root, (db) => ({
+        chunks: readPageChunks(db),
+        edges: readEntityEdges(db),
+      }));
+      expect(preserved.chunks.map((c) => c.source_file)).toContain("fail.md");
+      expect(preserved.edges).toHaveLength(1);
+      expect(preserved.edges[0]).toMatchObject({ source_file: "fail.md", label: "related" });
+    } finally {
+      mgr.remove("w");
       rmSync(root, { recursive: true, force: true });
       rmSync(dataDir, { recursive: true, force: true });
     }

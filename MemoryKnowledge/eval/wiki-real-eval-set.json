@@ -1,0 +1,513 @@
+{
+  "description": "Real-corpus wiki retrieval eval. Documents are read from this repository at runtime; queries include keyword, Chinese/English paraphrase and 2-hop relation cases. Use `npm run eval:wiki -- --real` with LLM_EMBEDDING_* pointing at a real OpenAI-compatible embedding endpoint.",
+  "docs": [
+    {
+      "id": "docs/readme",
+      "title": "TencentDB Agent Memory README",
+      "path": "README.md",
+      "links": [
+        "docs/readme-cn",
+        "docs/deployment",
+        "docs/internal-development",
+        "docs/mk-readme",
+        "docs/core-readme",
+        "docs/agents-readme"
+      ]
+    },
+    {
+      "id": "docs/readme-cn",
+      "title": "TencentDB Agent Memory 中文说明",
+      "path": "README_CN.md",
+      "links": [
+        "docs/readme",
+        "docs/deployment",
+        "docs/mk-readme"
+      ]
+    },
+    {
+      "id": "docs/deployment",
+      "title": "Deployment and Integration Guide",
+      "path": "README.deployment.md",
+      "links": [
+        "docs/install",
+        "docs/docker",
+        "docs/global-images",
+        "docs/core-readme"
+      ]
+    },
+    {
+      "id": "docs/docker",
+      "title": "Docker Guide",
+      "path": "README.docker.md",
+      "links": [
+        "docs/deployment",
+        "docs/global-images"
+      ]
+    },
+    {
+      "id": "docs/install",
+      "title": "Installation Guide",
+      "path": "INSTALL.md",
+      "links": [
+        "docs/deployment",
+        "docs/global-images"
+      ]
+    },
+    {
+      "id": "docs/install-cn",
+      "title": "安装指南",
+      "path": "INSTALL_CN.md",
+      "links": [
+        "docs/install",
+        "docs/deployment"
+      ]
+    },
+    {
+      "id": "docs/internal-development",
+      "title": "Internal Development",
+      "path": "INTERNAL_DEVELOPMENT.md",
+      "links": [
+        "docs/contributing",
+        "docs/changelog",
+        "docs/roadmap"
+      ]
+    },
+    {
+      "id": "docs/contributing",
+      "title": "Contributing",
+      "path": "CONTRIBUTING.md",
+      "links": [
+        "docs/internal-development"
+      ]
+    },
+    {
+      "id": "docs/roadmap",
+      "title": "Roadmap",
+      "path": "ROADMAP.md",
+      "links": [
+        "docs/changelog",
+        "docs/readme"
+      ]
+    },
+    {
+      "id": "docs/changelog",
+      "title": "Changelog",
+      "path": "CHANGELOG.md",
+      "links": [
+        "docs/roadmap"
+      ]
+    },
+    {
+      "id": "docs/mk-readme",
+      "title": "MemoryKnowledge Service",
+      "path": "MemoryKnowledge/README.md",
+      "links": [
+        "docs/mk-api",
+        "docs/mk-openapi",
+        "docs/core-readme"
+      ]
+    },
+    {
+      "id": "docs/mk-api",
+      "title": "MemoryKnowledge v3 API",
+      "path": "MemoryKnowledge/v3-api-memoryknowledge-doc.md",
+      "links": [
+        "docs/mk-readme",
+        "docs/mk-openapi"
+      ]
+    },
+    {
+      "id": "docs/mk-openapi",
+      "title": "MemoryKnowledge OpenAPI",
+      "path": "MemoryKnowledge/openapi.yaml",
+      "links": [
+        "docs/mk-api"
+      ]
+    },
+    {
+      "id": "docs/core-readme",
+      "title": "MemoryCore",
+      "path": "MemoryCore/README.md",
+      "links": [
+        "docs/core-api",
+        "docs/core-skill"
+      ]
+    },
+    {
+      "id": "docs/core-api",
+      "title": "MemoryCore v3 API",
+      "path": "MemoryCore/v3-api-memorycore-doc.md",
+      "links": [
+        "docs/core-readme"
+      ]
+    },
+    {
+      "id": "docs/core-skill",
+      "title": "Memory Skill",
+      "path": "MemoryCore/SKILL.md",
+      "links": [
+        "docs/core-skill-migration",
+        "docs/core-readme"
+      ]
+    },
+    {
+      "id": "docs/core-skill-migration",
+      "title": "Skill Migration",
+      "path": "MemoryCore/SKILL-MIGRATION.md",
+      "links": [
+        "docs/core-skill"
+      ]
+    },
+    {
+      "id": "docs/core-diagnostic",
+      "title": "Skill Diagnostic Export",
+      "path": "MemoryCore/SKILL-DIAGNOSTIC-EXPORT.md",
+      "links": [
+        "docs/core-readme",
+        "docs/core-skill-migration"
+      ]
+    },
+    {
+      "id": "docs/proxy-readme",
+      "title": "MemoryProxy",
+      "path": "MemoryProxy/README.md",
+      "links": [
+        "docs/proxy-api"
+      ]
+    },
+    {
+      "id": "docs/proxy-api",
+      "title": "MemoryProxy v3 API",
+      "path": "MemoryProxy/v3-api-memoryproxy-doc.md",
+      "links": [
+        "docs/proxy-readme",
+        "docs/proxy-cn"
+      ]
+    },
+    {
+      "id": "docs/proxy-cn",
+      "title": "MemoryProxy 中文说明",
+      "path": "MemoryProxy/README_CN.md",
+      "links": []
+    },
+    {
+      "id": "docs/panel-readme",
+      "title": "Team Memory Control Panel",
+      "path": "MemoryPanel/README.md",
+      "links": [
+        "docs/panel-api",
+        "docs/mk-readme",
+        "docs/deploy-readme"
+      ]
+    },
+    {
+      "id": "docs/panel-api",
+      "title": "MemoryPanel API",
+      "path": "MemoryPanel/panel-api-doc.md",
+      "links": [
+        "docs/panel-readme"
+      ]
+    },
+    {
+      "id": "docs/agents-readme",
+      "title": "Agents",
+      "path": "agents/README.md",
+      "links": [
+        "docs/agents-claude-code",
+        "docs/deploy-readme",
+        "docs/readme"
+      ]
+    },
+    {
+      "id": "docs/agents-claude-code",
+      "title": "Claude Code Agent",
+      "path": "agents/claude-code/README.md",
+      "links": [
+        "docs/agents-readme"
+      ]
+    },
+    {
+      "id": "docs/deploy-readme",
+      "title": "Deployment Tooling",
+      "path": "deploy/README.md",
+      "links": [
+        "docs/global-images",
+        "docs/deployment"
+      ]
+    },
+    {
+      "id": "docs/global-images",
+      "title": "Global Images",
+      "path": "deploy/global-images/README.md",
+      "links": [
+        "docs/deploy-readme",
+        "docs/docker"
+      ]
+    }
+  ],
+  "queries": [
+    {
+      "query": "Swagger 8421",
+      "expected": [
+        "docs/mk-readme"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "ClickHouse tool call telemetry",
+      "expected": [
+        "docs/mk-readme"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "Docker compose",
+      "expected": [
+        "docs/docker"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "ROADMAP roadmap",
+      "expected": [
+        "docs/roadmap"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "CHANGELOG release notes",
+      "expected": [
+        "docs/changelog"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "CONTRIBUTING pull request",
+      "expected": [
+        "docs/contributing"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "Skill Migration backup",
+      "expected": [
+        "docs/core-skill-migration"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "Standalone Gateway quick start",
+      "expected": [
+        "docs/core-readme"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "Request pipeline",
+      "expected": [
+        "docs/proxy-readme"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "Panel API",
+      "expected": [
+        "docs/panel-api"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "Global Images",
+      "expected": [
+        "docs/global-images"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "Claude Code",
+      "expected": [
+        "docs/agents-claude-code"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "OpenAPI spec",
+      "expected": [
+        "docs/mk-openapi"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "v3 recall endpoint",
+      "expected": [
+        "docs/core-api"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "Installation Guide",
+      "expected": [
+        "docs/install"
+      ],
+      "kind": "keyword"
+    },
+    {
+      "query": "how do multiple agents reuse the same team memory",
+      "expected": [
+        "docs/readme",
+        "docs/readme-cn"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "让新加入的 Agent 继承团队经验",
+      "expected": [
+        "docs/readme-cn",
+        "docs/readme"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "BM25 和向量检索融合排序",
+      "expected": [
+        "docs/readme",
+        "docs/core-readme"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "关键词检索在缺少 embedding 时降级",
+      "expected": [
+        "docs/core-readme"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "OpenAI-compatible embedding provider",
+      "expected": [
+        "docs/core-readme"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "rate limiting and observability",
+      "expected": [
+        "docs/proxy-readme"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "migrate skills after version upgrade",
+      "expected": [
+        "docs/core-skill-migration"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "export diagnostics for troubleshooting",
+      "expected": [
+        "docs/core-diagnostic"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "panel local development prerequisites",
+      "expected": [
+        "docs/panel-readme"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "install agent assets without prompts",
+      "expected": [
+        "docs/agents-readme"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "部署与集成指南",
+      "expected": [
+        "docs/deployment"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "三件套一键启动",
+      "expected": [
+        "docs/install-cn",
+        "docs/install",
+        "docs/global-images"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "知识服务 Swagger 文档",
+      "expected": [
+        "docs/mk-readme"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "Memory Core 架构",
+      "expected": [
+        "docs/core-readme"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "Memory Proxy 请求管道",
+      "expected": [
+        "docs/proxy-readme"
+      ],
+      "kind": "synonym"
+    },
+    {
+      "query": "Agents remember. Humans innovate.",
+      "expected": [
+        "docs/deploy-readme"
+      ],
+      "kind": "relation",
+      "hop": 2
+    },
+    {
+      "query": "Pipeline state is maintained",
+      "expected": [
+        "docs/core-skill-migration"
+      ],
+      "kind": "relation",
+      "hop": 2
+    },
+    {
+      "query": "Input TPM / QPM rate limiting",
+      "expected": [
+        "docs/proxy-cn"
+      ],
+      "kind": "relation",
+      "hop": 2
+    },
+    {
+      "query": "Team Memory Control",
+      "expected": [
+        "docs/deployment"
+      ],
+      "kind": "relation",
+      "hop": 2
+    },
+    {
+      "query": "非交互全量导入",
+      "expected": [
+        "docs/deployment"
+      ],
+      "kind": "relation",
+      "hop": 2
+    },
+    {
+      "query": "Skill Diagnostic Export",
+      "expected": [
+        "docs/core-skill"
+      ],
+      "kind": "relation",
+      "hop": 2
+    }
+  ]
+}

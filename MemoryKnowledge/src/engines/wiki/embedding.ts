@@ -25,6 +25,12 @@ export interface EmbeddingConfig {
   timeoutMs?: number;
   /** Texts per HTTP request (default 16). */
   batchSize?: number;
+  /**
+   * Max characters sent per input (default 2000). Evidence stores the full
+   * chunk; only the embedding request is truncated to fit small-context
+   * embedding servers.
+   */
+  maxInputChars?: number;
 }
 
 export const DEFAULT_EMBEDDING_TIMEOUT_MS = 15_000;
@@ -45,8 +51,12 @@ export function embeddingFromLlmConfig(llm: LlmConfig | null | undefined): Embed
     apiKey: (llm.embeddingApiKey ?? "").trim() || undefined,
     dimensions: llm.embeddingDimensions,
     timeoutMs: llm.embeddingTimeoutMs,
+    maxInputChars: llm.embeddingMaxInputChars,
+    batchSize: llm.embeddingBatchSize,
   };
 }
+
+const DEFAULT_MAX_INPUT_CHARS = 2000;
 
 function endpointOf(baseUrl: string): string {
   const base = baseUrl.replace(/\/+$/, "");
@@ -90,18 +100,21 @@ async function embedBatch(
     typeof config.timeoutMs === "number" && Number.isFinite(config.timeoutMs) && config.timeoutMs > 0
       ? config.timeoutMs
       : DEFAULT_EMBEDDING_TIMEOUT_MS;
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  const signal = externalSignal
-    ? AbortSignal.any([timeoutSignal, externalSignal])
-    : timeoutSignal;
-
-  const body: Record<string, unknown> = { model: config.model, input: batch };
+  const maxChars = Math.max(1, config.maxInputChars ?? DEFAULT_MAX_INPUT_CHARS);
+  const inputs = batch.map((text) => (text.length > maxChars ? text.slice(0, maxChars) : text));
+  const body: Record<string, unknown> = { model: config.model, input: inputs };
   if (typeof config.dimensions === "number" && config.dimensions > 0) {
     body.dimensions = config.dimensions;
   }
 
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
+    // A fresh timeout per attempt: AbortSignal.timeout() is absolute, so
+    // reusing it would make the retry fire after the first attempt's deadline.
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = externalSignal
+      ? AbortSignal.any([timeoutSignal, externalSignal])
+      : timeoutSignal;
     try {
       const res = await fetch(endpointOf(config.baseUrl), {
         method: "POST",
