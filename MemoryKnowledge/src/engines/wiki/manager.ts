@@ -2272,6 +2272,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         pageIds: visiblePageIds,
         sourceFiles: sourceSet,
         invalidateSources,
+        syntheticOnly: true,
       });
     };
     // Sources that already contributed synthetic entity edges are skipped unless force.
@@ -2350,7 +2351,9 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     // Mention edges are attributed to the page's own source, which may differ
     // from the extraction source, so keep them when that source still exists.
     const newEdges = buildEntityGraphEdges(pages, allExtractions).filter(
-      (e) => okSet.has(e.source_file) || (e.kind === "mention" && sourceSet.has(e.source_file)),
+      (e) =>
+        (isEntityNodeId(e.source_id) || isEntityNodeId(e.target_id)) &&
+        (okSet.has(e.source_file) || (e.kind === "mention" && sourceSet.has(e.source_file))),
     );
     // Always prune, even when every pending source failed: deleted sources'
     // stale edges must go, while failed sources stay in sourceSet and keep their rows.

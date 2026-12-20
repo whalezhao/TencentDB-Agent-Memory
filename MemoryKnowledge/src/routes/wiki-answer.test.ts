@@ -90,7 +90,8 @@ describe("POST /v3/wiki/answer", () => {
     const json = (await res.json()) as { data: Record<string, unknown> };
     expect(json.data.degraded).toBe(true);
     expect(json.data.degraded_reason).toBe("llm_unconfigured");
-    expect((json.data.citations as unknown[]).length).toBe(1);
+    expect(json.data.citations).toEqual([]);
+    expect((json.data.evidence as unknown[]).length).toBe(1);
   });
 
   it("answers with parseable citations [1] and line ranges using a real LLM endpoint", async () => {

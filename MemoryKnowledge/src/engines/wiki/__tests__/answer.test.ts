@@ -72,7 +72,8 @@ describe("answer citations", () => {
     });
     expect(res.insufficient_evidence).toBe(true);
     expect(res.answer).toBe("");
-    expect(res.citations).toHaveLength(2);
+    expect(res.citations).toEqual([]);
+    expect(res.evidence).toHaveLength(2);
 
     const badRef = await generateAnswer({
       question: "q",
@@ -83,6 +84,18 @@ describe("answer citations", () => {
     expect(badRef.answer).toBe("");
   });
 
+  it("returns citations only for cited_indices while evidence keeps all candidates", async () => {
+    const res = await generateAnswer({
+      question: "缓存的淘汰策略？",
+      results: [result()],
+      client: { chat: async () => "缓存用 LRU 淘汰 [1]。" },
+    });
+    expect(res.insufficient_evidence).toBe(false);
+    expect(res.cited_indices).toEqual([1]);
+    expect(res.citations.map((c) => c.index)).toEqual([1]);
+    expect(res.evidence).toHaveLength(2);
+  });
+
   it("honors INSUFFICIENT_EVIDENCE from the model", async () => {
     const res = await generateAnswer({
       question: "无关问题",
@@ -91,7 +104,8 @@ describe("answer citations", () => {
     });
     expect(res.insufficient_evidence).toBe(true);
     expect(res.answer).toBe("");
-    expect(res.citations).toHaveLength(2);
+    expect(res.citations).toEqual([]);
+    expect(res.evidence).toHaveLength(2);
   });
 
   it("wraps untrusted evidence in delimiters, escapes delimiter injection, and blocks injected citations", async () => {
@@ -229,7 +243,8 @@ describe("answer citations", () => {
     const noLlm = await generateAnswer({ question: "q", results: [result()] });
     expect(noLlm.degraded).toBe(true);
     expect(noLlm.degraded_reason).toBe("llm_unconfigured");
-    expect(noLlm.citations).toHaveLength(2);
+    expect(noLlm.citations).toEqual([]);
+    expect(noLlm.evidence).toHaveLength(2);
     // Degraded to evidence-only: no answer was generated, so callers must not
     // treat this as a grounded answer even though evidence exists.
     expect(noLlm.insufficient_evidence).toBe(true);

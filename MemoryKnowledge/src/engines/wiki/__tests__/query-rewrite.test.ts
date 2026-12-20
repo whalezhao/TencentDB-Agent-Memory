@@ -41,4 +41,28 @@ describe("query rewrite", () => {
     expect(await rewriteQuery("q", null)).toEqual([]);
     expect(await rewriteQuery("   ", { client: { chat: async () => '["x"]' } })).toEqual([]);
   });
+
+  it("reserves reasoning output budget and recovers keywords from truncated JSON", async () => {
+    let seen: { maxOutputTokens?: number } = {};
+    const client = {
+      chat: async (params: { maxOutputTokens?: number }) => {
+        seen = params;
+        return '```json\n["LRU 缓存", "rate limiting';
+      },
+    };
+    const out = await rewriteQuery("reasoning-truncated-query", { client });
+    expect(seen.maxOutputTokens).toBeGreaterThanOrEqual(512);
+    expect(out).toEqual(["LRU 缓存"]);
+
+    const two = await rewriteQuery("reasoning-truncated-query-2", {
+      client: { chat: async () => '["LRU 缓存", "缓存淘汰", "rate limiting' },
+    });
+    expect(two).toEqual(["LRU 缓存", "缓存淘汰"]);
+
+    // No complete JSON string: line fallback must not leak bracket/quote debris.
+    const partial = await rewriteQuery("reasoning-truncated-query-3", {
+      client: { chat: async () => '["LRU 缓存' },
+    });
+    expect(partial).toEqual(["LRU 缓存"]);
+  });
 });

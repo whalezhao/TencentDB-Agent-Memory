@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createWikiSourceManager } from "../manager.js";
 import { buildPage } from "../ingest-v2/frontmatter.js";
-import { getReadDb, readEntityEdges, withWriteDb, writeChunkVectors } from "../index-db.js";
+import { getReadDb, readEntityEdges, withWriteDb, writeChunkVectors, writeEntityEdges } from "../index-db.js";
 import type { LlmConfig } from "../../../config.js";
 
 function setup() {
@@ -398,6 +398,87 @@ describe("search feature integration", () => {
     const edges = readEntityEdges(getReadDb("w", root));
     expect(edges.some((e) => e.source_file === "other.md")).toBe(false);
     expect(edges.some((e) => e.source_file === "spec.md")).toBe(true);
+  });
+
+  it("backfill writes only synthetic entity edges and keeps default retrieval byte-identical", async () => {
+    const { root, dataDir, mgr } = setup();
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    await mgr.reindex("w");
+    const snapshot = async () => {
+      const out: Record<string, unknown> = {};
+      for (const graphMode of [undefined, "ppr", "ppr-pure", "bfs"] as const) {
+        const res = await mgr.search("w", "Alpha", 10, {
+          hop: 2,
+          decay: 0.8,
+          minScore: 0.01,
+          seedLimit: 1,
+          embedding: null,
+          ...(graphMode ? { graphMode } : {}),
+        });
+        out[graphMode ?? "default"] = res.results.map((r) => ({ path: r.path, score: r.score, hop: r.hop }));
+      }
+      return out;
+    };
+    const before = await snapshot();
+    const analysis =
+      '```json\n{"entities":[{"name":"SharedWidget","type":"component"}],"relations":[{"source":"Alpha","target":"Beta","label":"related","kind":"related"}]}\n```';
+    const backfilled = await mgr.backfillEntityGraph("w", llm, {
+      llm: { chat: vi.fn(async () => analysis) } as never,
+    });
+    expect(backfilled.edgesWritten).toBeGreaterThan(0);
+    const edges = readEntityEdges(getReadDb("w", root));
+    expect(edges.length).toBeGreaterThan(0);
+    expect(edges.every((e) => e.source_id.startsWith("entity:") || e.target_id.startsWith("entity:"))).toBe(true);
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it("backfill preserves pre-existing page→page typed edges", async () => {
+    const { root, dataDir, mgr } = setup();
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    await mgr.reindex("w");
+    const seeded = {
+      source_id: "concepts/alpha",
+      target_id: "concepts/beta",
+      label: "related",
+      kind: "related",
+      source_file: "spec.md",
+      source_chunk: "spec.md#0",
+      weight: 1,
+    };
+    withWriteDb(root, (db) => writeEntityEdges(db, [seeded]));
+    const snapshot = async () =>
+      (await mgr.search("w", "Alpha", 10, {
+        hop: 2,
+        decay: 0.8,
+        minScore: 0.01,
+        seedLimit: 1,
+        embedding: null,
+      })).results.map((r) => ({ path: r.path, score: r.score, hop: r.hop }));
+    const before = await snapshot();
+    const analysis =
+      '```json\n{"entities":[{"name":"SharedWidget","type":"component"}],"relations":[{"source":"Alpha","target":"Beta","label":"related","kind":"related"}]}\n```';
+    await mgr.backfillEntityGraph("w", llm, {
+      force: true,
+      llm: { chat: vi.fn(async () => analysis) } as never,
+    });
+    expect(
+      readEntityEdges(getReadDb("w", root)).some(
+        (e) =>
+          e.source_id === seeded.source_id &&
+          e.target_id === seeded.target_id &&
+          e.kind === "related" &&
+          e.source_chunk === seeded.source_chunk,
+      ),
+    ).toBe(true);
+    expect(await snapshot()).toEqual(before);
   });
 });
 

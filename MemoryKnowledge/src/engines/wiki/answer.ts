@@ -3,6 +3,8 @@
  *
  * - No evidence → `insufficient_evidence: true`, no LLM call, no fabricated answer.
  * - LLM unconfigured / failed / timed out → evidence list only, `degraded: true`.
+ * - `evidence` holds all retrieved evidence candidates; `citations` is trimmed
+ *   to the entries actually referenced by `cited_indices` in the answer.
  * - Every citation has source_file + 1-based start_line/end_line + quote and a
  *   1-based `index` matching `[n]` markers in the answer.
  */
@@ -232,7 +234,7 @@ function degradedResult(
 ): AnswerResult {
   return {
     answer: "",
-    citations,
+    citations: [],
     evidence: citations,
     // Degraded means no answer was generated; callers must not treat the empty
     // answer as grounded even when evidence snippets are attached.
@@ -287,7 +289,7 @@ export async function generateAnswer(opts: AnswerOptions): Promise<AnswerResult>
     if (text.trim() === "INSUFFICIENT_EVIDENCE") {
       return {
         answer: "",
-        citations,
+        citations: [],
         evidence: citations,
         insufficient_evidence: true,
         cited_indices: [],
@@ -300,16 +302,17 @@ export async function generateAnswer(opts: AnswerOptions): Promise<AnswerResult>
     if (!answer || cited.length === 0) {
       return {
         answer: "",
-        citations,
+        citations: [],
         evidence: citations,
         insufficient_evidence: true,
         cited_indices: [],
         ...(model ? { model } : {}),
       };
     }
+    const citedSet = new Set(cited);
     return {
       answer,
-      citations,
+      citations: citations.filter((c) => citedSet.has(c.index)),
       evidence: citations,
       insufficient_evidence: false,
       cited_indices: cited,

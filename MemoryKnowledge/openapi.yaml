@@ -458,9 +458,12 @@ paths:
         Retrieves evidence via the wiki search pipeline and asks the configured
         chat LLM for a Chinese answer grounded strictly in that evidence, with
         inline `[n]` markers mapping to `citations[]` (source_file,
-        start_line, end_line, quote). Never answers without evidence: empty
-        retrieval returns `insufficient_evidence: true` without calling the
-        LLM. Missing/failed/timed-out LLM degrades to the evidence list with
+        start_line, end_line, quote). `citations[]` contains only the entries
+        actually cited by `cited_indices`; `evidence[]` contains the full
+        retrieved candidate list (empty `citations[]` when no grounding exists).
+        Never answers without evidence: empty retrieval returns
+        `insufficient_evidence: true` without calling the LLM.
+        Missing/failed/timed-out LLM degrades to the evidence list with
         `degraded: true` and a `degraded_reason`; it never returns 500.
       operationId: answerWiki
       requestBody:
@@ -1286,10 +1289,12 @@ components:
           type: string
         citations:
           type: array
+          description: Only the citations referenced by `cited_indices` in `answer`.
           items:
             $ref: '#/components/schemas/WikiCitation'
         evidence:
           type: array
+          description: Full retrieved evidence candidates (may include uncited items).
           items:
             $ref: '#/components/schemas/WikiCitation'
         insufficient_evidence:

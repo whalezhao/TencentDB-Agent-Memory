@@ -578,12 +578,21 @@ export function readAllChunkVectors(db: Database.Database): ChunkVectorRow[] {
 /** Delete entity_edge rows whose source is stale/invalidated or endpoint page is gone. */
 export function pruneEntityEdges(
   db: Database.Database,
-  opts: { pageIds: Set<string>; sourceFiles: Set<string>; invalidateSources: Set<string> },
+  opts: {
+    pageIds: Set<string>;
+    sourceFiles: Set<string>;
+    invalidateSources: Set<string>;
+    /** Only touch rows touching synthetic `entity:` nodes (entity backfill). */
+    syntheticOnly?: boolean;
+  },
 ): void {
-  const delEdgeSource = db.prepare("DELETE FROM entity_edge WHERE source_file = ?");
-  const edgeSources = db.prepare("SELECT DISTINCT source_file FROM entity_edge").all() as Array<{
-    source_file: string;
-  }>;
+  const syntheticFilter = opts.syntheticOnly
+    ? " AND (source_id LIKE 'entity:%' OR target_id LIKE 'entity:%')"
+    : "";
+  const delEdgeSource = db.prepare(`DELETE FROM entity_edge WHERE source_file = ?${syntheticFilter}`);
+  const edgeSources = db
+    .prepare(`SELECT DISTINCT source_file FROM entity_edge WHERE 1=1${syntheticFilter}`)
+    .all() as Array<{ source_file: string }>;
   for (const { source_file } of edgeSources) {
     if (source_file && (!opts.sourceFiles.has(source_file) || opts.invalidateSources.has(source_file))) {
       delEdgeSource.run(source_file);
@@ -591,7 +600,7 @@ export function pruneEntityEdges(
   }
 
   const edgeEndpoints = db
-    .prepare("SELECT DISTINCT source_id, target_id FROM entity_edge")
+    .prepare(`SELECT DISTINCT source_id, target_id FROM entity_edge WHERE 1=1${syntheticFilter}`)
     .all() as Array<{ source_id: string; target_id: string }>;
   const delEdge = db.prepare("DELETE FROM entity_edge WHERE source_id = ? AND target_id = ?");
   for (const e of edgeEndpoints) {
