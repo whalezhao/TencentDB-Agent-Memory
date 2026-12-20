@@ -7,8 +7,9 @@
  *   - `page_meta`  页元数据（title/type/rel_path/snippet；正文不入库，留磁盘）
  *   - `graph_edge` 知识图谱有向边（多跳 BFS/PPR 用；页面级 [[wikilink]]，保持兼容）
  *   - `source`     源文件一等实体（增量判断 + 生命周期；DDL 本轮建好，读写方法见 003 阶段）
- *   - `page_chunk` 页 ← 源文件 chunk 的证据映射（源文件 + 1-based 行号区间）
- *   - `chunk_vec`  chunk 向量（float32 BLOB；无 embedding 时为空，检索降级纯 BM25）
+ *   - `source_chunk`   源文件 chunk 唯一存储（source_file + chunk_index；含 1-based 行号/文本/sha）
+ *   - `page_chunk_link` 页 → source chunk 的关联（多页可引用同一 chunk，不复制正文/向量）
+ *   - `chunk_vec`     每个 source chunk 一条向量（float32 BLOB；无 embedding 时为空）
  *   - `entity_edge` 阶段1 LLM 抽取的**类型化**实体关系边（与 graph_edge 并存）
  *   - `meta`       索引构建指纹 / schema 版本（启动时只校验、不重写）
  *
@@ -75,8 +76,9 @@ function applyPragmas(db: Database.Database): void {
 /**
  * index.db schema 版本。结构变更时 +1；master 启动/register 时若版本不符会重建一次。
  * v2：新增 page_chunk / chunk_vec / entity_edge / meta。
+ * v3：chunk 去重——source_chunk（唯一 chunk）+ page_chunk_link（页关联）+ chunk_vec 按 chunk 唯一。
  */
-export const INDEX_SCHEMA_VERSION = 2;
+export const INDEX_SCHEMA_VERSION = 3;
 
 /** 建表（幂等）。仅在 initIndexDb（wiki 显式创建/启动校验）时调用。 */
 function initSchema(db: Database.Database): void {
@@ -127,35 +129,45 @@ function initSchema(db: Database.Database): void {
      );`,
   );
 
-  // ⑤ 证据定位：源文件 chunk ↔ 页。（同一页可由多个源/多个 chunk 支撑）
+  // ⑤ 源文件 chunk 唯一存储（一个 source chunk 只存一份文本/行号/sha）。
   db.exec(
-    `CREATE TABLE IF NOT EXISTS page_chunk (
-       page_id      TEXT NOT NULL,
+    `CREATE TABLE IF NOT EXISTS source_chunk (
        source_file  TEXT NOT NULL,
        chunk_index  INTEGER NOT NULL,
        start_line   INTEGER NOT NULL,
        end_line     INTEGER NOT NULL,
        text         TEXT NOT NULL,
        sha          TEXT NOT NULL,
+       PRIMARY KEY (source_file, chunk_index)
+     );`,
+  );
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_source_chunk_sha ON source_chunk(sha);`);
+
+  // ⑥ 页 → source chunk 关联（多页可引用同一 chunk；不复制 chunk 正文）。
+  db.exec(
+    `CREATE TABLE IF NOT EXISTS page_chunk_link (
+       page_id      TEXT NOT NULL,
+       source_file  TEXT NOT NULL,
+       chunk_index  INTEGER NOT NULL,
        PRIMARY KEY (page_id, source_file, chunk_index)
      );`,
   );
-  db.exec(`CREATE INDEX IF NOT EXISTS idx_page_chunk_source ON page_chunk(source_file);`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_page_chunk_link_page ON page_chunk_link(page_id);`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_page_chunk_link_source ON page_chunk_link(source_file);`);
 
-  // ⑥ 向量召回：chunk 向量（float32 BLOB）。无 embedding 时该表为空。
+  // ⑦ 向量召回：每个 source chunk 一条向量（float32 BLOB）。无 embedding 时为空。
   db.exec(
     `CREATE TABLE IF NOT EXISTS chunk_vec (
-       page_id      TEXT NOT NULL,
        source_file  TEXT NOT NULL,
        chunk_index  INTEGER NOT NULL,
        dim          INTEGER NOT NULL,
        vec          BLOB NOT NULL,
-       PRIMARY KEY (page_id, source_file, chunk_index)
+       PRIMARY KEY (source_file, chunk_index)
      );`,
   );
   db.exec(`CREATE INDEX IF NOT EXISTS idx_chunk_vec_source ON chunk_vec(source_file);`);
 
-  // ⑦ 类型化实体-关系边（阶段2）。页面级 graph_edge 保持原样以兼容旧读路径。
+  // ⑧ 类型化实体-关系边（阶段2）。页面级 graph_edge 保持原样以兼容旧读路径。
   db.exec(
     `CREATE TABLE IF NOT EXISTS entity_edge (
        source_id    TEXT NOT NULL,
@@ -170,11 +182,77 @@ function initSchema(db: Database.Database): void {
   );
   db.exec(`CREATE INDEX IF NOT EXISTS idx_entity_edge_source_file ON entity_edge(source_file);`);
 
-  // ⑧ 构建指纹（启动时只校验、不重写）。
+  // ⑨ 构建指纹（启动时只校验、不重写）。
   db.exec(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
   db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)").run(
     String(INDEX_SCHEMA_VERSION),
   );
+}
+
+function tableExists(db: Database.Database, table: string): boolean {
+  return !!db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name = ?").get(table);
+}
+
+function hasColumn(db: Database.Database, table: string, column: string): boolean {
+  const cols = db.pragma(`table_info(${table})`) as Array<{ name: string }>;
+  return cols.some((c) => c.name === column);
+}
+
+/**
+ * v2 → v3 幂等迁移：旧 page_chunk 每个页面复制一份 chunk 正文、chunk_vec 每页一份向量。
+ * 新结构把 chunk 正文/向量收敛为 source_chunk + chunk_vec（按 source_file+chunk_index 唯一），
+ * 页面关系只保留 page_chunk_link。迁移后删除旧表，避免重复行继续占用空间/污染检索。
+ */
+function migrateLegacyChunkTables(db: Database.Database): void {
+  const oldPageChunk = tableExists(db, "page_chunk") && hasColumn(db, "page_chunk", "page_id");
+  const oldChunkVec = tableExists(db, "chunk_vec") && hasColumn(db, "chunk_vec", "page_id");
+  if (!oldPageChunk && !oldChunkVec) return;
+
+  db.transaction(() => {
+    if (oldPageChunk) {
+      db.exec(
+        `CREATE TABLE IF NOT EXISTS source_chunk (
+           source_file TEXT NOT NULL, chunk_index INTEGER NOT NULL,
+           start_line INTEGER NOT NULL, end_line INTEGER NOT NULL,
+           text TEXT NOT NULL, sha TEXT NOT NULL,
+           PRIMARY KEY (source_file, chunk_index)
+         );
+         CREATE TABLE IF NOT EXISTS page_chunk_link (
+           page_id TEXT NOT NULL, source_file TEXT NOT NULL, chunk_index INTEGER NOT NULL,
+           PRIMARY KEY (page_id, source_file, chunk_index)
+         );`,
+      );
+      // 同一 (source_file, chunk_index) 只保留第一份正文/行号（旧数据由同一 chunk 复制而来）。
+      db.exec(
+        `INSERT OR IGNORE INTO source_chunk(source_file, chunk_index, start_line, end_line, text, sha)
+         SELECT source_file, chunk_index, start_line, end_line, text, sha
+         FROM page_chunk ORDER BY page_id, source_file, chunk_index;`,
+      );
+      db.exec(
+        `INSERT OR IGNORE INTO page_chunk_link(page_id, source_file, chunk_index)
+         SELECT page_id, source_file, chunk_index FROM page_chunk;`,
+      );
+    }
+
+    if (oldChunkVec) {
+      db.exec(
+        `CREATE TABLE IF NOT EXISTS chunk_vec_v3 (
+           source_file TEXT NOT NULL, chunk_index INTEGER NOT NULL,
+           dim INTEGER NOT NULL, vec BLOB NOT NULL,
+           PRIMARY KEY (source_file, chunk_index)
+         );`,
+      );
+      db.exec(
+        `INSERT OR IGNORE INTO chunk_vec_v3(source_file, chunk_index, dim, vec)
+         SELECT source_file, chunk_index, dim, vec FROM chunk_vec
+         ORDER BY page_id, source_file, chunk_index;`,
+      );
+      db.exec(`DROP TABLE chunk_vec;`);
+      db.exec(`ALTER TABLE chunk_vec_v3 RENAME TO chunk_vec;`);
+    }
+
+    if (oldPageChunk) db.exec(`DROP TABLE page_chunk;`);
+  })();
 }
 
 function dbPath(wikiDir: string): string {
@@ -189,6 +267,7 @@ export function initIndexDb(wikiDir: string): void {
   const db = new Database(dbPath(wikiDir));
   applyPragmas(db);
   try {
+    migrateLegacyChunkTables(db);
     initSchema(db);
     db.pragma("wal_checkpoint(TRUNCATE)");
   } finally {
@@ -397,9 +476,8 @@ export function classifySources(
 // page_chunk / chunk_vec / entity_edge / meta（阶段1-3）
 // ═══════════════════════════════════════════════════════════════════
 
-/** 一条证据 chunk：某页由某源文件的连续行区间支撑。 */
-export interface PageChunkRow {
-  page_id: string;
+/** 源文件 chunk 唯一存储：一个 (source_file, chunk_index) 只有一份正文/行号/sha。 */
+export interface SourceChunkRow {
   source_file: string;
   chunk_index: number;
   /** 1-based 闭区间。 */
@@ -409,12 +487,25 @@ export interface PageChunkRow {
   sha: string;
 }
 
-export interface ChunkVectorRow {
+/** 页 → source chunk 的关联（多页可指向同一 chunk）。 */
+export interface PageChunkLinkRow {
   page_id: string;
+  source_file: string;
+  chunk_index: number;
+}
+
+/** 读模型：页关联 + 唯一 chunk 内容（evidence 用）。 */
+export interface PageChunkRow extends SourceChunkRow {
+  page_id: string;
+}
+
+export interface ChunkVectorRow {
   source_file: string;
   chunk_index: number;
   dim: number;
   vec: Buffer;
+  /** 引用该 chunk 的页面（检索时按 query 相关性选页）。 */
+  page_ids?: string[];
 }
 
 export interface EntityEdgeRow {
@@ -433,15 +524,15 @@ function placeholders(n: number): string {
   return Array.from({ length: n }, () => "?").join(",");
 }
 
-/** 读证据 chunk；传 pageIds 时只读这些页（检索结果回填用）。 */
+/** 读证据 chunk（join 关联表，不复制正文）；传 pageIds 时只读这些页。 */
 export function readPageChunks(db: Database.Database, pageIds?: string[]): PageChunkRow[] {
   if (pageIds && pageIds.length === 0) return [];
+  const select = `SELECT l.page_id, c.source_file, c.chunk_index, c.start_line, c.end_line, c.text, c.sha
+                  FROM page_chunk_link l
+                  JOIN source_chunk c ON c.source_file = l.source_file AND c.chunk_index = l.chunk_index`;
   if (!pageIds) {
     return db
-      .prepare(
-        `SELECT page_id, source_file, chunk_index, start_line, end_line, text, sha
-         FROM page_chunk ORDER BY page_id, source_file, chunk_index`,
-      )
+      .prepare(`${select} ORDER BY l.page_id, c.source_file, c.chunk_index`)
       .all() as PageChunkRow[];
   }
   const rows: PageChunkRow[] = [];
@@ -450,9 +541,8 @@ export function readPageChunks(db: Database.Database, pageIds?: string[]): PageC
     rows.push(
       ...(db
         .prepare(
-          `SELECT page_id, source_file, chunk_index, start_line, end_line, text, sha
-           FROM page_chunk WHERE page_id IN (${placeholders(batch.length)})
-           ORDER BY page_id, source_file, chunk_index`,
+          `${select} WHERE l.page_id IN (${placeholders(batch.length)})
+           ORDER BY l.page_id, c.source_file, c.chunk_index`,
         )
         .all(...batch) as PageChunkRow[]),
     );
@@ -460,35 +550,48 @@ export function readPageChunks(db: Database.Database, pageIds?: string[]): PageC
   return rows;
 }
 
-/** 读全部 chunk 向量（wiki 规模小；检索时一次载入做 JS 余弦 top-k）。 */
+/**
+ * 读全部唯一 chunk 向量（wiki 规模小；检索时一次载入做 JS 余弦 top-k）。
+ * `page_ids` 来自关联表，用于把 chunk 命中映射到页面；chunk 本身不按页复制。
+ */
 export function readAllChunkVectors(db: Database.Database): ChunkVectorRow[] {
-  return db
-    .prepare("SELECT page_id, source_file, chunk_index, dim, vec FROM chunk_vec")
-    .all() as ChunkVectorRow[];
+  const rows = db
+    .prepare(
+      `SELECT v.source_file, v.chunk_index, v.dim, v.vec,
+              GROUP_CONCAT(l.page_id, char(31)) AS page_ids
+       FROM chunk_vec v
+       LEFT JOIN page_chunk_link l
+         ON l.source_file = v.source_file AND l.chunk_index = v.chunk_index
+       GROUP BY v.source_file, v.chunk_index
+       ORDER BY v.source_file, v.chunk_index`,
+    )
+    .all() as Array<{ source_file: string; chunk_index: number; dim: number; vec: Buffer; page_ids: string | null }>;
+  return rows.map((r) => ({
+    source_file: r.source_file,
+    chunk_index: r.chunk_index,
+    dim: r.dim,
+    vec: r.vec,
+    page_ids: r.page_ids ? r.page_ids.split(String.fromCharCode(31)).filter(Boolean) : [],
+  }));
 }
 
 /**
  * 增量清理索引衍生数据（在写事务内调用）：
- * - 页已不存在 → 删除该页全部 chunk/vector；
- * - 源已从磁盘消失 → 删除该源全部 chunk/vector/entity_edge；
- * - 源本次被重抽取（sha 变化/首次）→ 删除旧 chunk/vector/entity_edge，稍后写新数据；
+ * - 页已不存在 → 删除该页关联；
+ * - 源已从磁盘消失/本次重抽取 → 删除该源关联、唯一 chunk、向量、entity_edge；
  * - entity_edge 端点页已不存在 → 删除。
  */
 export function pruneIndexArtifacts(
   db: Database.Database,
   opts: { pageIds: Set<string>; sourceFiles: Set<string>; invalidateSources: Set<string> },
 ): void {
-  const chunkPages = db.prepare("SELECT DISTINCT page_id FROM page_chunk").all() as Array<{ page_id: string }>;
-  const delChunkPage = db.prepare("DELETE FROM page_chunk WHERE page_id = ?");
-  const delVecPage = db.prepare("DELETE FROM chunk_vec WHERE page_id = ?");
-  for (const { page_id } of chunkPages) {
-    if (!opts.pageIds.has(page_id)) {
-      delChunkPage.run(page_id);
-      delVecPage.run(page_id);
-    }
+  const linkPages = db.prepare("SELECT DISTINCT page_id FROM page_chunk_link").all() as Array<{ page_id: string }>;
+  const delLinkPage = db.prepare("DELETE FROM page_chunk_link WHERE page_id = ?");
+  for (const { page_id } of linkPages) {
+    if (!opts.pageIds.has(page_id)) delLinkPage.run(page_id);
   }
 
-  const sourceRows = db.prepare("SELECT DISTINCT source_file FROM page_chunk").all() as Array<{
+  const sourceRows = db.prepare("SELECT DISTINCT source_file FROM source_chunk").all() as Array<{
     source_file: string;
   }>;
   const staleSources = new Set(
@@ -496,10 +599,12 @@ export function pruneIndexArtifacts(
       .map((r) => r.source_file)
       .filter((sf) => !opts.sourceFiles.has(sf) || opts.invalidateSources.has(sf)),
   );
-  const delChunkSource = db.prepare("DELETE FROM page_chunk WHERE source_file = ?");
+  const delLinkSource = db.prepare("DELETE FROM page_chunk_link WHERE source_file = ?");
+  const delChunkSource = db.prepare("DELETE FROM source_chunk WHERE source_file = ?");
   const delVecSource = db.prepare("DELETE FROM chunk_vec WHERE source_file = ?");
   const delEdgeSource = db.prepare("DELETE FROM entity_edge WHERE source_file = ?");
   for (const sf of staleSources) {
+    delLinkSource.run(sf);
     delChunkSource.run(sf);
     delVecSource.run(sf);
     delEdgeSource.run(sf);
@@ -525,24 +630,56 @@ export function pruneIndexArtifacts(
   }
 }
 
-/** 覆盖写本次重抽取源产生的证据 chunk（调用前 prune 已清旧行）。 */
-export function writePageChunks(db: Database.Database, rows: PageChunkRow[]): void {
+/** 覆盖写本次重抽取源产生的唯一 source chunk（调用前 prune 已清旧行）。 */
+export function writeSourceChunks(db: Database.Database, rows: SourceChunkRow[]): void {
   const stmt = db.prepare(
-    `INSERT OR REPLACE INTO page_chunk(page_id, source_file, chunk_index, start_line, end_line, text, sha)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT OR REPLACE INTO source_chunk(source_file, chunk_index, start_line, end_line, text, sha)
+     VALUES (?, ?, ?, ?, ?, ?)`,
   );
   for (const r of rows) {
-    stmt.run(r.page_id, r.source_file, r.chunk_index, r.start_line, r.end_line, r.text, r.sha);
+    stmt.run(r.source_file, r.chunk_index, r.start_line, r.end_line, r.text, r.sha);
   }
 }
 
-/** 写 chunk 向量（与 writePageChunks 同事务）。 */
+/**
+ * 兼容入口：接受“页 + chunk 内容”的行，拆分写入唯一 source_chunk 与 page_chunk_link。
+ * 新代码应分别调用 writeSourceChunks / writePageChunkLinks；此函数避免重复正文。
+ */
+export function writePageChunks(db: Database.Database, rows: PageChunkRow[]): void {
+  const chunkByKey = new Map<string, SourceChunkRow>();
+  const links: PageChunkLinkRow[] = [];
+  for (const r of rows) {
+    const key = `${r.source_file}\u0000${r.chunk_index}`;
+    if (!chunkByKey.has(key)) {
+      chunkByKey.set(key, {
+        source_file: r.source_file,
+        chunk_index: r.chunk_index,
+        start_line: r.start_line,
+        end_line: r.end_line,
+        text: r.text,
+        sha: r.sha,
+      });
+    }
+    links.push({ page_id: r.page_id, source_file: r.source_file, chunk_index: r.chunk_index });
+  }
+  writeSourceChunks(db, [...chunkByKey.values()]);
+  writePageChunkLinks(db, links);
+}
+
+/** 覆盖写页 → chunk 关联（不复制 chunk 正文）。 */
+export function writePageChunkLinks(db: Database.Database, rows: PageChunkLinkRow[]): void {
+  const stmt = db.prepare(
+    `INSERT OR REPLACE INTO page_chunk_link(page_id, source_file, chunk_index) VALUES (?, ?, ?)`,
+  );
+  for (const r of rows) stmt.run(r.page_id, r.source_file, r.chunk_index);
+}
+
+/** 写 chunk 向量（每个 source chunk 一条）。 */
 export function writeChunkVectors(db: Database.Database, rows: ChunkVectorRow[]): void {
   const stmt = db.prepare(
-    `INSERT OR REPLACE INTO chunk_vec(page_id, source_file, chunk_index, dim, vec)
-     VALUES (?, ?, ?, ?, ?)`,
+    `INSERT OR REPLACE INTO chunk_vec(source_file, chunk_index, dim, vec) VALUES (?, ?, ?, ?)`,
   );
-  for (const r of rows) stmt.run(r.page_id, r.source_file, r.chunk_index, r.dim, r.vec);
+  for (const r of rows) stmt.run(r.source_file, r.chunk_index, r.dim, r.vec);
 }
 
 /** 写类型化实体边（调用前 prune 已清旧源）。 */

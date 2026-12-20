@@ -102,11 +102,26 @@ export interface SearchResult {
   evidence?: SearchEvidence[];
 }
 
+export interface SearchTimings {
+  /** Query embedding HTTP call. */
+  embeddingMs: number;
+  /** Vector cosine/top-k + chunk→page mapping. */
+  vectorMs: number;
+  /** Read model/graph load (cached after first query). */
+  graphMs: number;
+  /** Evidence chunk read + snippet selection. */
+  evidenceMs: number;
+  /** Whole search handler (excluding HTTP framing). */
+  totalMs: number;
+}
+
 export interface SearchResponse {
   results: SearchResult[];
   /** Wikilink edges where both endpoints are in `results`. */
   links: ResultLink[];
   count: number;
+  /** Present only when `SearchOptions.debugTimings` is true. */
+  timings?: SearchTimings;
 }
 
 export interface WikiSourceConfig {

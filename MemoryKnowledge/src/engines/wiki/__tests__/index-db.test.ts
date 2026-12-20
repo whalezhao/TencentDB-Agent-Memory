@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from "node:fs";
+import Database from "better-sqlite3";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -50,7 +51,7 @@ describe("classifySources", () => {
   });
 });
 
-describe("page_chunk / chunk_vec incremental maintenance", () => {
+describe("source_chunk / page_chunk_link / chunk_vec incremental maintenance", () => {
   it("drops only invalidated sources and keeps vectors for unchanged sources", () => {
     const dir = tempWiki();
     withWriteDb(dir, (db) => {
@@ -115,6 +116,72 @@ describe("page_chunk / chunk_vec incremental maintenance", () => {
     withWriteDb(dir, (db) => {
       expect(readEntityEdges(db).map((e) => e.source_file)).toEqual(["b.md"]);
       expect(readMeta(db, "build_signature")).toBe("sig-1");
+    });
+  });
+});
+
+describe("v2→v3 chunk dedupe migration", () => {
+  it("stores one source chunk, keeps page links, dedupes vectors, and is idempotent", () => {
+    const dir = mkdtempSync(join(tmpdir(), "wiki-migrate-"));
+    dirs.push(dir);
+    const db = new Database(join(dir, "index.db"));
+    db.exec(`
+      CREATE TABLE page_chunk (
+        page_id TEXT NOT NULL, source_file TEXT NOT NULL, chunk_index INTEGER NOT NULL,
+        start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, text TEXT NOT NULL, sha TEXT NOT NULL,
+        PRIMARY KEY (page_id, source_file, chunk_index)
+      );
+      CREATE TABLE chunk_vec (
+        page_id TEXT NOT NULL, source_file TEXT NOT NULL, chunk_index INTEGER NOT NULL,
+        dim INTEGER NOT NULL, vec BLOB NOT NULL,
+        PRIMARY KEY (page_id, source_file, chunk_index)
+      );
+    `);
+    const insChunk = db.prepare("INSERT INTO page_chunk VALUES (?,?,?,?,?,?,?)");
+    insChunk.run("pages/a", "doc.md", 0, 1, 3, "shared chunk text", "sha-1");
+    insChunk.run("pages/b", "doc.md", 0, 1, 3, "shared chunk text", "sha-1");
+    const insVec = db.prepare("INSERT INTO chunk_vec VALUES (?,?,?,?,?)");
+    const vec = Buffer.from([0, 0, 128, 63]);
+    insVec.run("pages/a", "doc.md", 0, 1, vec);
+    insVec.run("pages/b", "doc.md", 0, 1, vec);
+    db.close();
+
+    initIndexDb(dir);
+    initIndexDb(dir); // idempotent
+
+    withWriteDb(dir, (d) => {
+      const tables = d.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>;
+      expect(tables.map((t) => t.name)).not.toContain("page_chunk");
+      const sourceChunks = d.prepare("SELECT * FROM source_chunk").all() as Array<{ source_file: string; text: string }>;
+      expect(sourceChunks).toHaveLength(1);
+      expect(sourceChunks[0].text).toBe("shared chunk text");
+      const links = d.prepare("SELECT * FROM page_chunk_link ORDER BY page_id").all() as Array<{ page_id: string }>;
+      expect(links.map((l) => l.page_id)).toEqual(["pages/a", "pages/b"]);
+      const vectors = d.prepare("SELECT * FROM chunk_vec").all();
+      expect(vectors).toHaveLength(1);
+      expect(readMeta(d, "schema_version")).toBe("3");
+      expect(readPageChunks(d)).toHaveLength(2);
+    });
+  });
+});
+
+describe("one source chunk shared by multiple pages", () => {
+  it("stores chunk text/vector once and only links pages", () => {
+    const dir = tempWiki();
+    withWriteDb(dir, (db) => {
+      writePageChunks(db, [
+        { page_id: "pages/a", source_file: "doc.md", chunk_index: 0, start_line: 1, end_line: 2, text: "shared", sha: "s1" },
+        { page_id: "pages/b", source_file: "doc.md", chunk_index: 0, start_line: 1, end_line: 2, text: "shared", sha: "s1" },
+      ]);
+      writeChunkVectors(db, [
+        { source_file: "doc.md", chunk_index: 0, dim: 1, vec: Buffer.from([0, 0, 128, 63]) },
+      ]);
+    });
+    withWriteDb(dir, (db) => {
+      expect((db.prepare("SELECT COUNT(*) n FROM source_chunk").get() as { n: number }).n).toBe(1);
+      expect((db.prepare("SELECT COUNT(*) n FROM page_chunk_link").get() as { n: number }).n).toBe(2);
+      expect(db.prepare("SELECT COUNT(*) n FROM chunk_vec").get()).toEqual({ n: 1 });
+      expect(readAllChunkVectors(db)[0].page_ids?.sort()).toEqual(["pages/a", "pages/b"]);
     });
   });
 });

@@ -60,6 +60,8 @@ export interface LlmConfig {
   embeddingMaxInputChars?: number;
   /** Texts per /embeddings request (default 16). Reduce for small-context local servers. */
   embeddingBatchSize?: number;
+  /** Per-query embedding budget (ms); timeout falls back to BM25 for that query. */
+  embeddingQueryTimeoutMs?: number;
 }
 
 export interface ClickHouseTelemetryConfig {
@@ -276,6 +278,7 @@ export function loadConfig(): ServiceConfig {
       embeddingTimeoutMs: envOptionalInt("LLM_EMBEDDING_TIMEOUT_MS"),
       embeddingMaxInputChars: envOptionalInt("LLM_EMBEDDING_MAX_INPUT_CHARS"),
       embeddingBatchSize: envOptionalInt("LLM_EMBEDDING_BATCH_SIZE"),
+      embeddingQueryTimeoutMs: envOptionalInt("LLM_EMBEDDING_QUERY_TIMEOUT_MS"),
     },
   };
 }

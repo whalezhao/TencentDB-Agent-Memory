@@ -5,7 +5,11 @@ import {
   makeQuote,
   pickEvidence,
   rrfFuse,
+  rrfFuseWeighted,
   vectorRankPages,
+  vectorRankChunks,
+  mapChunkHitsToPages,
+  type SourceVectorDoc,
   type ChunkDoc,
   type VectorDoc,
 } from "../hybrid-search.js";
@@ -117,5 +121,47 @@ describe("evidence", () => {
 
   it("scores distinct token overlap", () => {
     expect(lexicalChunkScore("redis cache redis", ["redis", "cache", "redis"])).toBe(2);
+  });
+});
+
+describe("weighted RRF", () => {
+  it("keeps strong BM25 hits above vector-only pages", () => {
+    const bm25 = ["b1", "b2", "b3", "b4", "b5"];
+    const vector = ["v1", "v2", "v3", "v4", "v5"];
+    const scores = rrfFuseWeighted([
+      { ids: bm25, weight: 100 },
+      { ids: vector, weight: 1 },
+    ]);
+    const ranked = [...scores.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id);
+    expect(ranked.slice(0, 5)).toEqual(bm25);
+  });
+});
+
+describe("unique chunk vector mapping", () => {
+  it("scores each source chunk once and caps pages per chunk by query relevance", () => {
+    const docs: SourceVectorDoc[] = [
+      {
+        source_file: "doc.md",
+        chunk_index: 0,
+        start_line: 1,
+        end_line: 2,
+        text: "shared chunk",
+        page_ids: ["p1", "p2", "p3", "p4", "p5"],
+        vec: Float32Array.from([1, 0]),
+      },
+    ];
+    const chunks = vectorRankChunks(docs, Float32Array.from([1, 0]), 10);
+    expect(chunks).toHaveLength(1);
+
+    const meta = new Map([
+      ["p1", { title: "Alpha cache", snippet: "cache" }],
+      ["p2", { title: "Beta", snippet: "other" }],
+      ["p3", { title: "Gamma cache", snippet: "cache" }],
+      ["p4", { title: "Delta", snippet: "other" }],
+      ["p5", { title: "Epsilon", snippet: "other" }],
+    ]);
+    const pages = mapChunkHitsToPages(chunks, ["cache"], meta, 10, 2);
+    expect(pages.map((p) => p.id).sort()).toEqual(["p1", "p3"]);
+    expect(pages.every((p) => p.score > 0)).toBe(true);
   });
 });
