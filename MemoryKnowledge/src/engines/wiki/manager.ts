@@ -1590,7 +1590,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
           const cacheKey = `${embeddingCfg.baseUrl}\u0000${embeddingCfg.model}\u0000${query}`;
           let qv = queryEmbeddingCache.get(cacheKey);
           if (!qv) {
-            const budgetMs = embeddingCfg.queryTimeoutMs ?? 2000;
+            const budgetMs = embeddingCfg.queryTimeoutMs ?? 3000;
             [qv] = await embedTexts(embeddingCfg, [query], {
               signal: AbortSignal.timeout(Math.max(100, budgetMs)),
             });
