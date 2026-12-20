@@ -397,7 +397,7 @@ embedding 时同时重建向量），**不调用 ingest LLM**。用于存量 wik
 
 **错误**：`400`（参数/重建失败）、`404`、`409`（wiki 正在 build）。
 
-> 升级路径会自动回填：服务启动时对每个 ready wiki 检查 `page_chunk`，为空则用同一
+> 升级路径会自动回填：服务启动时对每个 ready wiki 检查 `source_chunk`/`chunk_vec`，为空则用同一
 > reindex 逻辑从 `raw/sources/` 补齐；首次检索也会触发一次懒回填（进程内按 wiki+模型去重）。
 
 **示例**

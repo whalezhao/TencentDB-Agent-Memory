@@ -184,7 +184,7 @@ describe("incremental ingest failure isolation", () => {
       await mgr.reindex("w");
       let before = 0;
       withWriteDb(root, (db) => {
-        before = (db.prepare("SELECT COUNT(*) AS n FROM page_chunk").get() as { n: number }).n;
+        before = (db.prepare("SELECT COUNT(*) AS n FROM source_chunk").get() as { n: number }).n;
       });
       expect(before).toBeGreaterThan(0);
 
@@ -194,7 +194,7 @@ describe("incremental ingest failure isolation", () => {
 
       let after = 0;
       withWriteDb(root, (db) => {
-        after = (db.prepare("SELECT COUNT(*) AS n FROM page_chunk").get() as { n: number }).n;
+        after = (db.prepare("SELECT COUNT(*) AS n FROM source_chunk").get() as { n: number }).n;
       });
       expect(after).toBe(before);
       const res = await mgr.search("w", "cache stores");
@@ -646,6 +646,43 @@ describe("allMergeFailed preserves previous evidence", () => {
       expect(preserved.chunks.map((c) => c.source_file)).toContain("cache.md");
       expect(preserved.edges).toHaveLength(1);
       expect(preserved.edges[0]).toMatchObject({ source_file: "cache.md", target_id: "concepts/other" });
+    } finally {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+
+describe("reindex chunk dedupe", () => {
+  it("keeps one source chunk and links multiple pages without copying", async () => {
+    const root = mkdtempSync(join(tmpdir(), "wiki-chunk-dedupe-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "wiki-data-"));
+    const concepts = join(root, "wiki", "concepts");
+    const sources = join(root, "raw", "sources");
+    mkdirSync(concepts, { recursive: true });
+    mkdirSync(sources, { recursive: true });
+    writeFileSync(join(sources, "shared.md"), "## Shared\n\nOne shared source chunk body.");
+    writeFileSync(
+      join(concepts, "a.md"),
+      buildPage({ type: "concept", title: "A", sources: ["shared.md"] }, "Page A summary."),
+    );
+    writeFileSync(
+      join(concepts, "b.md"),
+      buildPage({ type: "concept", title: "B", sources: ["shared.md"] }, "Page B summary."),
+    );
+
+    const mgr = createWikiSourceManager(dataDir);
+    try {
+      mgr.register({ name: "w", path: root });
+      await mgr.reindex("w", null);
+      const counts = withWriteDb(root, (db) => ({
+        chunks: (db.prepare("SELECT COUNT(*) n FROM source_chunk").get() as { n: number }).n,
+        links: (db.prepare("SELECT COUNT(*) n FROM page_chunk_link").get() as { n: number }).n,
+        dupSources: (db.prepare("SELECT COUNT(*) n FROM (SELECT source_file, chunk_index FROM source_chunk GROUP BY source_file, chunk_index HAVING COUNT(*) > 1)").get() as { n: number }).n,
+      }));
+      expect(counts).toEqual({ chunks: 1, links: 2, dupSources: 0 });
     } finally {
       mgr.remove("w");
       rmSync(root, { recursive: true, force: true });

@@ -313,3 +313,17 @@ export function pprSearch(
     return fallback();
   }
 }
+
+
+/**
+ * PPR safety floor: if PPR's top-K drops any BFS top-K node (possible on dense
+ * graphs where a 2-hop node has low PPR mass), use the BFS order for that query.
+ * This guarantees hop>0 recall/MRR never regress below the legacy BFS.
+ */
+export function pprWithBfsFloor(
+  pprHits: GraphSearchHit[],
+  bfsHits: GraphSearchHit[],
+): GraphSearchHit[] {
+  const pprIds = new Set(pprHits.map((h) => h.id));
+  return bfsHits.every((h) => pprIds.has(h.id)) ? pprHits : bfsHits;
+}

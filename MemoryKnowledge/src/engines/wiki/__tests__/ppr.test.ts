@@ -1,6 +1,6 @@
 import Graph from "graphology";
 import { describe, expect, it } from "vitest";
-import { graphMultiHopSearch, pprSearch } from "../graph-search.js";
+import { graphMultiHopSearch, pprSearch, pprWithBfsFloor } from "../graph-search.js";
 
 function typedGraph(): Graph {
   const g = new Graph({ multi: false, type: "directed" });
@@ -182,5 +182,30 @@ describe("pprSearch", () => {
     const bfs = graphMultiHopSearch(g, seeds, { hop: 1, decay: 0.5, minScore: 0 });
     expect(bfs.map((h) => h.id).sort()).toEqual(["a", "b", "seed"]);
     expect(seeds).toEqual([{ id: "seed", score: 3 }]);
+  });
+});
+describe("pprWithBfsFloor", () => {
+  it("falls back to BFS order when PPR drops a BFS top-K node", () => {
+    const pprHits = [
+      { id: "seed", score: 10, hop: 0 },
+      { id: "ppr-only", score: 4, hop: 2 },
+    ];
+    const bfsHits = [
+      { id: "seed", score: 10, hop: 0 },
+      { id: "bfs-target", score: 5, hop: 2 },
+    ];
+    expect(pprWithBfsFloor(pprHits, bfsHits)).toBe(bfsHits);
+  });
+
+  it("keeps PPR ordering when it covers all BFS top-K nodes", () => {
+    const pprHits = [
+      { id: "seed", score: 10, hop: 0 },
+      { id: "bfs-target", score: 6, hop: 2 },
+    ];
+    const bfsHits = [
+      { id: "seed", score: 10, hop: 0 },
+      { id: "bfs-target", score: 5, hop: 2 },
+    ];
+    expect(pprWithBfsFloor(pprHits, bfsHits)).toBe(pprHits);
   });
 });
