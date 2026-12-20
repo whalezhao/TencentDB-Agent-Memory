@@ -41,6 +41,37 @@ describe("entity graph", () => {
     expect(edges.some((e) => e.target_id === eid && e.label === "uses")).toBe(true);
   });
 
+  it("attributes mention edges to the page's actual source and dedupes page→entity edges", () => {
+    const paged = [
+      { ...page("concepts/alpha", "Alpha", "Alpha uses SharedWidget."), sources: ["a.md"] },
+      { ...page("concepts/beta", "Beta", "Beta uses SharedWidget."), sources: ["b.md"] },
+    ];
+    const extractions: ChunkExtraction[] = [
+      {
+        sourceFile: "b.md",
+        chunkIndex: 0,
+        sourceChunk: "b.md#0",
+        entities: [{ name: "SharedWidget", type: "component", aliases: [] }],
+        relations: [],
+      },
+      {
+        sourceFile: "a.md",
+        chunkIndex: 3,
+        sourceChunk: "a.md#3",
+        entities: [{ name: "SharedWidget", type: "component", aliases: [] }],
+        relations: [],
+      },
+    ];
+    const edges = buildEntityGraphEdges(paged, extractions);
+    const eid = entityNodeId("SharedWidget");
+    const alpha = edges.filter((e) => e.kind === "mention" && e.source_id === "concepts/alpha" && e.target_id === eid);
+    const beta = edges.filter((e) => e.kind === "mention" && e.source_id === "concepts/beta" && e.target_id === eid);
+    expect(alpha).toHaveLength(1);
+    expect(alpha[0]).toMatchObject({ source_file: "a.md", source_chunk: "a.md#3" });
+    expect(beta).toHaveLength(1);
+    expect(beta[0]).toMatchObject({ source_file: "b.md", source_chunk: "b.md#0" });
+  });
+
   it("projects entity-level PPR mass to pages that share an entity path", () => {
     const g = new Graph({ multi: false, type: "directed" });
     for (const p of pages) g.addNode(p.id, { label: p.title });

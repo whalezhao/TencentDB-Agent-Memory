@@ -17,7 +17,7 @@
  * env (single source of truth, see resolveLlmConfig).
  */
 
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, renameSync, chmodSync, unlinkSync } from "node:fs";
 import { dirname } from "node:path";
 import { eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
@@ -100,29 +100,43 @@ export interface LlmBindingStoreOptions {
 export function createLlmBindingStore(db: Db, opts?: LlmBindingStoreOptions): ILlmBindingStore {
   const sidecarPath = opts?.rerankSidecarPath;
   let memorySidecar: Record<string, RerankSidecarEntry> = {};
+  let sidecarDirty = false;
   const readSidecar = (): Record<string, RerankSidecarEntry> => {
     if (!sidecarPath) return memorySidecar;
     try {
       const parsed = JSON.parse(readFileSync(sidecarPath, "utf-8"));
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, RerankSidecarEntry>;
+        const disk = parsed as Record<string, RerankSidecarEntry>;
+        // Only overlay in-memory entries after a failed write; otherwise disk
+        // is the source of truth (so concurrent/external updates are not
+        // shadowed by a stale in-process cache).
+        return sidecarDirty ? { ...disk, ...memorySidecar } : disk;
       }
     } catch {
-      /* missing/corrupt sidecar → empty */
+      /* missing/corrupt sidecar → fall back to in-memory */
     }
-    return {};
+    return memorySidecar;
   };
   const writeSidecar = (all: Record<string, RerankSidecarEntry>): void => {
-    if (!sidecarPath) {
-      memorySidecar = all;
-      return;
-    }
+    memorySidecar = all;
+    if (!sidecarPath) return;
+    const tmp = `${sidecarPath}.${process.pid}.${Date.now()}.${Math.floor(Math.random() * 1e9)}.tmp`;
     try {
       mkdirSync(dirname(sidecarPath), { recursive: true });
-      writeFileSync(sidecarPath, JSON.stringify(all, null, 2), "utf-8");
+      // 0600 + temp-file rename: secrets stay private and concurrent readers
+      // never observe a partially written JSON file.
+      writeFileSync(tmp, JSON.stringify(all, null, 2), { encoding: "utf-8", mode: 0o600 });
+      chmodSync(tmp, 0o600);
+      renameSync(tmp, sidecarPath);
+      sidecarDirty = false;
     } catch {
-      /* best-effort persistence; in-memory still updated below */
-      memorySidecar = all;
+      /* best-effort persistence; keep in-memory fallback readable */
+      sidecarDirty = true;
+      try {
+        unlinkSync(tmp);
+      } catch {
+        /* temp file may not exist */
+      }
     }
   };
   const mergeSidecar = (row: LlmBindingRow, all: Record<string, RerankSidecarEntry>): LlmBindingRow => {
@@ -193,10 +207,30 @@ export function createLlmBindingStore(db: Db, opts?: LlmBindingStoreOptions): IL
         input.rerank_enabled !== undefined;
       if (hasRerankInput) {
         const all = readSidecar();
+        const normStr = (v: string | null | undefined): string | null =>
+          v === undefined || v === null || v.trim() === "" ? null : v;
+        const prevBaseUrl = normStr(scExisting.rerank_base_url);
+        const nextBaseUrl =
+          input.rerank_base_url !== undefined ? normStr(input.rerank_base_url) : prevBaseUrl;
+        const baseUrlChanged = nextBaseUrl !== prevBaseUrl;
+        let nextKey: string | null;
+        if (input.rerank_api_key !== undefined) {
+          // Explicit null/empty clears the key.
+          nextKey = normStr(input.rerank_api_key);
+        } else if (baseUrlChanged || nextBaseUrl === null) {
+          // Never reuse the old endpoint's key for a different endpoint; the
+          // caller must explicitly provide a key when changing base_url.
+          nextKey = null;
+        } else {
+          nextKey = normStr(scExisting.rerank_api_key);
+        }
         const sc: RerankSidecarEntry = {
-          rerank_base_url: input.rerank_base_url !== undefined ? input.rerank_base_url : (scExisting.rerank_base_url ?? null),
-          rerank_api_key: input.rerank_api_key !== undefined ? input.rerank_api_key : (scExisting.rerank_api_key ?? null),
-          rerank_model: input.rerank_model !== undefined ? input.rerank_model : (scExisting.rerank_model ?? null),
+          rerank_base_url: nextBaseUrl,
+          rerank_api_key: nextKey,
+          rerank_model:
+            input.rerank_model !== undefined
+              ? normStr(input.rerank_model)
+              : normStr(scExisting.rerank_model),
           rerank_enabled: input.rerank_enabled !== undefined ? input.rerank_enabled : scExisting.rerank_enabled,
         };
         all[serviceId] = sc;

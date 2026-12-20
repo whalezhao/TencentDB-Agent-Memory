@@ -17,7 +17,7 @@ import type { WikiService, CodeGraphService } from "../store/index.js";
 import type { CodeGraphInstancePool } from "../module.js";
 import type { WikiSourceManager } from "../engines/wiki/index.js";
 import { embeddingFromLlmConfig } from "../engines/wiki/embedding.js";
-import { generateAnswer } from "../engines/wiki/answer.js";
+import { generateAnswer, MAX_QUESTION_CHARS } from "../engines/wiki/answer.js";
 import type { LlmConfig } from "../config.js";
 import { executeTool as executeCodeTool } from "../engines/code/index.js";
 import { wrapOk, wrapError, isValidIdSegment } from "../api-helpers.js";
@@ -325,6 +325,15 @@ async function executeWikiTool(
   resolveLlm?: (serviceId: string) => LlmConfig,
 ): Promise<Response> {
   const { wiki_id, team_id } = row;
+  const parseGraphMode = (
+    value: unknown,
+  ): { mode?: "ppr" | "ppr-pure" | "bfs" | "entity-ppr"; error?: string } => {
+    if (value === undefined) return { mode: undefined as "ppr" | "ppr-pure" | "bfs" | "entity-ppr" | undefined };
+    if (value === "ppr" || value === "ppr-pure" || value === "bfs" || value === "entity-ppr") {
+      return { mode: value };
+    }
+    return { error: "graphMode must be one of ppr, ppr-pure, bfs, entity-ppr" };
+  };
 
   switch (toolName) {
     case "get_info": {
@@ -341,9 +350,15 @@ async function executeWikiTool(
         return Response.json(wrapOk({ results: [], links: [], count: 0 }));
       }
       const limit = typeof params.limit === "number" ? params.limit : 20;
+      const graphParsed = parseGraphMode(params.graphMode);
+      if (graphParsed.error) return Response.json(wrapError(400, graphParsed.error), { status: 400 });
       const llm = resolveLlm?.(serviceId);
       const embedding = embeddingFromLlmConfig(llm);
-      const response = await wikiMgr.search(wiki_id, query, limit, { embedding, llm });
+      const response = await wikiMgr.search(wiki_id, query, limit, {
+        embedding,
+        llm,
+        graphMode: graphParsed.mode,
+      });
       return Response.json(wrapOk(response));
     }
     case "answer": {
@@ -356,6 +371,11 @@ async function executeWikiTool(
       if (!question) {
         return Response.json(wrapError(400, "question is required"), { status: 400 });
       }
+      if (question.length > MAX_QUESTION_CHARS) {
+        return Response.json(wrapError(400, `question exceeds ${MAX_QUESTION_CHARS} characters`), { status: 400 });
+      }
+      const gpH = parseGraphMode(params.graphMode);
+      if (gpH.error) return Response.json(wrapError(400, gpH.error), { status: 400 });
       const llm = resolveLlm?.(serviceId);
       const started = performance.now();
       if (row.status !== "ready") {
@@ -382,6 +402,7 @@ async function executeWikiTool(
         hop,
         embedding,
         llm,
+        graphMode: gpH.mode,
       });
       const searchMs = performance.now() - searchStarted;
       const answerStarted = performance.now();

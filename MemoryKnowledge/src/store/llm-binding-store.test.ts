@@ -1,5 +1,9 @@
+import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { resolveLlmConfig, type LlmBindingRow } from "./llm-binding-store.js";
+import { createDb } from "../db/client.js";
+import { createLlmBindingStore, resolveLlmConfig, type LlmBindingRow } from "./llm-binding-store.js";
 import type { LlmConfig } from "../config.js";
 
 const fallback: LlmConfig = {
@@ -180,5 +184,64 @@ describe("resolveLlmConfig rerank isolation", () => {
     );
     expect(disabledBinding.rerankBaseUrl).toBe("https://rerank.global/v1");
     expect(disabledBinding.rerankApiKey).toBe("global-rerank-key");
+  });
+});
+
+describe("rerank sidecar store", () => {
+  function setup(path: string) {
+    const { db, raw } = createDb({ path: ":memory:" });
+    const store = createLlmBindingStore(db, { rerankSidecarPath: path });
+    return { store, raw };
+  }
+
+  it("drops the old key when base_url changes, clears on explicit null, and keeps on same endpoint", () => {
+    const dir = mkdtempSync(join(tmpdir(), "llm-sidecar-"));
+    const path = join(dir, "llm-bindings.json");
+    const { store, raw } = setup(path);
+    try {
+      store.upsert("svc-1", { mode: "byo", rerank_base_url: "https://a/v1", rerank_api_key: "key-a", rerank_model: "m" });
+      expect(store.get("svc-1")?.rerank_api_key).toBe("key-a");
+
+      // Changing only base_url must not carry the old key over.
+      store.upsert("svc-1", { mode: "byo", rerank_base_url: "https://b/v1" });
+      expect(store.get("svc-1")?.rerank_base_url).toBe("https://b/v1");
+      expect(store.get("svc-1")?.rerank_api_key).toBeNull();
+
+      // Same base_url without api_key preserves the existing key.
+      store.upsert("svc-1", { mode: "byo", rerank_api_key: "key-b" });
+      store.upsert("svc-1", { mode: "byo", rerank_model: "m2" });
+      expect(store.get("svc-1")?.rerank_api_key).toBe("key-b");
+
+      // Explicit null or empty string clears.
+      store.upsert("svc-1", { mode: "byo", rerank_api_key: null });
+      expect(store.get("svc-1")?.rerank_api_key).toBeNull();
+      store.upsert("svc-1", { mode: "byo", rerank_api_key: "key-c" });
+      store.upsert("svc-1", { mode: "byo", rerank_api_key: "" });
+      expect(store.get("svc-1")?.rerank_api_key).toBeNull();
+
+      // File is private and left without temp files.
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+      expect(readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    } finally {
+      raw.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to the in-memory copy when sidecar writes fail", () => {
+    const dir = mkdtempSync(join(tmpdir(), "llm-sidecar-bad-"));
+    // Point the sidecar at a directory so rename over it fails.
+    const badPath = join(dir, "as-dir");
+    const { store, raw } = setup(badPath);
+    try {
+      store.upsert("svc-1", { mode: "byo", rerank_base_url: "https://a/v1", rerank_api_key: "key-a" });
+      expect(store.get("svc-1")?.rerank_api_key).toBe("key-a");
+      expect(readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+      // Subsequent reads of another instance still see the in-memory copy of this one.
+      expect(store.get("svc-1")?.rerank_base_url).toBe("https://a/v1");
+    } finally {
+      raw.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

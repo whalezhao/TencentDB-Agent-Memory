@@ -75,12 +75,15 @@ export interface ResultLink {
 export interface SearchEvidence {
   /** Source file (relative to raw/sources/), e.g. "redis.md". */
   file: string;
-  /** 1-based, inclusive. */
+  /** 1-based, inclusive line range of the whole matched chunk. */
   start_line: number;
-  /** 1-based, inclusive. */
+  /** 1-based, inclusive line range of the whole matched chunk. */
   end_line: number;
-  /** Snippet from the matched chunk (query-centred, truncated). */
+  /** Exact original substring from the chunk (no whitespace folding/ellipsis). */
   quote: string;
+  /** 1-based line range actually covered by `quote` (subset of chunk range). */
+  quote_start_line?: number;
+  quote_end_line?: number;
   /** Zero-based chunk index within the source file (diagnostic). */
   chunk_index?: number;
 }

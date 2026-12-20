@@ -56,6 +56,8 @@ export function buildEntityGraphEdges(
   const canonicalByNorm = new Map<string, string>();
   const entityNames = new Map<string, Set<string>>();
   const entitySource = new Map<string, { sourceFile: string; sourceChunk: string }>();
+  /** sourceFile → (entity id → first chunk in that file that extracted it) */
+  const entitySourceChunksByFile = new Map<string, Map<string, string>>();
   const registerName = (name: string, item: ChunkExtraction): string | null => {
     const n = norm(name);
     if (!n) return null;
@@ -71,6 +73,12 @@ export function buildEntityGraphEdges(
     if (!entitySource.has(eid)) {
       entitySource.set(eid, { sourceFile: item.sourceFile, sourceChunk: item.sourceChunk });
     }
+    let byFile = entitySourceChunksByFile.get(item.sourceFile);
+    if (!byFile) {
+      byFile = new Map();
+      entitySourceChunksByFile.set(item.sourceFile, byFile);
+    }
+    if (!byFile.has(eid)) byFile.set(eid, item.sourceChunk);
     return eid;
   };
 
@@ -107,10 +115,11 @@ export function buildEntityGraphEdges(
 
   const out: EntityEdgeRow[] = [];
   const seen = new Set<string>();
-  const push = (row: EntityEdgeRow, dedupeKey: string): void => {
-    if (seen.has(dedupeKey)) return;
+  const push = (row: EntityEdgeRow, dedupeKey: string): boolean => {
+    if (seen.has(dedupeKey)) return false;
     seen.add(dedupeKey);
     out.push(row);
+    return true;
   };
 
   for (const item of extractions) {
@@ -162,19 +171,29 @@ export function buildEntityGraphEdges(
       const matched = needles.some((n) => hay.lower.includes(n) || hay.slugText.includes(n));
       if (!matched) continue;
       const display = [...names].sort((a, b) => b.length - a.length)[0] ?? entityDisplayNameFromId(eid);
-      push(
+      // Attribute a page→entity mention to the page's own source, not to the
+      // first chunk that happened to mention the entity elsewhere.
+      const pageSources = p.sources ?? [];
+      const sourceFile =
+        pageSources.find((sf) => entitySourceChunksByFile.has(sf)) ??
+        pageSources[0] ??
+        info.sourceFile;
+      const sourceChunk =
+        entitySourceChunksByFile.get(sourceFile)?.get(eid) ??
+        (sourceFile === info.sourceFile ? info.sourceChunk : `${sourceFile}#0`);
+      const pushed = push(
         {
           source_id: p.id,
           target_id: eid,
           label: display,
           kind: "mention",
-          source_file: info.sourceFile,
-          source_chunk: info.sourceChunk,
+          source_file: sourceFile,
+          source_chunk: sourceChunk,
           weight: 1,
         },
-        `${p.id}\u0000${eid}\u0000${info.sourceFile}`,
+        `${p.id}\u0000${eid}`,
       );
-      mentionCount.set(eid, (mentionCount.get(eid) ?? 0) + 1);
+      if (pushed) mentionCount.set(eid, (mentionCount.get(eid) ?? 0) + 1);
     }
   }
 

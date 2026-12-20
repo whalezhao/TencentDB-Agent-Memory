@@ -164,9 +164,10 @@ export interface SearchOptions {
    */
   embedding?: EmbeddingConfig | null;
   /**
-   * Graph expansion algorithm when hop>0. Default: entity-level PPR when the
-   * index has synthetic entity nodes, otherwise legacy page PPR. "bfs" is the
-   * legacy decayed BFS; "ppr"/"ppr-pure" select the legacy page graph.
+   * Graph expansion algorithm when hop>0. Default is legacy page PPR,
+   * byte-compatible with baseline behavior. "bfs" is the legacy decayed BFS;
+   * "ppr"/"ppr-pure" select the legacy page graph; "entity-ppr" explicitly
+   * opts into the entity-level graph (requires synthetic entity edges).
    */
   graphMode?: "ppr" | "ppr-pure" | "bfs" | "entity-ppr";
   /** Resolved LLM profile (answer/rewrite chat + rerank binding overrides). */
@@ -273,7 +274,7 @@ export interface WikiSourceManager {
   backfillEntityGraph(
     name: string,
     llmConfig: any,
-    opts?: { force?: boolean; llm?: LlmClient; onProgress?: ProgressFn },
+    opts?: { force?: boolean; llm?: LlmClient; onProgress?: ProgressFn; timeoutMs?: number },
   ): Promise<BackfillEntityResult>;
 }
 
@@ -428,8 +429,8 @@ function buildPageGraphFromDb(
   }
 
   // Typed entity edges (phase 2). Page→page edges feed the legacy page PPR;
-  // edges touching synthetic `entity:` nodes feed entity-level PPR only.
-  const typedKeys = new Set<string>();
+  // edges touching synthetic `entity:` nodes feed entity-level PPR only. They
+  // stay internal and never alter the public /v3/wiki/graph view contract.
   for (const e of entityEdges) {
     if (!e.source_id || !e.target_id || e.source_id === e.target_id) continue;
     const w = Number.isFinite(e.weight) && e.weight > 0 ? e.weight : 1;
@@ -440,19 +441,6 @@ function buildPageGraphFromDb(
     if (!sourceOk || !targetOk) continue;
     if (sourcePage && targetPage) {
       addWeightedDirectedEdge(digraph, e.source_id, e.target_id, w, e.kind);
-      // Expose page→page typed edges in the public graph view without
-      // duplicating identical (source,target,label,kind) rows from chunks.
-      const viewKey = `${e.source_id}\u0000${e.target_id}\u0000${e.label}\u0000${e.kind}`;
-      if (!typedKeys.has(viewKey)) {
-        typedKeys.add(viewKey);
-        edges.push({
-          source: e.source_id,
-          target: e.target_id,
-          weight: w,
-          label: e.label,
-          kind: e.kind,
-        });
-      }
     }
     if (!sourcePage) ensureEntityNode(entityDigraph, e.source_id);
     if (!targetPage) {
@@ -1820,9 +1808,8 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       try {
         const bfsOpts = { hop, decay, minScore, maxNodes: EXPANSION_CAP };
         const bfsHits = graphMultiHopSearch(pg.graph, seeds, bfsOpts).slice(0, finalLimit);
-        const hasEntityNodes = pg.entityDigraph.nodes().some((n) => isEntityNodeId(n));
-        const useEntityPpr =
-          options.graphMode === "entity-ppr" || (options.graphMode === undefined && hasEntityNodes);
+        // Explicit opt-in only: default graph expansion stays identical to baseline.
+        const useEntityPpr = options.graphMode === "entity-ppr";
         if (options.graphMode === "bfs") {
           hits = bfsHits;
         } else if (useEntityPpr) {
@@ -2154,7 +2141,12 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       // previous pages/evidence instead of being invalidated.
       const { chunks, extractions, invalidateSources } = selectIngestArtifacts(outcome);
       const artifacts = await prepareChunkArtifacts(pages, chunks, opts?.embedding);
-      const entityEdges = buildEntityGraphEdges(pages, extractions);
+      // Ingest keeps baseline page→page typed edges only; synthetic `entity:`
+      // edges are written solely by the explicit backfill-entities path so
+      // default index/search behavior stays byte-compatible with 54a3068.
+      const entityEdges = buildEntityGraphEdges(pages, extractions).filter(
+        (e) => !isEntityNodeId(e.source_id) && !isEntityNodeId(e.target_id),
+      );
 
       const stats = withWriteDb(projectPath, (db) => {
         const s = writeIndex(db, pages, {
@@ -2237,14 +2229,23 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
   async function backfillEntityGraph(
     name: string,
     llmConfig: any,
-    opts?: { force?: boolean; llm?: LlmClient; onProgress?: ProgressFn },
+    opts?: { force?: boolean; llm?: LlmClient; onProgress?: ProgressFn; timeoutMs?: number },
   ): Promise<BackfillEntityResult> {
     const state = sources.get(name);
     if (!state) throw new Error(`Not found: ${name}`);
     initIndexDb(state.path);
     const sourcesDir = join(state.path, "raw", "sources");
     const sourceNames = listSourceFileNames(state.path);
+    const sourceSet = new Set(sourceNames);
     const pages = scanWikiDir(state.path);
+    const visiblePageIds = new Set(pages.filter((p) => !HIDDEN_TYPES.has(p.type)).map((p) => p.id));
+    const prune = (db: Parameters<typeof pruneIndexArtifacts>[0], invalidateSources: Set<string>): void => {
+      pruneIndexArtifacts(db, {
+        pageIds: visiblePageIds,
+        sourceFiles: sourceSet,
+        invalidateSources,
+      });
+    };
     // Sources that already contributed synthetic entity edges are skipped unless force.
     const existingSynthetic = new Set<string>();
     if (!opts?.force) {
@@ -2273,7 +2274,13 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       failedSources: [],
       edgesWritten: 0,
     };
-    if (pending.length === 0) return result;
+    if (pending.length === 0) {
+      // Even when nothing is left to extract, prune stale entity edges (e.g.
+      // after a source file was deleted) before returning early.
+      withWriteDb(state.path, (db) => prune(db, new Set()));
+      invalidateReadModel(name);
+      return result;
+    }
     const limit = pLimit(Math.max(1, Math.min(4, getIngestConcurrency())));
     const allExtractions: ChunkExtraction[] = [];
     const succeeded: string[] = [];
@@ -2286,6 +2293,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
             const ex = await extractSourceEntities(state.path, abs, llmConfig ?? {}, existingPages, {
               llm: opts?.llm,
               sourceName: src,
+              timeoutMs: opts?.timeoutMs,
             });
             allExtractions.push(...ex);
             succeeded.push(src);
@@ -2307,16 +2315,14 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     );
     const okSet = new Set(succeeded);
     // Only persist edges belonging to newly processed sources (idempotent INSERT OR REPLACE).
-    const newEdges = buildEntityGraphEdges(pages, allExtractions).filter((e) =>
-      okSet.has(e.source_file),
+    // Mention edges are attributed to the page's own source, which may differ
+    // from the extraction source, so keep them when that source still exists.
+    const newEdges = buildEntityGraphEdges(pages, allExtractions).filter(
+      (e) => okSet.has(e.source_file) || (e.kind === "mention" && sourceSet.has(e.source_file)),
     );
-    if (newEdges.length > 0) {
+    if (newEdges.length > 0 || succeeded.length > 0) {
       withWriteDb(state.path, (db) => {
-        pruneIndexArtifacts(db, {
-          pageIds: new Set(pages.filter((p) => !HIDDEN_TYPES.has(p.type)).map((p) => p.id)),
-          sourceFiles: new Set(sourceNames),
-          invalidateSources: new Set(),
-        });
+        prune(db, okSet);
         writeEntityEdges(db, newEdges);
       });
     }

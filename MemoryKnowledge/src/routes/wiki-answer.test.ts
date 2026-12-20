@@ -129,4 +129,50 @@ describe("POST /v3/wiki/answer", () => {
     expect(json.data.cited_indices).toEqual([1]);
     expect(json.data.timings.totalMs).toBeGreaterThanOrEqual(0);
   });
+
+  it("rejects questions over the length cap before retrieval", async () => {
+    const search = vi.fn(async () => ({ results: [searchResult], links: [], count: 1 }));
+    const app = makeApp(search, llm());
+    const res = await post(app, "/answer", { wiki_id: "wiki-1", question: "x".repeat(4001) });
+    expect(res.status).toBe(400);
+    expect(search).not.toHaveBeenCalled();
+  });
+
+  it("treats /backfill-entities as 409 unless the wiki is ready", async () => {
+    const backfill = vi.fn(async () => ({ totalSources: 0 }));
+    const app = createWikiRoutes({
+      wikiService: { getById: () => ({ status: "building" }) } as never,
+      wikiMgr: { backfillEntityGraph: backfill } as never,
+      publicBaseUrl: "",
+      resolveLlm: () => llm(),
+    });
+    const res = await post(app, "/backfill-entities", { wiki_id: "wiki-1" });
+    expect(res.status).toBe(409);
+    expect(backfill).not.toHaveBeenCalled();
+  });
+
+  it("serialises concurrent /backfill-entities calls per wiki", async () => {
+    let resolveFirst!: (v: unknown) => void;
+    const first = new Promise((resolve) => {
+      resolveFirst = resolve;
+    });
+    const backfill = vi.fn(() => first);
+    const app = createWikiRoutes({
+      wikiService: { getById: () => ({ status: "ready" }) } as never,
+      wikiMgr: { backfillEntityGraph: backfill } as never,
+      publicBaseUrl: "",
+      resolveLlm: () => llm(),
+    });
+    const r1 = post(app, "/backfill-entities", { wiki_id: "wiki-1" });
+    const r2 = await post(app, "/backfill-entities", { wiki_id: "wiki-1" });
+    expect(r2.status).toBe(409);
+    resolveFirst({ totalSources: 1 });
+    const done = await r1;
+    expect(done.status).toBe(200);
+    expect(backfill).toHaveBeenCalledTimes(1);
+    // Lock is released after completion.
+    const r3 = await post(app, "/backfill-entities", { wiki_id: "wiki-1" });
+    expect(r3.status).toBe(200);
+    expect(backfill).toHaveBeenCalledTimes(2);
+  });
 });

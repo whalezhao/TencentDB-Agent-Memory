@@ -21,7 +21,7 @@ import { Hono } from "hono";
 import type { WikiService, RawContent } from "../store/index.js";
 import type { WikiSourceManager } from "../engines/wiki/index.js";
 import { embeddingFromLlmConfig } from "../engines/wiki/embedding.js";
-import { generateAnswer } from "../engines/wiki/answer.js";
+import { generateAnswer, MAX_QUESTION_CHARS } from "../engines/wiki/answer.js";
 import type { LlmConfig } from "../config.js";
 import type { WikiStatus } from "../store/index.js";
 import { maxBytesOf, toWireFormats } from "../document-converter/format-registry.js";
@@ -53,9 +53,21 @@ function maybeWriteError(outcome: unknown): Response | null {
   return null;
 }
 
+type RouteGraphMode = "ppr" | "ppr-pure" | "bfs" | "entity-ppr";
+
+function parseGraphMode(value: unknown): { mode?: RouteGraphMode; error?: string } {
+  if (value === undefined) return {};
+  if (value === "ppr" || value === "ppr-pure" || value === "bfs" || value === "entity-ppr") {
+    return { mode: value };
+  }
+  return { error: "graphMode must be one of ppr, ppr-pure, bfs, entity-ppr" };
+}
+
 export function createWikiRoutes(deps: WikiRouteDeps): Hono {
   const app = new Hono();
   const { wikiService, wikiMgr, publicBaseUrl, resolveLlm } = deps;
+  /** Per-wiki backfill in-flight guard (key = serviceId + wikiId). */
+  const backfillInFlight = new Set<string>();
 
   // ═══════════════════ Asset Layer ═══════════════════
 
@@ -615,9 +627,20 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
       minScore = body.minScore;
     }
 
+    const graphParsed = parseGraphMode(body.graphMode);
+    if (graphParsed.error) return c.json(wrapError(400, graphParsed.error), 400);
+    const graphMode = graphParsed.mode;
+
     const llm = resolveLlm?.(serviceId);
     const embedding = embeddingFromLlmConfig(llm);
-    const response = await wikiMgr.search(wikiId, query, limit, { hop, decay, minScore, embedding, llm });
+    const response = await wikiMgr.search(wikiId, query, limit, {
+      hop,
+      decay,
+      minScore,
+      graphMode,
+      embedding,
+      llm,
+    });
     return c.json(wrapOk(response));
   });
 
@@ -633,6 +656,9 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
           ? body.query.trim()
           : "";
     if (!question) return c.json(wrapError(400, "question is required"), 400);
+    if (question.length > MAX_QUESTION_CHARS) {
+      return c.json(wrapError(400, `question exceeds ${MAX_QUESTION_CHARS} characters`), 400);
+    }
     const wikiId = body.wiki_id;
     if (!isValidIdSegment(wikiId)) return c.json(wrapError(400, "wiki_id is required"), 400);
     const row = wikiService.getById(serviceId, wikiId);
@@ -689,6 +715,9 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
       }
       minScore = body.minScore;
     }
+    const graphParsed = parseGraphMode(body.graphMode);
+    if (graphParsed.error) return c.json(wrapError(400, graphParsed.error), 400);
+    const graphMode = graphParsed.mode;
 
     const llm = resolveLlm?.(serviceId);
     const embedding = embeddingFromLlmConfig(llm);
@@ -698,6 +727,7 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
       hop,
       decay,
       minScore,
+      graphMode,
       embedding,
       llm,
     });
@@ -732,14 +762,32 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
     if (!isValidIdSegment(wikiId)) return c.json(wrapError(400, "wiki_id is required"), 400);
     const row = wikiService.getById(serviceId, wikiId);
     if (!row) return c.json(wrapError(404, "wiki not found"), 404);
+    if (row.status !== "ready") {
+      return c.json(wrapError(409, "wiki is not ready; cannot backfill entities"), 409);
+    }
+    let timeoutMs: number | undefined;
+    if (body.timeout_ms !== undefined) {
+      if (typeof body.timeout_ms !== "number" || !Number.isFinite(body.timeout_ms) || body.timeout_ms <= 0) {
+        return c.json(wrapError(400, "timeout_ms must be a positive number"), 400);
+      }
+      timeoutMs = body.timeout_ms;
+    }
+    const lockKey = `${serviceId}\u0000${wikiId}`;
+    if (backfillInFlight.has(lockKey)) {
+      return c.json(wrapError(409, "backfill already in progress for this wiki"), 409);
+    }
+    backfillInFlight.add(lockKey);
     const llm = resolveLlm?.(serviceId);
     try {
       const result = await wikiMgr.backfillEntityGraph(wikiId, llm ?? {}, {
         force: body.force === true,
+        timeoutMs,
       });
       return c.json(wrapOk(result));
     } catch (err) {
       return c.json(wrapError(500, String(err)), 500);
+    } finally {
+      backfillInFlight.delete(lockKey);
     }
   });
 

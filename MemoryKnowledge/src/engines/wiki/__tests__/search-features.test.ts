@@ -143,6 +143,16 @@ describe("search feature integration", () => {
     expect(g.nodes.some((n) => n.id.startsWith("entity:"))).toBe(false);
     expect(g.edges.some((e) => e.source.startsWith("entity:") || e.target.startsWith("entity:"))).toBe(false);
 
+    // Default graph mode is unchanged: no entity-PPR traversal unless explicitly requested.
+    const legacy = await mgr.search("w", "Alpha", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding: null,
+    });
+    expect(legacy.results.some((r) => r.path === "wiki/concepts/beta.md")).toBe(false);
+
     // Entity PPR reaches Beta from Alpha via SharedWidget without any wikilink.
     const res = await mgr.search("w", "Alpha", 10, {
       hop: 2,

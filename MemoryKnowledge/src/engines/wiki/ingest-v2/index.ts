@@ -114,10 +114,14 @@ const STRUCTURAL_FILES = new Set([
 
 /** 粗略上下文预算（字符）：保留余量给 prompt 框架与输出。 */
 const SOURCE_CHAR_BUDGET = 28_000;
+/** Default bounded timeout for analysis-only entity extraction (per source). */
+export const DEFAULT_ENTITY_EXTRACT_TIMEOUT_MS = 60_000;
 
 export interface IngestOptions {
   /** 注入的 LLM 客户端（测试用）；不传则用 llmConfig 构造真实客户端。 */
   llm?: LlmClient;
+  /** Bounded overall timeout (ms) for analysis-only entity extraction. */
+  timeoutMs?: number;
   /** 合并时旧页正文超过此字符数则走追加模式（OQ-1）；不传用 merge 默认值。 */
   mergeFullRewriteMaxChars?: number;
   /**
@@ -311,15 +315,37 @@ export async function extractSourceEntities(
   const template = loadTemplate(projectPath);
   const chunks = chunkTextWithLines(sourceText, { targetChars: SOURCE_CHAR_BUDGET });
   const extractions: ChunkExtraction[] = [];
+  const timeoutMs = Math.max(1, Math.floor(options.timeoutMs ?? DEFAULT_ENTITY_EXTRACT_TIMEOUT_MS));
+  const deadline = Date.now() + timeoutMs;
+  const timeoutError = (): Error => {
+    const err = new Error(`entity extraction timed out after ${timeoutMs}ms`);
+    err.name = "TimeoutError";
+    return err;
+  };
   for (let i = 0; i < chunks.length; i++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw timeoutError();
     const chunkText = chunks[i].text;
     const chunkLabel = chunks.length > 1 ? `${sourceName} (chunk ${i + 1}/${chunks.length})` : sourceName;
     const tag = chunks.length > 1 ? `${sourceName}#${i + 1}` : sourceName;
-    const analysis = await llm.chat({
-      system: buildAnalysisSystemPrompt(template),
-      prompt: buildAnalysisPrompt({ sourceName: chunkLabel, sourceText: chunkText, existingPages }),
-      label: `analysis:${tag}`,
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(timeoutError()), remaining);
     });
+    let analysis: string;
+    try {
+      analysis = await Promise.race([
+        llm.chat({
+          system: buildAnalysisSystemPrompt(template),
+          prompt: buildAnalysisPrompt({ sourceName: chunkLabel, sourceText: chunkText, existingPages }),
+          label: `analysis:${tag}`,
+          abortSignal: AbortSignal.timeout(remaining),
+        }),
+        timeoutPromise,
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     if (!analysis.trim()) continue;
     const parsed = parseStructuredExtraction(analysis);
     if (parsed.entities.length > 0 || parsed.relations.length > 0) {
