@@ -1,6 +1,6 @@
 import Graph from "graphology";
 import { describe, expect, it } from "vitest";
-import { graphMultiHopSearch, pprSearch, pprWithBfsFloor } from "../graph-search.js";
+import { graphMultiHopSearch, pprSearch, pprWithBfsFloor, rerankPprWithQuery } from "../graph-search.js";
 
 function typedGraph(): Graph {
   const g = new Graph({ multi: false, type: "directed" });
@@ -207,5 +207,36 @@ describe("pprWithBfsFloor", () => {
       { id: "bfs-target", score: 5, hop: 2 },
     ];
     expect(pprWithBfsFloor(pprHits, bfsHits)).toBe(pprHits);
+  });
+});
+
+describe("rerankPprWithQuery", () => {
+  it("promotes a query-relevant two-hop page above generic one-hop neighbours", () => {
+    const bfsHits = [
+      { id: "seed", score: 20, hop: 0 },
+      { id: "generic", score: 10, hop: 1 },
+      { id: "target", score: 5, hop: 2 },
+    ];
+    const pprHits = [
+      { id: "seed", score: 20, hop: 0 },
+      { id: "generic", score: 10, hop: 1 },
+      { id: "target", score: 4, hop: 2 },
+    ];
+    const relevance = new Map([
+      ["seed", 1],
+      ["generic", 0],
+      ["target", 1],
+    ]);
+    const out = rerankPprWithQuery(bfsHits, pprHits, relevance, 10);
+    expect(out.map((h) => h.id)).toEqual(["seed", "target", "generic"]);
+  });
+
+  it("keeps the BFS candidate set (no recall regression)", () => {
+    const bfsHits = [
+      { id: "a", score: 10, hop: 0 },
+      { id: "b", score: 5, hop: 2 },
+    ];
+    const out = rerankPprWithQuery(bfsHits, [], new Map(), 10);
+    expect(out.map((h) => h.id).sort()).toEqual(["a", "b"]);
   });
 });

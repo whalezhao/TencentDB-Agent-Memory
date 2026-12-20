@@ -203,11 +203,17 @@ export function makeQuote(text: string, tokens: string[], maxLen = 240): string 
   if (!flat) return "";
   if (flat.length <= maxLen) return flat;
   const lower = flat.toLowerCase();
+  // Prefer the most discriminative (longest) query token present in the chunk.
+  // Picking the earliest token can anchor the quote on a generic character like
+  // "不" and miss the actual answer terms ("teleport"/"scoped").
+  const ordered = [...new Set(tokens.filter(Boolean))].sort((a, b) => b.length - a.length);
   let hit = -1;
-  for (const token of tokens) {
-    if (!token) continue;
+  for (const token of ordered) {
     const idx = lower.indexOf(token.toLowerCase());
-    if (idx >= 0 && (hit < 0 || idx < hit)) hit = idx;
+    if (idx >= 0) {
+      hit = idx;
+      break;
+    }
   }
   const start = hit < 0 ? 0 : Math.max(0, hit - Math.floor(maxLen / 3));
   const end = Math.min(flat.length, start + maxLen);

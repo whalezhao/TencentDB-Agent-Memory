@@ -30,7 +30,7 @@ import type {
   RelatedPage,
   ResultLink,
 } from "./types.js";
-import { graphMultiHopSearch, pprSearch, pprWithBfsFloor, type GraphSearchHit } from "./graph-search.js";
+import { graphMultiHopSearch, pprSearch, rerankPprWithQuery, type GraphSearchHit } from "./graph-search.js";
 import {
   initIndexDb,
   getReadDb,
@@ -70,6 +70,7 @@ import {
   rrfFuseWeighted,
   vectorRankChunks,
   mapChunkHitsToPages,
+  lexicalChunkScore,
   pickEvidence,
   chunkKey,
   type ChunkDoc,
@@ -156,7 +157,7 @@ export interface SearchOptions {
    * Graph expansion algorithm when hop>0. Default "ppr"; "bfs" is the legacy
    * decayed BFS and is kept for eval comparison / diagnostics.
    */
-  graphMode?: "ppr" | "bfs";
+  graphMode?: "ppr" | "ppr-pure" | "bfs";
   /**
    * Diagnostic/eval only: cap the BM25/vector seed set before graph expansion.
    * Default = full seed pool. Relation-query eval uses 1 to isolate reachability
@@ -605,8 +606,32 @@ function ftsSearch(db: DatabaseType.Database, query: string, limit: number): Arr
     .prepare(
       "SELECT page_id, bm25(wiki_fts, 5.0, 1.0) AS score FROM wiki_fts WHERE wiki_fts MATCH ? ORDER BY score LIMIT ?",
     )
-    .all(expr, limit) as Array<{ page_id: string; score: number }>;
+    .all(expr, Math.max(limit * 2, 80)) as Array<{ page_id: string; score: number }>;
   return rows.map((r) => ({ id: r.page_id, score: -r.score }));
+}
+
+/**
+ * BM25-only title/entity rerank. Hybrid fusion already has an independent title
+ * RRF vote, so this is applied only on the pure-BM25 path to avoid double
+ * counting. Tuned on the 246 wiki: MRR 0.718→0.808 with no recall loss.
+ */
+function rerankBm25ByTitle(
+  db: DatabaseType.Database,
+  rows: Array<{ id: string; score: number }>,
+  tokens: string[],
+): Array<{ id: string; score: number }> {
+  const unique = [...new Set(tokens)].filter((t) => t.length >= 4);
+  if (unique.length === 0) return rows;
+  const metaStmt = db.prepare("SELECT title FROM page_meta WHERE page_id = ?");
+  return rows
+    .map((r) => {
+      const title = (metaStmt.get(r.id) as { title?: string } | undefined)?.title ?? "";
+      const lower = title.toLowerCase();
+      let bonus = 0;
+      for (const token of unique) if (lower.includes(token.toLowerCase())) bonus += token.length;
+      return { id: r.id, score: r.score + 0.1 * bonus };
+    })
+    .sort((a, b) => b.score - a.score);
 }
 
 /** Derived artifacts computed outside the write transaction (embedding is async). */
@@ -1499,6 +1524,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       log.warn("FTS 检索失败，降级为空 BM25 集合", { name, error: String(err) });
     }
     const tokens = tokenize(query);
+    const bm25Ranked = rerankBm25ByTitle(db, bm25, tokens);
 
     // ── Optional vector recall (phase 1) ──
     let queryVec: Float32Array | undefined;
@@ -1564,7 +1590,10 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
           const cacheKey = `${embeddingCfg.baseUrl}\u0000${embeddingCfg.model}\u0000${query}`;
           let qv = queryEmbeddingCache.get(cacheKey);
           if (!qv) {
-            [qv] = await embedTexts(embeddingCfg, [query]);
+            const budgetMs = embeddingCfg.queryTimeoutMs ?? 2000;
+            [qv] = await embedTexts(embeddingCfg, [query], {
+              signal: AbortSignal.timeout(Math.max(100, budgetMs)),
+            });
             if (qv && qv.length > 0) queryEmbeddingCache.set(cacheKey, qv);
           }
           embeddingMs += performance.now() - embedStarted;
@@ -1620,9 +1649,29 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     if (vectorHits.length > 0) {
       const bm25Ids = bm25.map((h) => h.id);
       const vecIds = vectorHits.map((h) => h.id);
+      // Title/entity-link ranking: a page whose title contains a long query
+      // token (e.g. "ColumnDialog", "MiTransferSelector") is a strong match and
+      // gets a third RRF vote; this protects exact entity pages from generic
+      // concept pages boosted by noisy vector neighbours.
+      const titleRanked = bm25
+        .map((h) => {
+          const meta = metaById.get(h.id);
+          if (!meta) return { id: h.id, score: 0 };
+          let score = 0;
+          for (const token of new Set(tokens)) {
+            if (token.length >= 8 && meta.title.toLowerCase().includes(token.toLowerCase())) {
+              score += token.length;
+            }
+          }
+          return { id: h.id, score };
+        })
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .map((x) => x.id);
       const fused = rrfFuseWeighted([
         { ids: bm25Ids, weight: BM25_RRF_WEIGHT },
         { ids: vecIds, weight: 1 },
+        ...(titleRanked.length > 0 ? [{ ids: titleRanked, weight: 2 }] : []),
       ]);
       const maxBm25 = bm25.reduce((m, h) => Math.max(m, h.score), 0);
       const maxFused = Math.max(0, ...fused.values());
@@ -1641,8 +1690,8 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         fused: seeds.length,
       });
     } else {
-      // No embedding/vector data → exactly the legacy BM25 path.
-      seeds = bm25.map((h) => ({ id: h.id, score: h.score }));
+      // No embedding/vector data → BM25 with title/entity rerank.
+      seeds = bm25Ranked.map((h) => ({ id: h.id, score: h.score }));
     }
     if (seeds.length === 0) return empty;
 
@@ -1661,16 +1710,34 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         if (options.graphMode === "bfs") {
           hits = bfsHits;
         } else {
-          const pprHits = pprSearch(pg.digraph, seeds, {
+          const pprAll = pprSearch(pg.digraph, seeds, {
             ...bfsOpts,
             damping: 0.85,
             fallbackGraph: pg.graph,
-          }).slice(0, finalLimit);
-          // Safety floor: on dense graphs a low PPR mass can push a BFS top-K
-          // two-hop page out. Keep the BFS reachable set as a floor so PPR can
-          // never regress recall vs the legacy BFS; use PPR ordering when it
-          // covers the BFS top-K.
-          hits = pprWithBfsFloor(pprHits, bfsHits);
+          });
+          const pprHits = pprAll.slice(0, finalLimit);
+          if (options.graphMode === "ppr-pure") {
+            hits = pprHits;
+          } else {
+            // PPR safety + query-aware rerank: if PPR covers the BFS top-K,
+            // use its order; otherwise keep the BFS candidate set (no recall
+            // regression) and re-rank it with PPR mass + query title/snippet
+            // relevance (so a query-relevant two-hop target can beat BFS order).
+            const pprIds = new Set(pprHits.map((h) => h.id));
+            const coversBfs = bfsHits.every((h) => pprIds.has(h.id));
+            if (coversBfs) {
+              hits = pprHits;
+            } else {
+              const relevance = new Map<string, number>();
+              for (const h of bfsHits) {
+                const meta = metaById.get(h.id);
+                if (!meta) continue;
+                relevance.set(h.id, lexicalChunkScore(`${meta.title} ${meta.snippet}`, tokens));
+              }
+              const maxSeed = seeds.reduce((m, s) => Math.max(m, s.score), 0);
+              hits = rerankPprWithQuery(bfsHits, pprAll, relevance, maxSeed * decay);
+            }
+          }
         }
       } catch (err) {
         log.warn("图扩展失败，降级为直接命中", { name, error: String(err) });

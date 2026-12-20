@@ -327,3 +327,30 @@ export function pprWithBfsFloor(
   const pprIds = new Set(pprHits.map((h) => h.id));
   return bfsHits.every((h) => pprIds.has(h.id)) ? pprHits : bfsHits;
 }
+
+
+/**
+ * Query-aware PPR rerank over a BFS candidate set. PPR alone can rank a
+ * reachable two-hop target below many one-hop nodes; this keeps the BFS top-K
+ * set (no reachability regression) but promotes nodes whose title/snippet
+ * matches the query using PPR mass as a secondary signal.
+ */
+export function rerankPprWithQuery(
+  bfsHits: GraphSearchHit[],
+  pprHits: GraphSearchHit[],
+  relevance: Map<string, number>,
+  hop1Scale = 0,
+): GraphSearchHit[] {
+  const pprScore = new Map(pprHits.map((h) => [h.id, h.score]));
+  const maxPpr = pprHits.reduce((m, h) => Math.max(m, h.score), 0);
+  return bfsHits
+    .map((h) => {
+      const p = maxPpr > 0 ? (pprScore.get(h.id) ?? 0) / maxPpr : 0;
+      // A query-relevant title/snippet is an entity-link signal: promote it by
+      // roughly one hop worth of score, so a relevant 2-hop target can outrank
+      // generic 1-hop neighbours while the BFS candidate set is preserved.
+      const boost = hop1Scale * (relevance.get(h.id) ?? 0);
+      return { ...h, score: h.score * (1 + 0.5 * p) + boost };
+    })
+    .sort((a, b) => b.score - a.score || a.hop - b.hop || a.id.localeCompare(b.id));
+}

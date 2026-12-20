@@ -25,6 +25,8 @@ export interface EmbeddingConfig {
   timeoutMs?: number;
   /** Texts per HTTP request (default 16). */
   batchSize?: number;
+  /** Per-query budget (ms); abort and fall back to BM25 when exceeded. */
+  queryTimeoutMs?: number;
   /**
    * Max characters sent per input (default 2000). Evidence stores the full
    * chunk; only the embedding request is truncated to fit small-context
@@ -53,6 +55,7 @@ export function embeddingFromLlmConfig(llm: LlmConfig | null | undefined): Embed
     timeoutMs: llm.embeddingTimeoutMs,
     maxInputChars: llm.embeddingMaxInputChars,
     batchSize: llm.embeddingBatchSize,
+    queryTimeoutMs: llm.embeddingQueryTimeoutMs,
   };
 }
 
