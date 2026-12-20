@@ -57,6 +57,16 @@ ${template.schema}
 3. **Concepts**: Abstract concepts (theories, methods, mechanisms, etc.) in the source. For each, give a name and a one-sentence key point.
 4. **Relationship to Existing Pages**: Which entities/concepts already appear in the existing page list (update/merge rather than create new), and which are brand new.
 5. **Suggested Cross-References**: Which entity/concept pairs should be connected via [[wikilink]].
+6. **Structured Extraction**: A machine-readable \`\`\`json block at the very end with exactly this shape:
+\`\`\`json
+{
+  "entities": [{"name": "Redis", "type": "entity", "aliases": ["Redis Cache"]}],
+  "relations": [{"source": "Redis", "target": "Cache", "label": "implements", "kind": "uses"}]
+}
+\`\`\`
+Use the canonical page title (or the clearest entity name) as \`name\`. \`label\` is a short
+verb/phrase (e.g. uses, depends_on, part_of, contrasts_with); \`kind\` is a coarse category.
+Only include relations explicitly supported by the source. This block feeds a typed knowledge graph.
 
 ## Granularity
 

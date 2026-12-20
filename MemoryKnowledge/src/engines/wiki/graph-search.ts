@@ -89,3 +89,160 @@ export function graphMultiHopSearch(
   out.sort((a, b) => b.score - a.score);
   return out;
 }
+
+export interface PprSearchOptions extends GraphSearchOptions {
+  /** PageRank damping factor (default 0.85 per phase-2 spec). */
+  damping?: number;
+  /** Power-iteration limit (default 20). */
+  iterations?: number;
+  /** Graph used by the BFS fallback (undirected page graph, when available). */
+  fallbackGraph?: Graph;
+}
+
+/** One directed edge with a positive weight. */
+interface WeightedEdge {
+  target: string;
+  weight: number;
+}
+
+/**
+ * Personalized PageRank over the typed/wiki graph (phase 2).
+ *
+ * Compatibility mapping with the old BFS API:
+ *   - `hop` still caps graph distance from a seed (nodes farther away are dropped);
+ *   - `decay` still discounts score per hop (`score = pprMass * decay^distance`);
+ *   - `minScore` filters the final scaled scores, whose magnitude is kept on the
+ *     same scale as the seed scores (sum of seed scores);
+ *   - seeds are frozen at hop=0 and never score below their seed score.
+ *
+ * Any unusable graph/seed condition falls back to `graphMultiHopSearch`, so a
+ * PPR failure can never break search.
+ */
+export function pprSearch(
+  graph: Graph,
+  seeds: GraphSearchSeed[],
+  opts: PprSearchOptions,
+): GraphSearchHit[] {
+  const fallback = (): GraphSearchHit[] => graphMultiHopSearch(opts.fallbackGraph ?? graph, seeds, opts);
+  try {
+    if (opts.hop <= 0 || seeds.length === 0 || graph.order === 0) return fallback();
+
+    const maxNodes = opts.maxNodes ?? DEFAULT_MAX_NODES;
+    const damping = Math.min(Math.max(opts.damping ?? 0.85, 0), 1);
+    const iterations = Math.max(1, opts.iterations ?? 20);
+
+    // Seeds present in the graph, de-duplicated, best score wins.
+    const seedScore = new Map<string, number>();
+    for (const s of seeds) {
+      if (!graph.hasNode(s.id)) continue;
+      const prev = seedScore.get(s.id);
+      if (prev === undefined || s.score > prev) seedScore.set(s.id, s.score);
+    }
+    if (seedScore.size === 0) return [];
+
+    // Directed adjacency (weighted) + incoming adjacency for PPR.
+    const outAdj = new Map<string, WeightedEdge[]>();
+    const inAdj = new Map<string, WeightedEdge[]>();
+    const addEdge = (s: string, t: string, weight: number): void => {
+      if (!graph.hasNode(s) || !graph.hasNode(t) || s === t) return;
+      if (!outAdj.has(s)) outAdj.set(s, []);
+      if (!inAdj.has(t)) inAdj.set(t, []);
+      outAdj.get(s)!.push({ target: t, weight });
+      inAdj.get(t)!.push({ target: s, weight });
+    };
+    for (const node of graph.nodes()) {
+      if (graph.getNodeAttribute(node, "hidden") === true) continue;
+      for (const nb of graph.outNeighbors(node)) {
+        const w = Number(graph.getEdgeAttribute(node, nb, "weight")) || 1;
+        addEdge(node, nb, w);
+      }
+    }
+
+    // BFS from seeds on out-edges: reachable set, distance, via, node cap.
+    const distance = new Map<string, number>();
+    const via = new Map<string, string>();
+    const order: string[] = [];
+    let frontier = [...seedScore.keys()];
+    for (const id of frontier) {
+      distance.set(id, 0);
+      order.push(id);
+    }
+    for (let h = 1; h <= opts.hop && frontier.length > 0 && order.length < maxNodes; h++) {
+      const nextFrontier: string[] = [];
+      for (const cur of frontier) {
+        for (const edge of outAdj.get(cur) ?? []) {
+          if (distance.has(edge.target)) continue;
+          if (order.length >= maxNodes) break;
+          distance.set(edge.target, h);
+          via.set(edge.target, cur);
+          order.push(edge.target);
+          nextFrontier.push(edge.target);
+        }
+      }
+      frontier = nextFrontier;
+    }
+    if (order.length <= seedScore.size) {
+      // No expandable edges → same result as pure seeds (BFS semantics).
+      return fallback();
+    }
+    const nodes = new Set(order);
+
+    // Personalization: normalized seed scores.
+    const seedTotal = [...seedScore.values()].reduce((a, b) => a + b, 0);
+    if (!(seedTotal > 0)) return fallback();
+    const personalization = new Map<string, number>();
+    for (const [id, score] of seedScore) personalization.set(id, score / seedTotal);
+
+    let p = new Map(personalization);
+    for (let iter = 0; iter < iterations; iter++) {
+      const next = new Map<string, number>();
+      for (const node of order) next.set(node, 0);
+      // Dangling personalization mass is redistributed via the personalization vector.
+      let dangling = 0;
+      for (const node of order) {
+        const mass = p.get(node) ?? 0;
+        if (mass === 0) continue;
+        const edges = outAdj.get(node) ?? [];
+        const totalW = edges.reduce((a, e) => a + e.weight, 0);
+        if (totalW <= 0) {
+          dangling += mass;
+          continue;
+        }
+        for (const edge of edges) {
+          if (!nodes.has(edge.target)) continue;
+          next.set(edge.target, (next.get(edge.target) ?? 0) + (mass * edge.weight) / totalW);
+        }
+      }
+      for (const node of order) {
+        const base = personalization.get(node) ?? 0;
+        next.set(
+          node,
+          (1 - damping) * base + damping * ((next.get(node) ?? 0) + dangling * base),
+        );
+      }
+      p = next;
+    }
+
+    const hits: GraphSearchHit[] = [];
+    for (const node of order) {
+      const dist = distance.get(node) ?? opts.hop;
+      const mass = (p.get(node) ?? 0) * seedTotal;
+      let score = mass * Math.pow(opts.decay, dist);
+      const seed = seedScore.get(node);
+      if (seed !== undefined) {
+        score = Math.max(seed, score);
+        hits.push({ id: node, score, hop: 0 });
+      } else {
+        const prev = via.get(node);
+        const hit: GraphSearchHit = { id: node, score, hop: dist };
+        if (prev) hit.via = (graph.getNodeAttribute(prev, "label") as string | undefined) ?? prev;
+        hits.push(hit);
+      }
+    }
+    const out = hits.filter((h) => h.score >= opts.minScore);
+    out.sort((a, b) => b.score - a.score);
+    return out.length > 0 ? out : fallback();
+  } catch {
+    return fallback();
+  }
+}

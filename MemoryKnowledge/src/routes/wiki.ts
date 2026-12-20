@@ -20,6 +20,8 @@ import { Hono } from "hono";
 
 import type { WikiService, RawContent } from "../store/index.js";
 import type { WikiSourceManager } from "../engines/wiki/index.js";
+import { embeddingFromLlmConfig } from "../engines/wiki/embedding.js";
+import type { LlmConfig } from "../config.js";
 import type { WikiStatus } from "../store/index.js";
 import { maxBytesOf, toWireFormats } from "../document-converter/format-registry.js";
 import {
@@ -36,6 +38,8 @@ export interface WikiRouteDeps {
   wikiMgr: WikiSourceManager;
   /** Public base URL for service_url; should already include the API prefix (e.g. http://host:8421/v3). */
   publicBaseUrl: string;
+  /** Effective LLM/embedding config per service_id (optional for tests/back-compat). */
+  resolveLlm?: (serviceId: string) => LlmConfig;
 }
 
 /** Handle WriteOutcome error codes → HTTP response. Returns Response if handled, null otherwise. */
@@ -50,7 +54,7 @@ function maybeWriteError(outcome: unknown): Response | null {
 
 export function createWikiRoutes(deps: WikiRouteDeps): Hono {
   const app = new Hono();
-  const { wikiService, wikiMgr, publicBaseUrl } = deps;
+  const { wikiService, wikiMgr, publicBaseUrl, resolveLlm } = deps;
 
   // ═══════════════════ Asset Layer ═══════════════════
 
@@ -571,7 +575,8 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
       minScore = body.minScore;
     }
 
-    const response = wikiMgr.search(wikiId, query, limit, { hop, decay, minScore });
+    const embedding = embeddingFromLlmConfig(resolveLlm?.(serviceId));
+    const response = await wikiMgr.search(wikiId, query, limit, { hop, decay, minScore, embedding });
     return c.json(wrapOk(response));
   });
 

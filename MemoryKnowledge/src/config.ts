@@ -42,6 +42,16 @@ export interface LlmConfig {
    * 个别只接受流式请求的兼容上游需置 true。per-instance binding 不覆盖此字段(部署级开关)。
    */
   stream?: boolean;
+  /**
+   * 可选 embedding（OpenAI 兼容 `POST {baseUrl}/embeddings`）。
+   * 三者（baseUrl/model，apiKey 可选）任一缺失即视为未配置，检索静默降级为纯 BM25。
+   * per-instance llm_binding 可覆盖 baseUrl/apiKey/model/dimensions。
+   */
+  embeddingBaseUrl?: string;
+  embeddingApiKey?: string;
+  embeddingModel?: string;
+  embeddingDimensions?: number;
+  embeddingTimeoutMs?: number;
 }
 
 export interface ClickHouseTelemetryConfig {
@@ -101,6 +111,13 @@ function envInt(key: string, fallback: number): number {
   if (val === undefined || val === "") return fallback;
   const n = parseInt(val, 10);
   return Number.isNaN(n) ? fallback : n;
+}
+
+function envOptionalInt(key: string): number | undefined {
+  const val = process.env[key];
+  if (val === undefined || val === "") return undefined;
+  const n = parseInt(val, 10);
+  return Number.isInteger(n) && n > 0 ? n : undefined;
 }
 
 function clamp(n: number, min: number, max: number): number {
@@ -244,6 +261,11 @@ export function loadConfig(): ServiceConfig {
       maxTokens: envInt("LLM_MAX_TOKENS", 32768),
       timeoutMs: envInt("LLM_TIMEOUT_MS", 1200000),
       stream: process.env.LLM_STREAM === "true",
+      embeddingBaseUrl: env("LLM_EMBEDDING_BASE_URL", ""),
+      embeddingApiKey: env("LLM_EMBEDDING_API_KEY", ""),
+      embeddingModel: env("LLM_EMBEDDING_MODEL", ""),
+      embeddingDimensions: envOptionalInt("LLM_EMBEDDING_DIMENSIONS"),
+      embeddingTimeoutMs: envOptionalInt("LLM_EMBEDDING_TIMEOUT_MS"),
     },
   };
 }

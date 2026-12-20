@@ -30,6 +30,11 @@ export interface LlmBindingRow {
   proxy_base_url: string | null;
   api_key: string | null;
   base_url: string | null;
+  /** Optional per-instance embedding endpoint (OpenAI-compatible /embeddings). */
+  embedding_base_url: string | null;
+  embedding_api_key: string | null;
+  embedding_model: string | null;
+  embedding_dimensions: number | null;
   enabled: boolean;
   updated_at: string;
 }
@@ -42,6 +47,11 @@ export interface LlmBindingInput {
   proxy_base_url?: string | null;
   api_key?: string | null;
   base_url?: string | null;
+  /** `undefined` = keep existing; `null` = clear; string = set. */
+  embedding_base_url?: string | null;
+  embedding_api_key?: string | null;
+  embedding_model?: string | null;
+  embedding_dimensions?: number | null;
   enabled?: boolean;
 }
 
@@ -50,6 +60,8 @@ export interface LlmBindingStatus {
   bound: boolean;
   mode: LlmBindingMode | null;
   enabled: boolean;
+  /** True when this binding supplies an embedding endpoint. */
+  embedding_configured?: boolean;
 }
 
 export interface ILlmBindingStore {
@@ -77,12 +89,33 @@ export function createLlmBindingStore(db: Db): ILlmBindingStore {
       const existing = this.get(serviceId);
       // api_key: undefined → 保留原值（仅 upsert 已存在记录时）；null → 清空；string → 更新
       const apiKey = input.api_key !== undefined ? input.api_key : (existing?.api_key ?? null);
+      // Embedding api_key follows the same undefined=keep / null=clear semantics.
+      const embeddingBaseUrl =
+        input.embedding_base_url !== undefined
+          ? input.embedding_base_url
+          : (existing?.embedding_base_url ?? null);
+      const embeddingApiKey =
+        input.embedding_api_key !== undefined
+          ? input.embedding_api_key
+          : (existing?.embedding_api_key ?? null);
+      const embeddingModel =
+        input.embedding_model !== undefined
+          ? input.embedding_model
+          : (existing?.embedding_model ?? null);
+      const embeddingDimensions =
+        input.embedding_dimensions !== undefined
+          ? input.embedding_dimensions
+          : (existing?.embedding_dimensions ?? null);
       const values = {
         serviceId,
         mode: input.mode,
         proxyBaseUrl: input.proxy_base_url ?? null,
         apiKey,
         baseUrl: input.base_url ?? null,
+        embeddingBaseUrl,
+        embeddingApiKey,
+        embeddingModel,
+        embeddingDimensions,
         enabled: input.enabled === false ? 0 : 1,
         updatedAt: now,
       };
@@ -95,6 +128,10 @@ export function createLlmBindingStore(db: Db): ILlmBindingStore {
             proxyBaseUrl: values.proxyBaseUrl,
             apiKey: values.apiKey,
             baseUrl: values.baseUrl,
+            embeddingBaseUrl: values.embeddingBaseUrl,
+            embeddingApiKey: values.embeddingApiKey,
+            embeddingModel: values.embeddingModel,
+            embeddingDimensions: values.embeddingDimensions,
             enabled: values.enabled,
             updatedAt: values.updatedAt,
           },
@@ -106,7 +143,12 @@ export function createLlmBindingStore(db: Db): ILlmBindingStore {
     status(serviceId: string): LlmBindingStatus {
       const row = this.get(serviceId);
       if (!row) return { bound: false, mode: null, enabled: false };
-      return { bound: true, mode: row.mode, enabled: row.enabled };
+      return {
+        bound: true,
+        mode: row.mode,
+        enabled: row.enabled,
+        embedding_configured: !!(row.embedding_base_url && row.embedding_model),
+      };
     },
   };
 }
@@ -118,6 +160,10 @@ function toRow(r: typeof llmBinding.$inferSelect): LlmBindingRow {
     proxy_base_url: r.proxyBaseUrl ?? null,
     api_key: r.apiKey ?? null,
     base_url: r.baseUrl ?? null,
+    embedding_base_url: r.embeddingBaseUrl ?? null,
+    embedding_api_key: r.embeddingApiKey ?? null,
+    embedding_model: r.embeddingModel ?? null,
+    embedding_dimensions: r.embeddingDimensions ?? null,
     enabled: r.enabled !== 0,
     updated_at: r.updatedAt,
   };
@@ -148,6 +194,18 @@ export function resolveLlmConfig(
   binding: LlmBindingRow | null,
   fallback: LlmConfig,
 ): LlmConfig {
+  // Embedding is deployment-level by default; a usable binding may override
+  // each field independently. It never inherits the chat endpoint implicitly.
+  const embedding = (b: LlmBindingRow | null): Pick<
+    LlmConfig,
+    "embeddingBaseUrl" | "embeddingApiKey" | "embeddingModel" | "embeddingDimensions"
+  > => ({
+    embeddingBaseUrl: b?.embedding_base_url ?? fallback.embeddingBaseUrl,
+    embeddingApiKey: b?.embedding_api_key ?? fallback.embeddingApiKey,
+    embeddingModel: b?.embedding_model ?? fallback.embeddingModel,
+    embeddingDimensions: b?.embedding_dimensions ?? fallback.embeddingDimensions,
+  });
+
   // Global default when no per-instance binding is usable.
   const globalDefault = (): LlmConfig =>
     fallback.mode === "custom"
@@ -168,6 +226,7 @@ export function resolveLlmConfig(
       maxTokens: fallback.maxTokens,
       timeoutMs: fallback.timeoutMs,
       stream: fallback.stream,
+      ...embedding(binding),
     };
   }
 
@@ -183,5 +242,6 @@ export function resolveLlmConfig(
     maxTokens: fallback.maxTokens,
     timeoutMs: fallback.timeoutMs,
     stream: fallback.stream,
+    ...embedding(binding),
   };
 }

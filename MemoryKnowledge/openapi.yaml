@@ -408,7 +408,14 @@ paths:
   /wiki/search:
     post:
       tags: [LLM-Wiki]
-      summary: Search wiki pages (BM25 full-text)
+      summary: Search wiki pages (BM25 + optional vector RRF, with source evidence)
+      description: |
+        Hybrid retrieval: BM25 over wiki pages, optionally fused with vector
+        recall over source chunks via Reciprocal Rank Fusion (k=60). Results
+        carry `evidence` (original source file + 1-based line range + quote).
+        With `hop > 0`, Personalized PageRank (damping 0.85) expands the
+        typed/wiki graph after fusion; `decay`/`minScore` keep their previous
+        meaning. When embedding is not configured, retrieval is pure BM25.
       operationId: searchWiki
       requestBody:
         required: true
@@ -419,6 +426,15 @@ paths:
       responses:
         '200':
           description: Success
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponseEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/WikiSearchResponse'
         '400':
           description: Missing query
         '404':
@@ -1002,6 +1018,82 @@ components:
         limit:
           type: integer
           default: 20
+        hop:
+          type: integer
+          minimum: 0
+          maximum: 5
+          description: Graph expansion depth. 0 = hybrid/pure-BM25; >0 = PPR expansion.
+        decay:
+          type: number
+          minimum: 0
+          maximum: 1
+          default: 0.5
+          description: Per-hop score decay (kept compatible with the BFS era).
+        minScore:
+          type: number
+          minimum: 0
+          default: 0.1
+          description: Minimum final score.
+
+    WikiSearchEvidence:
+      type: object
+      required: [file, start_line, end_line, quote]
+      properties:
+        file:
+          type: string
+          description: Source filename relative to raw/sources/.
+        start_line:
+          type: integer
+          description: 1-based inclusive.
+        end_line:
+          type: integer
+          description: 1-based inclusive.
+        quote:
+          type: string
+          description: Query-centred snippet from the matched source chunk.
+        chunk_index:
+          type: integer
+
+    WikiSearchResult:
+      type: object
+      properties:
+        path:
+          type: string
+        title:
+          type: string
+        snippet:
+          type: string
+          description: Query-centred source fragment; falls back to page summary.
+        score:
+          type: number
+        type:
+          type: string
+        hop:
+          type: integer
+        via:
+          type: string
+        evidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/WikiSearchEvidence'
+        related:
+          type: array
+          items:
+            type: object
+
+    WikiSearchResponse:
+      type: object
+      properties:
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/WikiSearchResult'
+        links:
+          type: array
+          items:
+            type: object
+        count:
+          type: integer
 
     # ── Code-Graph Schemas ──
 

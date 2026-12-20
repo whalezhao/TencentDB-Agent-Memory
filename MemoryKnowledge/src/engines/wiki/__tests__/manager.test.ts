@@ -1,9 +1,13 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
-import { createWikiSourceManager } from "../manager.js";
+import { afterEach, describe, expect, it } from "vitest";
+import { buildEntityEdges, createWikiSourceManager } from "../manager.js";
 import { buildPage } from "../ingest-v2/frontmatter.js";
+import { evictWikiDb, sha256Bytes, withWriteDb } from "../index-db.js";
+import type { WikiPage } from "../types.js";
+import type { ChunkExtraction } from "../ingest-v2/index.js";
 
 describe("createWikiSourceManager", () => {
   it("fills Louvain communities and graph stats", () => {
@@ -34,6 +38,235 @@ describe("createWikiSourceManager", () => {
       expect(community("concepts/a")).toBe(community("concepts/b"));
     } finally {
       mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns source evidence (file + 1-based lines + quote) after reindex", async () => {
+    const root = mkdtempSync(join(tmpdir(), "wiki-evidence-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "wiki-data-"));
+    const concepts = join(root, "wiki", "concepts");
+    const sources = join(root, "raw", "sources");
+    mkdirSync(concepts, { recursive: true });
+    mkdirSync(sources, { recursive: true });
+    writeFileSync(
+      join(sources, "cache.md"),
+      ["## Cache", "", "A cache stores hot data.", "", "## Eviction", "", "LRU evicts the least recently used entries."].join("\n"),
+    );
+    writeFileSync(
+      join(concepts, "cache.md"),
+      buildPage(
+        { type: "concept", title: "Cache", sources: ["cache.md"] },
+        "Cache overview. LRU eviction keeps the working set bounded.",
+      ),
+    );
+
+    const mgr = createWikiSourceManager(dataDir);
+    try {
+      mgr.register({ name: "w", path: root });
+      await mgr.reindex("w");
+      const res = await mgr.search("w", "LRU eviction");
+
+      expect(res.count).toBe(1);
+      expect(res.results[0].title).toBe("Cache");
+      expect(res.results[0].snippet).toContain("LRU");
+      expect(res.results[0].evidence?.[0]).toMatchObject({
+        file: "cache.md",
+        start_line: 1,
+        end_line: 7,
+      });
+      expect(res.results[0].evidence?.[0].quote).toContain("LRU");
+    } finally {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips unchanged sources and does not rewrite the index", async () => {
+    const root = mkdtempSync(join(tmpdir(), "wiki-incremental-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "wiki-data-"));
+    const concepts = join(root, "wiki", "concepts");
+    const sources = join(root, "raw", "sources");
+    mkdirSync(concepts, { recursive: true });
+    mkdirSync(sources, { recursive: true });
+    const sourceText = "## Cache\n\nA cache stores hot data.";
+    writeFileSync(join(sources, "cache.md"), sourceText);
+    writeFileSync(
+      join(concepts, "cache.md"),
+      buildPage({ type: "concept", title: "Cache", sources: ["cache.md"] }, "Cache overview."),
+    );
+
+    const mgr = createWikiSourceManager(dataDir);
+    try {
+      // init creates the structural pages (index/schema/purpose) so ingest's
+      // index.md rebuild does not change the page set and hide the fast path.
+      mgr.init({ name: "w", path: root });
+      const bytes = Buffer.from(sourceText);
+      withWriteDb(root, (db) => {
+        db.prepare(
+          `INSERT OR REPLACE INTO source(filename, sha256, size, status, created_at, updated_at)
+           VALUES ('cache.md', ?, ?, 'ingested', ?, ?)`,
+        ).run(sha256Bytes(bytes), bytes.length, new Date().toISOString(), new Date().toISOString());
+        db.prepare("UPDATE page_meta SET title = 'SENTINEL' WHERE page_id = 'concepts/cache'").run();
+      });
+      evictWikiDb("w");
+
+      // All sources are unchanged and already ingested → no LLM call, no rewrite.
+      await mgr.ingest("w", {});
+      const cacheNode = mgr.graph("w").nodes.find((n) => n.id === "concepts/cache");
+      expect(cacheNode?.label).toBe("SENTINEL");
+      expect(mgr.get("w")?.status).toBe("ready");
+    } finally {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("verifies the index on startup instead of rewriting it", () => {
+    const root = mkdtempSync(join(tmpdir(), "wiki-startup-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "wiki-data-"));
+    const concepts = join(root, "wiki", "concepts");
+    mkdirSync(concepts, { recursive: true });
+    writeFileSync(join(concepts, "a.md"), buildPage({ type: "concept", title: "Alpha" }, "Alpha."));
+
+    const mgr1 = createWikiSourceManager(dataDir);
+    try {
+      mgr1.register({ name: "w", path: root });
+      // Tag the persisted read model. A startup rebuild would overwrite it.
+      withWriteDb(root, (db) => {
+        db.prepare("UPDATE page_meta SET title = 'SENTINEL' WHERE page_id = 'concepts/a'").run();
+      });
+      evictWikiDb("w");
+
+      const mgr2 = createWikiSourceManager(dataDir);
+      try {
+        const nodes = mgr2.graph("w").nodes;
+        expect(nodes.map((n) => n.label)).toEqual(["SENTINEL"]);
+      } finally {
+        mgr2.remove("w");
+      }
+    } finally {
+      evictWikiDb("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("buildEntityEdges", () => {
+  const page = (id: string, title: string): WikiPage => ({
+    id,
+    title,
+    type: "concept",
+    path: `/tmp/${id}.md`,
+    relPath: `wiki/${id}.md`,
+    content: "",
+    sources: [],
+    links: [],
+  });
+
+  it("merges aliases to page ids and keeps labels/source attribution", () => {
+    const extractions: ChunkExtraction[] = [
+      {
+        sourceFile: "redis.md",
+        chunkIndex: 0,
+        sourceChunk: "redis.md#0",
+        entities: [
+          { name: "Redis", aliases: ["Redis Cache"] },
+          { name: "Cache", aliases: [] },
+        ],
+        relations: [{ source: "Redis Cache", target: "Cache", label: "uses", kind: "uses" }],
+      },
+    ];
+    const edges = buildEntityEdges(
+      [page("concepts/redis", "Redis"), page("concepts/cache", "Cache")],
+      extractions,
+    );
+    expect(edges).toEqual([
+      {
+        source_id: "concepts/redis",
+        target_id: "concepts/cache",
+        label: "uses",
+        kind: "uses",
+        source_file: "redis.md",
+        source_chunk: "redis.md#0",
+        weight: 1,
+      },
+    ]);
+  });
+
+  it("drops relations whose endpoints have no page", () => {
+    const extractions: ChunkExtraction[] = [
+      {
+        sourceFile: "x.md",
+        chunkIndex: 0,
+        sourceChunk: "x.md#0",
+        entities: [],
+        relations: [{ source: "Ghost", target: "Cache", label: "uses", kind: "uses" }],
+      },
+    ];
+    expect(buildEntityEdges([page("concepts/cache", "Cache")], extractions)).toEqual([]);
+  });
+});
+
+describe("hybrid search with an embedding endpoint", () => {
+  it("recalls a synonym query that pure BM25 misses", async () => {
+    const root = mkdtempSync(join(tmpdir(), "wiki-hybrid-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "wiki-data-"));
+    const concepts = join(root, "wiki", "concepts");
+    const sources = join(root, "raw", "sources");
+    mkdirSync(concepts, { recursive: true });
+    mkdirSync(sources, { recursive: true });
+    writeFileSync(join(sources, "latency.md"), "## Latency\n\nLatency is the delay before a response.");
+    writeFileSync(join(sources, "cache.md"), "## Cache\n\nA cache stores hot data.");
+    writeFileSync(
+      join(concepts, "latency.md"),
+      buildPage({ type: "concept", title: "Latency", sources: ["latency.md"] }, "Latency overview."),
+    );
+    writeFileSync(
+      join(concepts, "cache.md"),
+      buildPage({ type: "concept", title: "Cache", sources: ["cache.md"] }, "Cache overview."),
+    );
+
+    // Deterministic mock embedding: Chinese synonym and English term share a vector.
+    const server: Server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const json = JSON.parse(body || "{}") as { input?: string | string[] };
+        const inputs = Array.isArray(json.input) ? json.input : [json.input ?? ""];
+        const embedding = (text: string): number[] => {
+          const t = text.toLowerCase();
+          if (t.includes("延迟") || t.includes("latency") || t.includes("delay")) return [1, 0, 0];
+          if (t.includes("缓存") || t.includes("cache")) return [0, 1, 0];
+          return [0, 0, 1];
+        };
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ data: inputs.map((t, index) => ({ index, embedding: embedding(t) })) }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const embedding = { baseUrl: `http://127.0.0.1:${port}/v1`, model: "mock-embedding" };
+
+    const mgr = createWikiSourceManager(dataDir);
+    try {
+      mgr.register({ name: "w", path: root });
+      await mgr.reindex("w", embedding);
+
+      const bm25 = await mgr.search("w", "延迟", 5, { embedding: null });
+      expect(bm25.count).toBe(0);
+
+      const hybrid = await mgr.search("w", "延迟", 5, { embedding });
+      expect(hybrid.count).toBeGreaterThan(0);
+      expect(hybrid.results[0].title).toBe("Latency");
+      expect(hybrid.results[0].evidence?.[0].file).toBe("latency.md");
+    } finally {
+      mgr.remove("w");
+      await new Promise<void>((resolve) => server.close(() => resolve()));
       rmSync(root, { recursive: true, force: true });
       rmSync(dataDir, { recursive: true, force: true });
     }

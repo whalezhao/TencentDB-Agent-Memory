@@ -81,6 +81,7 @@ export function createApp() {
     wikiService: knowledgeModule.wikiService,
     wikiMgr: knowledgeModule.wikiMgr,
     publicBaseUrl: config.publicBaseUrl,
+    resolveLlm: knowledgeModule.resolveLlm,
   }));
   api.route("/code-graph", createCodeGraphRoutes({
     cgService: knowledgeModule.cgService,
@@ -94,6 +95,7 @@ export function createApp() {
     wikiMgr: knowledgeModule.wikiMgr,
     cgService: knowledgeModule.cgService,
     instancePool: knowledgeModule.instancePool,
+    resolveLlm: knowledgeModule.resolveLlm,
   }));
 
   // internal/* — control-plane endpoints (TMC / operator). Per-instance LLM routing.

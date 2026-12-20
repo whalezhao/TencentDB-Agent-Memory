@@ -16,6 +16,8 @@ import { Hono } from "hono";
 import type { WikiService, CodeGraphService } from "../store/index.js";
 import type { CodeGraphInstancePool } from "../module.js";
 import type { WikiSourceManager } from "../engines/wiki/index.js";
+import { embeddingFromLlmConfig } from "../engines/wiki/embedding.js";
+import type { LlmConfig } from "../config.js";
 import { executeTool as executeCodeTool } from "../engines/code/index.js";
 import { wrapOk, wrapError, isValidIdSegment } from "../api-helpers.js";
 import { isWikiId, isCodeGraphId } from "../store/ids.js";
@@ -25,6 +27,8 @@ export interface ToolsRouteDeps {
   wikiMgr: WikiSourceManager;
   cgService: CodeGraphService;
   instancePool: CodeGraphInstancePool;
+  /** Effective LLM/embedding config per service_id (optional for tests/back-compat). */
+  resolveLlm?: (serviceId: string) => LlmConfig;
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -54,7 +58,8 @@ const WIKI_TOOLS: HttpToolDef[] = [
   },
   {
     name: "search",
-    description: "BM25 全文搜索 wiki 页面内容。用关键词查找相关文档。",
+    description:
+      "搜索 wiki 页面（BM25 + 可选向量混合召回，RRF 融合）。返回命中页面的源文件、1-based 行号区间与原文片段（evidence），并支持 [[wikilink]] 多跳/PPR 扩展。",
     params: {
       query: { type: "string", required: true, description: "搜索关键词" },
       limit: { type: "integer", required: false, default: 20, description: "返回结果数上限" },
@@ -187,7 +192,7 @@ const CODE_GRAPH_TOOL_NAMES = new Set(CODE_GRAPH_TOOLS.map((t) => t.name));
 
 export function createToolsRoutes(deps: ToolsRouteDeps): Hono {
   const app = new Hono();
-  const { wikiService, wikiMgr, cgService, instancePool } = deps;
+  const { wikiService, wikiMgr, cgService, instancePool, resolveLlm } = deps;
 
   // ── POST /tools/list ──
 
@@ -274,7 +279,7 @@ export function createToolsRoutes(deps: ToolsRouteDeps): Hono {
       const row = wikiService.getById(serviceId, knowledgeId);
       if (!row) return c.json(wrapError(404, "wiki not found"), 404);
 
-      return executeWikiTool(serviceId, toolName, row, toolParams, wikiService, wikiMgr);
+      return executeWikiTool(serviceId, toolName, row, toolParams, wikiService, wikiMgr, resolveLlm);
     }
 
     if (isCodeGraphId(knowledgeId)) {
@@ -306,6 +311,7 @@ async function executeWikiTool(
   params: Record<string, unknown>,
   wikiService: WikiService,
   wikiMgr: WikiSourceManager,
+  resolveLlm?: (serviceId: string) => LlmConfig,
 ): Promise<Response> {
   const { wiki_id, team_id } = row;
 
@@ -324,7 +330,8 @@ async function executeWikiTool(
         return Response.json(wrapOk({ results: [], links: [], count: 0 }));
       }
       const limit = typeof params.limit === "number" ? params.limit : 20;
-      const response = wikiMgr.search(wiki_id, query, limit);
+      const embedding = embeddingFromLlmConfig(resolveLlm?.(serviceId));
+      const response = await wikiMgr.search(wiki_id, query, limit, { embedding });
       return Response.json(wrapOk(response));
     }
     case "list_pages": {

@@ -150,7 +150,7 @@ export const MCP_TOOLS: McpToolDef[] = [
 
   {
     name: "wiki_search",
-    description: "Search wiki pages by keyword (BM25 full-text search). Optional graph multi-hop expansion (PRD: hop, decay, minScore) walks [[wikilink]] edges from BM25 seeds to surface graph-related pages whose body doesn't match the query directly. Each result also carries `related` (neighbour pages) and the response includes `links` (edges between results) for relationship visualisation.",
+    description: "Search wiki pages with hybrid retrieval: BM25 full-text + optional vector recall over source chunks, fused with Reciprocal Rank Fusion (k=60). Each result returns `snippet` (query-centred source fragment) and `evidence` — an array of {file, start_line, end_line, quote} pointing at the original source lines. Optional graph expansion (`hop`, `decay`, `minScore`) runs Personalized PageRank over typed entity edges + [[wikilink]] edges after fusion. Each result also carries `related` (neighbour pages) and the response includes `links` (edges between results) for relationship visualisation. When embedding is not configured, retrieval is pure BM25 and behaves as before (evidence still comes from lexical chunk matching).",
     inputSchema: {
       type: "object",
       properties: {
