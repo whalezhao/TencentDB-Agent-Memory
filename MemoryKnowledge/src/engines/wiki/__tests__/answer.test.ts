@@ -144,6 +144,56 @@ describe("answer citations", () => {
     expect(res.cited_indices).toEqual([1]);
   });
 
+  it("splits ASCII sentences and drops fabricated citations after a grounded sentence", async () => {
+    const res = await generateAnswer({
+      question: "eviction policy?",
+      results: [
+        result({
+          evidence: [
+            { file: "cache.md", start_line: 1, end_line: 3, quote: "Cache stores hot data with LRU eviction." },
+            { file: "other.md", start_line: 1, end_line: 1, quote: "Metrics use Prometheus counters." },
+          ],
+        }),
+      ],
+      client: { chat: async () => "Cache stores hot data with LRU eviction [1]. Fabricated claim [2]." },
+    });
+    expect(res.insufficient_evidence).toBe(false);
+    expect(res.answer).toContain("[1]");
+    expect(res.answer).not.toContain("[2]");
+    expect(res.cited_indices).toEqual([1]);
+  });
+
+  it("does not let a question-echoing sentence use question words as grounding", async () => {
+    const res = await generateAnswer({
+      question: "what is the caching policy?",
+      results: [
+        result({
+          evidence: [{ file: "cache.md", start_line: 1, end_line: 1, quote: "caching policy is LRU eviction" }],
+        }),
+      ],
+      client: { chat: async () => "what is the caching policy [1]." },
+    });
+    expect(res.insufficient_evidence).toBe(true);
+    expect(res.answer).toBe("");
+    expect(res.cited_indices).toEqual([]);
+  });
+
+  it("does not split decimal numbers while splitting ASCII sentences", async () => {
+    const res = await generateAnswer({
+      question: "cache size?",
+      results: [
+        result({
+          evidence: [{ file: "cache.md", start_line: 1, end_line: 1, quote: "Cache default ratio is 3.14 megabytes." }],
+        }),
+      ],
+      client: { chat: async () => "Cache ratio is 3.14 megabytes [1]. Ignore this [2]." },
+    });
+    expect(res.insufficient_evidence).toBe(false);
+    expect(res.answer).toContain("3.14");
+    expect(res.answer).not.toContain("[2]");
+    expect(res.cited_indices).toEqual([1]);
+  });
+
   it("does not treat an answer containing INSUFFICIENT_EVIDENCE as a substring as insufficient", async () => {
     const res = await generateAnswer({
       question: "标记说明？",

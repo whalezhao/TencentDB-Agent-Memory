@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -222,6 +222,29 @@ describe("rerank sidecar store", () => {
       // File is private and left without temp files.
       expect(statSync(path).mode & 0o777).toBe(0o600);
       expect(readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    } finally {
+      raw.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not write the sidecar when the DB upsert fails", () => {
+    const dir = mkdtempSync(join(tmpdir(), "llm-sidecar-dbfail-"));
+    const path = join(dir, "llm-bindings.json");
+    const { store, raw } = setup(path);
+    try {
+      raw.exec(
+        "CREATE TRIGGER fail_llm_binding BEFORE INSERT ON llm_binding BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+      );
+      expect(() =>
+        store.upsert("svc-1", {
+          mode: "byo",
+          rerank_base_url: "https://a/v1",
+          rerank_api_key: "key-a",
+          rerank_model: "m",
+        }),
+      ).toThrow(/boom/);
+      expect(existsSync(path)).toBe(false);
     } finally {
       raw.close();
       rmSync(dir, { recursive: true, force: true });

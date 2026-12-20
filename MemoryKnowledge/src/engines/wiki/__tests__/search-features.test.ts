@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createWikiSourceManager } from "../manager.js";
 import { buildPage } from "../ingest-v2/frontmatter.js";
-import { getReadDb, readEntityEdges } from "../index-db.js";
+import { getReadDb, readEntityEdges, withWriteDb, writeChunkVectors } from "../index-db.js";
 import type { LlmConfig } from "../../../config.js";
 
 function setup() {
@@ -92,7 +92,6 @@ describe("search feature integration", () => {
     expect(baseline.results.length).toBeGreaterThan(1);
     const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
       const body = JSON.parse(String(init.body)) as { documents: string[] };
-      const n = body.documents.length;
       const results = body.documents.map((_, index) => ({ index, relevance_score: index })).reverse();
       return new Response(JSON.stringify({ results }), { status: 200, headers: { "content-type": "application/json" } });
     });
@@ -167,6 +166,118 @@ describe("search feature integration", () => {
     expect(beta).toBeDefined();
     expect(beta!.hop).toBe(2);
     expect(beta!.score).toBeGreaterThan(0);
+  });
+
+  it("force backfill never prunes source_chunk, page_chunk_link or chunk_vec", async () => {
+    const { root, dataDir, mgr } = setup();
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    await mgr.reindex("w");
+    withWriteDb(root, (db) => {
+      writeChunkVectors(db, [{ source_file: "spec.md", chunk_index: 0, dim: 1, vec: Buffer.alloc(4) }]);
+    });
+    const counts = () => {
+      const db = getReadDb("w", root);
+      const n = (table: string) =>
+        (db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+      return { chunks: n("source_chunk"), links: n("page_chunk_link"), vectors: n("chunk_vec") };
+    };
+    const before = counts();
+    expect(before.chunks).toBeGreaterThan(0);
+    expect(before.links).toBeGreaterThan(0);
+    expect(before.vectors).toBeGreaterThan(0);
+
+    const chat = vi.fn(async () =>
+      '```json\n{"entities":[{"name":"SharedWidget","type":"component"}],"relations":[]}\n```',
+    );
+    await mgr.backfillEntityGraph("w", llm, { llm: { chat } as never, force: true });
+    expect(counts()).toEqual(before);
+    expect(
+      readEntityEdges(getReadDb("w", root)).some((e) => e.target_id.startsWith("entity:")),
+    ).toBe(true);
+  });
+
+  it("keeps synthetic entity edges after modifying a source and re-ingesting", async () => {
+    const { root, dataDir, mgr } = setup();
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    await mgr.reindex("w");
+    const analysis =
+      '```json\n{"entities":[{"name":"SharedWidget","type":"component","aliases":["SW"]}],"relations":[{"source":"Alpha","target":"SharedWidget","label":"uses","kind":"uses"}]}\n```';
+    await mgr.backfillEntityGraph("w", llm, {
+      llm: { chat: vi.fn(async () => analysis) } as never,
+    });
+
+    writeFileSync(join(root, "raw", "sources", "spec.md"), `${analysis}\nUpdated source text.\n`);
+    const fakeLlm = {
+      chat: vi.fn(async (params: { label?: string }) => {
+        if (params.label?.startsWith("analysis:")) {
+          return '```json\n{"entities":[{"name":"SharedWidget","type":"component","aliases":["SW"]}],"relations":[{"source":"Alpha","target":"SharedWidget","label":"uses","kind":"uses"}]}\n```';
+        }
+        if (params.label?.startsWith("generate:")) {
+          return [
+            '<<<FILE path="wiki/concepts/delta.md">>>',
+            "---",
+            "type: concept",
+            "title: Delta",
+            "sources: [spec.md]",
+            "---",
+            "",
+            "Delta also uses SharedWidget.",
+            "<<<END>>>",
+          ].join("\n");
+        }
+        return "";
+      }),
+    } as never;
+
+    await mgr.ingest("w", llm, { llm: fakeLlm, embedding: null });
+    const edges = readEntityEdges(getReadDb("w", root));
+    expect(edges.some((e) => e.target_id.startsWith("entity:"))).toBe(true);
+
+    const res = await mgr.search("w", "Alpha", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding: null,
+      graphMode: "entity-ppr",
+    });
+    expect(res.results.find((r) => r.path === "wiki/concepts/beta.md")).toBeDefined();
+  });
+
+  it("shares an operation lock between ingest and backfill and clamps backfill timeout", async () => {
+    const { root, dataDir, mgr } = setup();
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    await mgr.reindex("w");
+    let releaseChat!: (v: string) => void;
+    const pending = new Promise<string>((resolve) => {
+      releaseChat = resolve;
+    });
+    const backfillPromise = mgr.backfillEntityGraph("w", llm, {
+      llm: { chat: vi.fn(() => pending) } as never,
+      timeoutMs: 9_999_999,
+    });
+    await vi.waitFor(() => expect(mgr.isOperationBusy("w")).toBe(true));
+    const busy = await mgr.ingest("w", llm, { llm: { chat: vi.fn(async () => "") } as never }).catch((e) => e);
+    expect(busy?.name).toBe("WikiOperationBusyError");
+    const secondBackfill = await mgr
+      .backfillEntityGraph("w", llm, { llm: { chat: vi.fn(async () => "") } as never })
+      .catch((e) => e);
+    expect(secondBackfill?.name).toBe("WikiOperationBusyError");
+    releaseChat('```json\n{"entities":[],"relations":[]}\n```');
+    await backfillPromise;
+    expect(mgr.isOperationBusy("w")).toBe(false);
   });
 });
 

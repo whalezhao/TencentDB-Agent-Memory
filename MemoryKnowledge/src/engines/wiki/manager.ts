@@ -56,6 +56,7 @@ import {
   readAllChunkVectors,
   readEntityEdges,
   pruneIndexArtifacts,
+  pruneEntityEdges,
   writeSourceChunks,
   writePageChunkLinks,
   writeChunkVectors,
@@ -276,7 +277,21 @@ export interface WikiSourceManager {
     llmConfig: any,
     opts?: { force?: boolean; llm?: LlmClient; onProgress?: ProgressFn; timeoutMs?: number },
   ): Promise<BackfillEntityResult>;
+  /** True when an ingest or entity backfill is running for this wiki. */
+  isOperationBusy(name: string): boolean;
 }
+
+export class WikiOperationBusyError extends Error {
+  constructor(
+    public readonly operation: "ingest" | "backfill",
+    public readonly activeOperation?: "ingest" | "backfill",
+  ) {
+    super(`wiki ${operation} busy: ${activeOperation ?? "operation"} already in progress`);
+    this.name = "WikiOperationBusyError";
+  }
+}
+
+export const MAX_BACKFILL_TIMEOUT_MS = 600_000;
 
 export interface BackfillEntityResult {
   totalSources: number;
@@ -1422,6 +1437,18 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
   });
   /** Repeated-query embedding cache (keyed by endpoint/model + query). */
   const queryEmbeddingCache = new LRUCache<string, Float32Array>({ max: 256 });
+  /** Shared per-wiki operation lock (ingest vs entity backfill). */
+  const activeOperations = new Map<string, "ingest" | "backfill">();
+
+  function acquireOperation(name: string, operation: "ingest" | "backfill"): void {
+    const active = activeOperations.get(name);
+    if (active) throw new WikiOperationBusyError(operation, active);
+    activeOperations.set(name, operation);
+  }
+
+  function releaseOperation(name: string, operation: "ingest" | "backfill"): void {
+    if (activeOperations.get(name) === operation) activeOperations.delete(name);
+  }
 
   function getReadModel(name: string, db: DatabaseType.Database) {
     const cached = readModelCache.get(name);
@@ -2052,7 +2079,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     return register(config);
   }
 
-  async function ingest(name: string, llmConfig: any, opts?: IngestExecOptions): Promise<any[]> {
+  async function ingestInternal(name: string, llmConfig: any, opts?: IngestExecOptions): Promise<any[]> {
     const state = sources.get(name);
     if (!state) throw new Error(`Not found: ${name}`);
     const projectPath = state.path;
@@ -2141,12 +2168,10 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       // previous pages/evidence instead of being invalidated.
       const { chunks, extractions, invalidateSources } = selectIngestArtifacts(outcome);
       const artifacts = await prepareChunkArtifacts(pages, chunks, opts?.embedding);
-      // Ingest keeps baseline page→page typed edges only; synthetic `entity:`
-      // edges are written solely by the explicit backfill-entities path so
-      // default index/search behavior stays byte-compatible with 54a3068.
-      const entityEdges = buildEntityGraphEdges(pages, extractions).filter(
-        (e) => !isEntityNodeId(e.source_id) && !isEntityNodeId(e.target_id),
-      );
+      // Regenerate typed edges (including synthetic `entity:` edges) from this
+      // run's extraction so incremental ingest never loses backfilled synthetic
+      // edges for changed sources. Default search still uses page→page edges.
+      const entityEdges = buildEntityGraphEdges(pages, extractions);
 
       const stats = withWriteDb(projectPath, (db) => {
         const s = writeIndex(db, pages, {
@@ -2226,7 +2251,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
   }
 
 
-  async function backfillEntityGraph(
+  async function backfillEntityGraphInternal(
     name: string,
     llmConfig: any,
     opts?: { force?: boolean; llm?: LlmClient; onProgress?: ProgressFn; timeoutMs?: number },
@@ -2239,8 +2264,9 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const sourceSet = new Set(sourceNames);
     const pages = scanWikiDir(state.path);
     const visiblePageIds = new Set(pages.filter((p) => !HIDDEN_TYPES.has(p.type)).map((p) => p.id));
-    const prune = (db: Parameters<typeof pruneIndexArtifacts>[0], invalidateSources: Set<string>): void => {
-      pruneIndexArtifacts(db, {
+    const prune = (db: Parameters<typeof pruneEntityEdges>[0], invalidateSources: Set<string>): void => {
+      // Entity backfill must never touch source_chunk/page_chunk_link/chunk_vec.
+      pruneEntityEdges(db, {
         pageIds: visiblePageIds,
         sourceFiles: sourceSet,
         invalidateSources,
@@ -2281,6 +2307,10 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       invalidateReadModel(name);
       return result;
     }
+    const clampedTimeoutMs =
+      opts?.timeoutMs === undefined
+        ? undefined
+        : Math.min(MAX_BACKFILL_TIMEOUT_MS, Math.max(1, Math.floor(opts.timeoutMs)));
     const limit = pLimit(Math.max(1, Math.min(4, getIngestConcurrency())));
     const allExtractions: ChunkExtraction[] = [];
     const succeeded: string[] = [];
@@ -2293,7 +2323,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
             const ex = await extractSourceEntities(state.path, abs, llmConfig ?? {}, existingPages, {
               llm: opts?.llm,
               sourceName: src,
-              timeoutMs: opts?.timeoutMs,
+              timeoutMs: clampedTimeoutMs,
             });
             allExtractions.push(...ex);
             succeeded.push(src);
@@ -2400,8 +2430,30 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     return job;
   }
 
+  async function ingest(name: string, llmConfig: any, opts?: IngestExecOptions): Promise<any[]> {
+    acquireOperation(name, "ingest");
+    try {
+      return await ingestInternal(name, llmConfig, opts);
+    } finally {
+      releaseOperation(name, "ingest");
+    }
+  }
+
+  async function backfillEntityGraph(
+    name: string,
+    llmConfig: any,
+    opts?: { force?: boolean; llm?: LlmClient; onProgress?: ProgressFn; timeoutMs?: number },
+  ): Promise<BackfillEntityResult> {
+    acquireOperation(name, "backfill");
+    try {
+      return await backfillEntityGraphInternal(name, llmConfig, opts);
+    } finally {
+      releaseOperation(name, "backfill");
+    }
+  }
+
   return {
-    register, sync, init, ingest,
+    register, sync, init, ingest, isOperationBusy: (name) => activeOperations.has(name),
     reindex: reindexInternal,
     ensureEvidence,
     get: (name) => sources.get(name),

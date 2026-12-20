@@ -55,6 +55,8 @@ function maybeWriteError(outcome: unknown): Response | null {
 
 type RouteGraphMode = "ppr" | "ppr-pure" | "bfs" | "entity-ppr";
 
+const MAX_BACKFILL_TIMEOUT_MS = 600_000;
+
 function parseGraphMode(value: unknown): { mode?: RouteGraphMode; error?: string } {
   if (value === undefined) return {};
   if (value === "ppr" || value === "ppr-pure" || value === "bfs" || value === "entity-ppr") {
@@ -66,8 +68,6 @@ function parseGraphMode(value: unknown): { mode?: RouteGraphMode; error?: string
 export function createWikiRoutes(deps: WikiRouteDeps): Hono {
   const app = new Hono();
   const { wikiService, wikiMgr, publicBaseUrl, resolveLlm } = deps;
-  /** Per-wiki backfill in-flight guard (key = serviceId + wikiId). */
-  const backfillInFlight = new Set<string>();
 
   // ═══════════════════ Asset Layer ═══════════════════
 
@@ -103,6 +103,11 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
     const sources = wikiService.rawLs(serviceId, row.team_id, wikiId);
     if (!sources || sources.length === 0) {
       return c.json(wrapError(400, "wiki has no source files, upload before ingest"), 400);
+    }
+
+    const isBusy = (wikiMgr as { isOperationBusy?: (name: string) => boolean }).isOperationBusy;
+    if (typeof isBusy === "function" && isBusy.call(wikiMgr, wikiId)) {
+      return c.json({ code: 409, message: "busy", data: { status: row.status, step: null } }, 409);
     }
 
     const result = wikiService.ingest(serviceId, row.team_id, wikiId, requesterUserId, { onBusy });
@@ -770,13 +775,8 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
       if (typeof body.timeout_ms !== "number" || !Number.isFinite(body.timeout_ms) || body.timeout_ms <= 0) {
         return c.json(wrapError(400, "timeout_ms must be a positive number"), 400);
       }
-      timeoutMs = body.timeout_ms;
+      timeoutMs = Math.min(MAX_BACKFILL_TIMEOUT_MS, Math.floor(body.timeout_ms));
     }
-    const lockKey = `${serviceId}\u0000${wikiId}`;
-    if (backfillInFlight.has(lockKey)) {
-      return c.json(wrapError(409, "backfill already in progress for this wiki"), 409);
-    }
-    backfillInFlight.add(lockKey);
     const llm = resolveLlm?.(serviceId);
     try {
       const result = await wikiMgr.backfillEntityGraph(wikiId, llm ?? {}, {
@@ -785,9 +785,10 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
       });
       return c.json(wrapOk(result));
     } catch (err) {
+      if ((err as { name?: string } | null)?.name === "WikiOperationBusyError") {
+        return c.json(wrapError(409, "backfill already in progress for this wiki"), 409);
+      }
       return c.json(wrapError(500, String(err)), 500);
-    } finally {
-      backfillInFlight.delete(lockKey);
     }
   });
 

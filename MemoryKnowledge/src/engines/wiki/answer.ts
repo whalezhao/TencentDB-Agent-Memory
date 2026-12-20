@@ -148,14 +148,16 @@ function isSentenceGrounded(
   citations: AnswerCitation[],
   question: string,
 ): boolean {
-  const tokens = relevanceTokens(sentence);
+  // Question words must not count as grounding evidence: an injected sentence
+  // that merely echoes the user's question may not borrow a citation.
+  const questionTokens = new Set(relevanceTokens(question));
+  const tokens = relevanceTokens(sentence).filter((t) => !questionTokens.has(t));
   if (tokens.length === 0) return false;
-  const evidence = indices
-    .map((i) => citations[i - 1]?.quote ?? "")
-    .join("\n")
-    .toLowerCase();
-  const questionLower = question.toLowerCase();
-  return tokens.some((t) => evidence.includes(t) || questionLower.includes(t));
+  // Every cited item must have substantive lexical overlap with this sentence.
+  return indices.every((i) => {
+    const quote = (citations[i - 1]?.quote ?? "").toLowerCase();
+    return quote.length > 0 && tokens.some((t) => quote.includes(t));
+  });
 }
 
 function sanitizeRefs(
@@ -168,7 +170,8 @@ function sanitizeRefs(
   // Validate citations per sentence: out-of-range refs are dropped and a
   // sentence whose citations share no lexical evidence with the cited quotes
   // loses those refs (guards against prompt-injected / fabricated citations).
-  const parts = answer.split(/(?<=[。！？!?\n])/);
+  // Split on CJK/ASCII sentence terminators; keep decimal points (e.g. 3.14) intact.
+  const parts = answer.split(/(?<=[。！？!?\n])|(?<=\.)(?!\d)/);
   const kept: string[] = [];
   for (const part of parts) {
     const refs = [...part.matchAll(/\[(\d+)\]/g)]

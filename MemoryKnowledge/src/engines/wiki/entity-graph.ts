@@ -171,16 +171,20 @@ export function buildEntityGraphEdges(
       const matched = needles.some((n) => hay.lower.includes(n) || hay.slugText.includes(n));
       if (!matched) continue;
       const display = [...names].sort((a, b) => b.length - a.length)[0] ?? entityDisplayNameFromId(eid);
-      // Attribute a page→entity mention to the page's own source, not to the
-      // first chunk that happened to mention the entity elsewhere.
+      // Prefer the page's own source that actually extracted this entity, with
+      // its real chunk id. Never invent `${source}#0`; fall back to the
+      // extraction that first discovered the entity.
       const pageSources = p.sources ?? [];
-      const sourceFile =
-        pageSources.find((sf) => entitySourceChunksByFile.has(sf)) ??
-        pageSources[0] ??
-        info.sourceFile;
-      const sourceChunk =
-        entitySourceChunksByFile.get(sourceFile)?.get(eid) ??
-        (sourceFile === info.sourceFile ? info.sourceChunk : `${sourceFile}#0`);
+      let sourceFile = info.sourceFile;
+      let sourceChunk = info.sourceChunk;
+      for (const sf of pageSources) {
+        const chunk = entitySourceChunksByFile.get(sf)?.get(eid);
+        if (chunk) {
+          sourceFile = sf;
+          sourceChunk = chunk;
+          break;
+        }
+      }
       const pushed = push(
         {
           source_id: p.id,

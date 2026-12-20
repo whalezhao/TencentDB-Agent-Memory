@@ -415,10 +415,11 @@ paths:
         carry `evidence` (original source file + 1-based line range + quote).
         With `hop > 0`, Personalized PageRank (damping 0.85) expands the
         typed/wiki graph after fusion; `decay`/`minScore` keep their previous
-        meaning. When an entity graph (`entity_edge` with synthetic `entity:`
-        nodes) is present, entity-level PPR is used by default (graphMode
-        `entity-ppr`) with BFS as safety floor/fallback; `graphMode` may also
-        force `ppr`, `ppr-pure` or `bfs`. Optional cross-encoder rerank
+        meaning. Default graph expansion is unchanged (`ppr`); entity-level PPR
+        (over `entity_edge` rows including synthetic `entity:` nodes) is used
+        only when `graphMode: "entity-ppr"` is explicitly requested, with BFS
+        as safety floor/fallback. `graphMode` may also force `ppr`,
+        `ppr-pure` or `bfs`. Optional cross-encoder rerank
         (`LLM_RERANK_ENABLED`) and LLM query rewrite (`LLM_REWRITE_ENABLED`)
         are default-off and silently fall back to the existing ordering/query
         on timeout, failure or missing config. When embedding is not
@@ -1162,7 +1163,7 @@ components:
         graphMode:
           type: string
           enum: [entity-ppr, ppr, ppr-pure, bfs]
-          description: Graph expansion mode when hop > 0 (default entity-ppr when an entity graph exists, else ppr).
+          description: Graph expansion mode when hop > 0. Default remains ppr; entity-ppr is opt-in only when explicitly requested.
 
     WikiSearchEvidence:
       type: object

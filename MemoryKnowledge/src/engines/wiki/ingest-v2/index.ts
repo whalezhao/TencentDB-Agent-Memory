@@ -315,7 +315,7 @@ export async function extractSourceEntities(
   const template = loadTemplate(projectPath);
   const chunks = chunkTextWithLines(sourceText, { targetChars: SOURCE_CHAR_BUDGET });
   const extractions: ChunkExtraction[] = [];
-  const timeoutMs = Math.max(1, Math.floor(options.timeoutMs ?? DEFAULT_ENTITY_EXTRACT_TIMEOUT_MS));
+  const timeoutMs = Math.min(600_000, Math.max(1, Math.floor(options.timeoutMs ?? DEFAULT_ENTITY_EXTRACT_TIMEOUT_MS)));
   const deadline = Date.now() + timeoutMs;
   const timeoutError = (): Error => {
     const err = new Error(`entity extraction timed out after ${timeoutMs}ms`);

@@ -151,12 +151,23 @@ describe("POST /v3/wiki/answer", () => {
     expect(backfill).not.toHaveBeenCalled();
   });
 
-  it("serialises concurrent /backfill-entities calls per wiki", async () => {
+  it("maps manager busy errors to 409 and allows retry after release", async () => {
     let resolveFirst!: (v: unknown) => void;
+    let busy = false;
     const first = new Promise((resolve) => {
       resolveFirst = resolve;
     });
-    const backfill = vi.fn(() => first);
+    const backfill = vi.fn(async () => {
+      if (busy) {
+        throw Object.assign(new Error("busy"), { name: "WikiOperationBusyError" });
+      }
+      busy = true;
+      try {
+        return await first;
+      } finally {
+        busy = false;
+      }
+    });
     const app = createWikiRoutes({
       wikiService: { getById: () => ({ status: "ready" }) } as never,
       wikiMgr: { backfillEntityGraph: backfill } as never,
@@ -164,15 +175,36 @@ describe("POST /v3/wiki/answer", () => {
       resolveLlm: () => llm(),
     });
     const r1 = post(app, "/backfill-entities", { wiki_id: "wiki-1" });
+    await vi.waitFor(() => expect(backfill).toHaveBeenCalledTimes(1));
     const r2 = await post(app, "/backfill-entities", { wiki_id: "wiki-1" });
     expect(r2.status).toBe(409);
     resolveFirst({ totalSources: 1 });
     const done = await r1;
     expect(done.status).toBe(200);
-    expect(backfill).toHaveBeenCalledTimes(1);
-    // Lock is released after completion.
     const r3 = await post(app, "/backfill-entities", { wiki_id: "wiki-1" });
     expect(r3.status).toBe(200);
-    expect(backfill).toHaveBeenCalledTimes(2);
+  });
+
+  it("clamps /backfill-entities timeout_ms and maps manager busy errors to 409", async () => {
+    const backfill = vi.fn(async () => ({ totalSources: 0 }));
+    const app = createWikiRoutes({
+      wikiService: { getById: () => ({ status: "ready" }) } as never,
+      wikiMgr: { backfillEntityGraph: backfill } as never,
+      publicBaseUrl: "",
+      resolveLlm: () => llm(),
+    });
+    const clamped = await post(app, "/backfill-entities", { wiki_id: "wiki-1", timeout_ms: 9_999_999 });
+    expect(clamped.status).toBe(200);
+    expect(backfill).toHaveBeenCalledWith("wiki-1", expect.anything(), expect.objectContaining({ timeoutMs: 600_000 }));
+
+    const busyErr = Object.assign(new Error("busy"), { name: "WikiOperationBusyError" });
+    const busyApp = createWikiRoutes({
+      wikiService: { getById: () => ({ status: "ready" }) } as never,
+      wikiMgr: { backfillEntityGraph: vi.fn(async () => { throw busyErr; }) } as never,
+      publicBaseUrl: "",
+      resolveLlm: () => llm(),
+    });
+    const busy = await post(busyApp, "/backfill-entities", { wiki_id: "wiki-1" });
+    expect(busy.status).toBe(409);
   });
 });

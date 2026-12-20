@@ -205,6 +205,7 @@ export function createLlmBindingStore(db: Db, opts?: LlmBindingStoreOptions): IL
         input.rerank_api_key !== undefined ||
         input.rerank_model !== undefined ||
         input.rerank_enabled !== undefined;
+      let pendingSidecar: { all: Record<string, RerankSidecarEntry>; entry: RerankSidecarEntry } | null = null;
       if (hasRerankInput) {
         const all = readSidecar();
         const normStr = (v: string | null | undefined): string | null =>
@@ -234,7 +235,7 @@ export function createLlmBindingStore(db: Db, opts?: LlmBindingStoreOptions): IL
           rerank_enabled: input.rerank_enabled !== undefined ? input.rerank_enabled : scExisting.rerank_enabled,
         };
         all[serviceId] = sc;
-        writeSidecar(all);
+        pendingSidecar = { all, entry: sc };
       }
       db.insert(llmBinding)
         .values(values)
@@ -254,6 +255,9 @@ export function createLlmBindingStore(db: Db, opts?: LlmBindingStoreOptions): IL
           },
         })
         .run();
+      // Write sidecar only after the DB row commits so a DB failure leaves no
+      // orphan sidecar entry.
+      if (pendingSidecar) writeSidecar(pendingSidecar.all);
       return this.get(serviceId)!;
     },
 

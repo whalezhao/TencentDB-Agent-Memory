@@ -72,6 +72,41 @@ describe("entity graph", () => {
     expect(beta[0]).toMatchObject({ source_file: "b.md", source_chunk: "b.md#0" });
   });
 
+  it("picks the page source that extracted the entity and never fabricates a #0 chunk", () => {
+    const paged = [
+      { ...page("concepts/alpha", "Alpha", "Alpha uses SharedWidget."), sources: ["b.md", "a.md"] },
+      { ...page("concepts/gamma", "Gamma", "Gamma mentions SharedWidget."), sources: ["missing.md"] },
+    ];
+    const extractions: ChunkExtraction[] = [
+      {
+        sourceFile: "b.md",
+        chunkIndex: 0,
+        sourceChunk: "b.md#0",
+        entities: [{ name: "OtherThing", type: "component", aliases: [] }],
+        relations: [],
+      },
+      {
+        sourceFile: "a.md",
+        chunkIndex: 2,
+        sourceChunk: "a.md#2",
+        entities: [{ name: "SharedWidget", type: "component", aliases: [] }],
+        relations: [],
+      },
+    ];
+    const edges = buildEntityGraphEdges(paged, extractions);
+    const eid = entityNodeId("SharedWidget");
+    const alpha = edges.find(
+      (e) => e.kind === "mention" && e.source_id === "concepts/alpha" && e.target_id === eid,
+    );
+    expect(alpha).toMatchObject({ source_file: "a.md", source_chunk: "a.md#2" });
+    const gamma = edges.find(
+      (e) => e.kind === "mention" && e.source_id === "concepts/gamma" && e.target_id === eid,
+    );
+    // No page source extracted the entity: attribute to the real discovery chunk.
+    expect(gamma).toMatchObject({ source_file: "a.md", source_chunk: "a.md#2" });
+    expect(edges.some((e) => e.source_chunk.endsWith("#0") && e.source_file === "missing.md")).toBe(false);
+  });
+
   it("projects entity-level PPR mass to pages that share an entity path", () => {
     const g = new Graph({ multi: false, type: "directed" });
     for (const p of pages) g.addNode(p.id, { label: p.title });

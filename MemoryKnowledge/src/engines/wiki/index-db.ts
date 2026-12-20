@@ -575,6 +575,34 @@ export function readAllChunkVectors(db: Database.Database): ChunkVectorRow[] {
   }));
 }
 
+/** Delete entity_edge rows whose source is stale/invalidated or endpoint page is gone. */
+export function pruneEntityEdges(
+  db: Database.Database,
+  opts: { pageIds: Set<string>; sourceFiles: Set<string>; invalidateSources: Set<string> },
+): void {
+  const delEdgeSource = db.prepare("DELETE FROM entity_edge WHERE source_file = ?");
+  const edgeSources = db.prepare("SELECT DISTINCT source_file FROM entity_edge").all() as Array<{
+    source_file: string;
+  }>;
+  for (const { source_file } of edgeSources) {
+    if (source_file && (!opts.sourceFiles.has(source_file) || opts.invalidateSources.has(source_file))) {
+      delEdgeSource.run(source_file);
+    }
+  }
+
+  const edgeEndpoints = db
+    .prepare("SELECT DISTINCT source_id, target_id FROM entity_edge")
+    .all() as Array<{ source_id: string; target_id: string }>;
+  const delEdge = db.prepare("DELETE FROM entity_edge WHERE source_id = ? AND target_id = ?");
+  for (const e of edgeEndpoints) {
+    const sourceOk = opts.pageIds.has(e.source_id) || e.source_id.startsWith("entity:");
+    const targetOk = opts.pageIds.has(e.target_id) || e.target_id.startsWith("entity:");
+    if (!sourceOk || !targetOk) {
+      delEdge.run(e.source_id, e.target_id);
+    }
+  }
+}
+
 /**
  * 增量清理索引衍生数据（在写事务内调用）：
  * - 页已不存在 → 删除该页关联；
@@ -602,34 +630,12 @@ export function pruneIndexArtifacts(
   const delLinkSource = db.prepare("DELETE FROM page_chunk_link WHERE source_file = ?");
   const delChunkSource = db.prepare("DELETE FROM source_chunk WHERE source_file = ?");
   const delVecSource = db.prepare("DELETE FROM chunk_vec WHERE source_file = ?");
-  const delEdgeSource = db.prepare("DELETE FROM entity_edge WHERE source_file = ?");
   for (const sf of staleSources) {
     delLinkSource.run(sf);
     delChunkSource.run(sf);
     delVecSource.run(sf);
-    delEdgeSource.run(sf);
   }
-
-  const edgeSources = db.prepare("SELECT DISTINCT source_file FROM entity_edge").all() as Array<{
-    source_file: string;
-  }>;
-  for (const { source_file } of edgeSources) {
-    if (source_file && (!opts.sourceFiles.has(source_file) || opts.invalidateSources.has(source_file))) {
-      delEdgeSource.run(source_file);
-    }
-  }
-
-  const edgeEndpoints = db
-    .prepare("SELECT DISTINCT source_id, target_id FROM entity_edge")
-    .all() as Array<{ source_id: string; target_id: string }>;
-  const delEdge = db.prepare("DELETE FROM entity_edge WHERE source_id = ? AND target_id = ?");
-  for (const e of edgeEndpoints) {
-    const sourceOk = opts.pageIds.has(e.source_id) || e.source_id.startsWith("entity:");
-    const targetOk = opts.pageIds.has(e.target_id) || e.target_id.startsWith("entity:");
-    if (!sourceOk || !targetOk) {
-      delEdge.run(e.source_id, e.target_id);
-    }
-  }
+  pruneEntityEdges(db, opts);
 }
 
 /** 覆盖写本次重抽取源产生的唯一 source chunk（调用前 prune 已清旧行）。 */
