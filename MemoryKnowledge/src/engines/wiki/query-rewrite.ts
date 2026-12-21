@@ -185,17 +185,23 @@ export async function rewriteQuery(
   try {
     const client = cfg.client ?? (cfg.llm ? createLlmClient(toRawLlmConfig(cfg.llm)) : null);
     if (!client) return [];
-    const raw = await client.chat({
-      system:
-        "你是知识库检索查询改写助手。把用户问题改写成 2-5 条适合全文/向量检索的短查询短语，" +
-        "拆出核心实体、同义说法、英文术语或相关组件名。只输出一个 JSON 字符串数组，不要解释。",
-      prompt: `用户问题：${q}\n请输出 JSON 字符串数组。`,
-      maxOutputTokens: KEYWORDS_MAX_OUTPUT_TOKENS,
-      temperature: 0,
-      abortSignal: AbortSignal.timeout(timeoutMs),
-      label: "wiki-rewrite",
-    });
-    const kws = parseKeywords(raw, maxKeywords).filter((k) => k.toLowerCase() !== q.toLowerCase());
+    const callOnce = async (): Promise<string[]> => {
+      const raw = await client.chat({
+        system:
+          "你是知识库检索查询改写助手。把用户问题改写成 2-5 条适合全文/向量检索的短查询短语，" +
+          "拆出核心实体、同义说法、英文术语或相关组件名。只输出一个 JSON 字符串数组，不要解释。",
+        prompt: `用户问题：${q}\n请输出 JSON 字符串数组。`,
+        maxOutputTokens: KEYWORDS_MAX_OUTPUT_TOKENS,
+        temperature: 0,
+        abortSignal: AbortSignal.timeout(timeoutMs),
+        label: "wiki-rewrite",
+      });
+      return parseKeywords(raw, maxKeywords).filter((k) => k.toLowerCase() !== q.toLowerCase());
+    };
+    // Reasoning models occasionally finish with finish=stop but no visible
+    // keywords; retry once with the same budget before returning empty.
+    let kws = await callOnce();
+    if (kws.length === 0) kws = await callOnce();
     if (kws.length > 0) cache.set(cacheKey, [...kws]);
     return kws;
   } catch {
@@ -271,34 +277,40 @@ export async function expandQuery(
     const client = cfg.client ?? (cfg.llm ? createLlmClient(toRawLlmConfig(cfg.llm)) : null);
     if (!client) return { mode, variants: [] };
     if (mode === "hyde") {
-      const raw = await client.chat({
-        system:
-          "你是知识库检索查询扩展助手。根据用户问题写一段 80-200 字的假设性知识库段落，" +
-          "描述如果知识库中存在答案，相关页面可能包含的概念、实体、配置项和解释。只输出这段文字，不要标题、标记或解释。",
-        prompt: `用户问题：${q}\n请写出假设性检索段落。`,
-        maxOutputTokens,
-        temperature: 0,
-        abortSignal: AbortSignal.timeout(timeoutMs),
-        label: "wiki-rewrite-hyde",
-      });
-      const hyde = parseHydeText(raw);
+      const callOnce = async (): Promise<string> => {
+        const raw = await client.chat({
+          system:
+            "你是知识库检索查询扩展助手。根据用户问题写一段 80-200 字的假设性知识库段落，" +
+            "描述如果知识库中存在答案，相关页面可能包含的概念、实体、配置项和解释。只输出这段文字，不要标题、标记或解释。",
+          prompt: `用户问题：${q}\n请写出假设性检索段落。`,
+          maxOutputTokens,
+          temperature: 0,
+          abortSignal: AbortSignal.timeout(timeoutMs),
+          label: "wiki-rewrite-hyde",
+        });
+        return parseHydeText(raw);
+      };
+      let hyde = await callOnce();
+      if (!hyde) hyde = await callOnce();
       const result: QueryExpansion = hyde ? { mode, hyde, variants: [] } : { mode, variants: [] };
       if (hyde) expansionCache.set(cacheKey, result);
       return result;
     }
-    const raw = await client.chat({
-      system:
-        "你是知识库检索查询改写助手。把用户问题改写为 2-3 条完整、可直接用于全文/向量检索的查询，" +
-        "保留原问题的实体与关键术语，可补充同义说法、英文术语或相关组件名。只输出一个 JSON 字符串数组，不要解释。",
-      prompt: `用户问题：${q}\n请输出 JSON 字符串数组。`,
-      maxOutputTokens,
-      temperature: 0,
-      abortSignal: AbortSignal.timeout(timeoutMs),
-      label: "wiki-rewrite-multiquery",
-    });
-    const variants = parseKeywords(raw, maxItems, 240).filter(
-      (k) => k.toLowerCase() !== q.toLowerCase(),
-    );
+    const callOnce = async (): Promise<string[]> => {
+      const raw = await client.chat({
+        system:
+          "你是知识库检索查询改写助手。把用户问题改写为 2-3 条完整、可直接用于全文/向量检索的查询，" +
+          "保留原问题的实体与关键术语，可补充同义说法、英文术语或相关组件名。只输出一个 JSON 字符串数组，不要解释。",
+        prompt: `用户问题：${q}\n请输出 JSON 字符串数组。`,
+        maxOutputTokens,
+        temperature: 0,
+        abortSignal: AbortSignal.timeout(timeoutMs),
+        label: "wiki-rewrite-multiquery",
+      });
+      return parseKeywords(raw, maxItems, 240).filter((k) => k.toLowerCase() !== q.toLowerCase());
+    };
+    let variants = await callOnce();
+    if (variants.length === 0) variants = await callOnce();
     const result: QueryExpansion = { mode, variants };
     if (variants.length > 0) expansionCache.set(cacheKey, { mode, variants: [...variants] });
     return result;

@@ -135,6 +135,38 @@ describe("query rewrite", () => {
     expect(seen).toEqual([4096, 8192, 4096, 6000, 1024]);
   });
 
+  it("retries once when keyword rewrite returns empty output", async () => {
+    const chat = vi.fn(async () => (chat.mock.calls.length === 1 ? "[]" : '["retry keyword"]'));
+    const out = await rewriteQuery("retry-empty-query", { client: { chat } });
+    expect(out).toEqual(["retry keyword"]);
+    expect(chat).toHaveBeenCalledTimes(2);
+    expect(chat.mock.calls[0]?.[0]).toMatchObject({ label: "wiki-rewrite", maxOutputTokens: 1024 });
+    expect(chat.mock.calls[1]?.[0]).toMatchObject({ label: "wiki-rewrite", maxOutputTokens: 1024 });
+    expect(chat.mock.calls[1]?.[0].abortSignal).toBeDefined();
+
+    const stillEmpty = vi.fn(async () => "   ");
+    expect(await rewriteQuery("retry-still-empty", { client: { chat: stillEmpty } })).toEqual([]);
+    expect(stillEmpty).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries once when HyDE returns empty output", async () => {
+    const chat = vi.fn(async () => (chat.mock.calls.length === 1 ? "   " : "A hypothetical passage about caches."));
+    const out = await expandQuery("retry-hyde-empty", { mode: "hyde", client: { chat } });
+    expect(out).toEqual({ mode: "hyde", hyde: "A hypothetical passage about caches.", variants: [] });
+    expect(chat).toHaveBeenCalledTimes(2);
+    expect(chat.mock.calls[0]?.[0]).toMatchObject({ label: "wiki-rewrite-hyde" });
+    expect(chat.mock.calls[1]?.[0]).toMatchObject({ label: "wiki-rewrite-hyde" });
+  });
+
+  it("retries once when multiquery returns empty output", async () => {
+    const chat = vi.fn(async () => (chat.mock.calls.length === 1 ? '[]' : '["cache eviction", "缓存淘汰"]'));
+    const out = await expandQuery("retry-multiquery-empty", { mode: "multiquery", client: { chat } });
+    expect(out).toEqual({ mode: "multiquery", variants: ["cache eviction", "缓存淘汰"] });
+    expect(chat).toHaveBeenCalledTimes(2);
+    expect(chat.mock.calls[0]?.[0]).toMatchObject({ label: "wiki-rewrite-multiquery" });
+    expect(chat.mock.calls[1]?.[0]).toMatchObject({ label: "wiki-rewrite-multiquery" });
+  });
+
   it("rewriteFromLlmConfig defaults to legacy keywords and passes hyde/multiquery mode through", () => {
     expect(rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k" })?.mode).toBe("keywords");
     expect(rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k" })?.timeoutMs).toBe(1500);
