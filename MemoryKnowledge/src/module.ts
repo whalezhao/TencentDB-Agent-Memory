@@ -141,7 +141,9 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
   // Per-instance LLM routing binding + resolver (proxy/byo → effective LlmConfig).
   // No binding → global LLM_MODE decides: 'custom' uses global LLM_* direct,
   // 'proxy' (default) blanks creds so ingest fails loudly (no silent fallback).
-  const llmBindingStore = createLlmBindingStore(db);
+  const llmBindingStore = createLlmBindingStore(db, {
+    rerankSidecarPath: join(dataDir, "llm-rerank-binding.json"),
+  });
   const resolveLlm = (serviceId: string): LlmConfig =>
     resolveLlmConfig(serviceId, llmBindingStore.get(serviceId), llmConfig);
 

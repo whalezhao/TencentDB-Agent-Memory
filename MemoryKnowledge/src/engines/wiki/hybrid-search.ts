@@ -196,13 +196,14 @@ export function lexicalChunkScore(text: string, tokens: string[]): number {
 
 /**
  * Pick a query-centred quote from a chunk. Prefers the first occurrence of any
- * query token, falls back to the chunk head.
+ * query token, falls back to the chunk head. The returned string is always an
+ * exact substring of the original chunk text (no whitespace folding/ellipsis),
+ * so callers can verify it against source lines.
  */
 export function makeQuote(text: string, tokens: string[], maxLen = 240): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  if (!flat) return "";
-  if (flat.length <= maxLen) return flat;
-  const lower = flat.toLowerCase();
+  if (!text || !text.trim()) return "";
+  if (text.trim().length <= maxLen) return text.trim();
+  const lower = text.toLowerCase();
   // Prefer the most discriminative (longest) query token present in the chunk.
   // Picking the earliest token can anchor the quote on a generic character like
   // "不" and miss the actual answer terms ("teleport"/"scoped").
@@ -216,17 +217,29 @@ export function makeQuote(text: string, tokens: string[], maxLen = 240): string 
     }
   }
   const start = hit < 0 ? 0 : Math.max(0, hit - Math.floor(maxLen / 3));
-  const end = Math.min(flat.length, start + maxLen);
-  const prefix = start > 0 ? "…" : "";
-  const suffix = end < flat.length ? "…" : "";
-  return `${prefix}${flat.slice(start, end).trim()}${suffix}`;
+  const end = Math.min(text.length, start + maxLen);
+  let qStart = start;
+  let qEnd = end;
+  while (qStart < qEnd && /\s/.test(text[qStart]!)) qStart++;
+  while (qEnd > qStart && /\s/.test(text[qEnd - 1]!)) qEnd--;
+  return text.slice(qStart, qEnd);
+}
+
+function lineOffsetAt(text: string, offset: number): number {
+  let lines = 0;
+  const limit = Math.max(0, Math.min(offset, text.length));
+  for (let i = 0; i < limit; i++) {
+    if (text.charCodeAt(i) === 10) lines++;
+  }
+  return lines;
 }
 
 /**
  * Build `evidence` for one page from its source chunks.
  * - With a query vector and chunk vectors: rank by cosine.
  * - Otherwise: rank by lexical token overlap (works with zero embedding).
- * Returns at most `maxPerPage` snippets, each with source file + 1-based lines.
+ * Returns at most `maxPerPage` snippets, each with source file + 1-based chunk
+ * lines and the exact quote + its own line range.
  */
 export function pickEvidence(
   chunks: ChunkDoc[],
@@ -247,13 +260,22 @@ export function pickEvidence(
     return { chunk, score };
   });
   scored.sort((a, b) => b.score - a.score || a.chunk.chunk_index - b.chunk.chunk_index);
-  return scored.slice(0, maxPerPage).map(({ chunk }) => ({
-    file: chunk.source_file,
-    start_line: chunk.start_line,
-    end_line: chunk.end_line,
-    quote: makeQuote(chunk.text, tokens),
-    chunk_index: chunk.chunk_index,
-  }));
+  return scored.slice(0, maxPerPage).map(({ chunk }) => {
+    const quote = makeQuote(chunk.text, tokens);
+    const at = quote ? chunk.text.indexOf(quote) : -1;
+    const quoteStartLine = at >= 0 ? chunk.start_line + lineOffsetAt(chunk.text, at) : chunk.start_line;
+    const quoteEndLine =
+      at >= 0 ? chunk.start_line + lineOffsetAt(chunk.text, at + quote.length) : chunk.start_line;
+    return {
+      file: chunk.source_file,
+      start_line: chunk.start_line,
+      end_line: chunk.end_line,
+      quote,
+      quote_start_line: quoteStartLine,
+      quote_end_line: quoteEndLine,
+      chunk_index: chunk.chunk_index,
+    };
+  });
 }
 
 export function chunkKey(c: { source_file: string; chunk_index: number }): string {

@@ -1,0 +1,77 @@
+{
+  "docs": [
+    {
+      "id": "concepts/alpha",
+      "type": "concept",
+      "title": "Alpha 路由中枢",
+      "sourceText": "Alpha 路由中枢 使用 SharedWidget 转发请求，并记录调用链。",
+      "entities": [{ "name": "SharedWidget", "type": "component", "aliases": ["共享组件"] }],
+      "relations": [{ "source": "Alpha 路由中枢", "target": "SharedWidget", "label": "uses", "kind": "uses" }]
+    },
+    {
+      "id": "concepts/beta",
+      "type": "concept",
+      "title": "Beta 渲染上下文",
+      "sourceText": "Beta 渲染上下文 也使用 SharedWidget 渲染视图。",
+      "entities": [{ "name": "SharedWidget", "type": "component", "aliases": ["共享组件"] }]
+    },
+    {
+      "id": "concepts/gateway",
+      "type": "concept",
+      "title": "GatewayCore 注册中心",
+      "sourceText": "GatewayCore 注册中心 管理 SharedWidget 生命周期与健康检查。",
+      "entities": ["SharedWidget"]
+    },
+    {
+      "id": "concepts/gamma",
+      "type": "concept",
+      "title": "Gamma 缓存策略",
+      "sourceText": "Gamma 缓存策略 使用 CachePolicy 做淘汰与过期。",
+      "entities": [{ "name": "CachePolicy", "type": "component", "aliases": ["缓存策略"] }],
+      "relations": [{ "source": "Gamma 缓存策略", "target": "CachePolicy", "label": "uses", "kind": "uses" }]
+    },
+    {
+      "id": "concepts/delta",
+      "type": "concept",
+      "title": "Delta 调度集成",
+      "sourceText": "Delta 调度集成 使用 CachePolicy 落盘与回放。",
+      "entities": ["CachePolicy"]
+    },
+    {
+      "id": "concepts/scheduler",
+      "type": "concept",
+      "title": "SchedulerX 任务调度",
+      "sourceText": "SchedulerX 任务调度 调用 CachePolicy 刷新热点数据。",
+      "entities": ["CachePolicy"]
+    },
+    {
+      "id": "concepts/omega",
+      "type": "concept",
+      "title": "Omega 告警通道",
+      "sourceText": "Omega 告警通道 发送 MetricsSink 报告。",
+      "entities": ["MetricsSink"],
+      "relations": [{ "source": "Omega 告警通道", "target": "MetricsSink", "label": "uses", "kind": "uses" }]
+    },
+    {
+      "id": "concepts/monitor",
+      "type": "concept",
+      "title": "MonitorHub 监控",
+      "sourceText": "MonitorHub 监控 采集 MetricsSink 指标。",
+      "entities": ["MetricsSink"]
+    }
+  ],
+  "queries": [
+    { "query": "Alpha 路由中枢 SharedWidget", "expected": ["concepts/alpha"], "kind": "keyword" },
+    { "query": "Beta 渲染上下文 SharedWidget", "expected": ["concepts/beta"], "kind": "keyword" },
+    { "query": "Gamma 缓存策略 CachePolicy", "expected": ["concepts/gamma"], "kind": "keyword" },
+    { "query": "Delta 调度集成 CachePolicy", "expected": ["concepts/delta"], "kind": "keyword" },
+    { "query": "Omega 告警通道 MetricsSink", "expected": ["concepts/omega"], "kind": "keyword" },
+    { "query": "MonitorHub 监控 MetricsSink", "expected": ["concepts/monitor"], "kind": "keyword" },
+    { "query": "Alpha 路由中枢", "expected": ["concepts/beta"], "kind": "relation", "hop": 2 },
+    { "query": "Alpha 路由中枢", "expected": ["concepts/gateway"], "kind": "relation", "hop": 2 },
+    { "query": "Beta 渲染上下文", "expected": ["concepts/alpha"], "kind": "relation", "hop": 2 },
+    { "query": "Gamma 缓存策略", "expected": ["concepts/delta"], "kind": "relation", "hop": 2 },
+    { "query": "Gamma 缓存策略", "expected": ["concepts/scheduler"], "kind": "relation", "hop": 2 },
+    { "query": "Omega 告警通道", "expected": ["concepts/monitor"], "kind": "relation", "hop": 2 }
+  ]
+}

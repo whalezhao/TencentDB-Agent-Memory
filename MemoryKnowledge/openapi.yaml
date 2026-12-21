@@ -415,7 +415,15 @@ paths:
         carry `evidence` (original source file + 1-based line range + quote).
         With `hop > 0`, Personalized PageRank (damping 0.85) expands the
         typed/wiki graph after fusion; `decay`/`minScore` keep their previous
-        meaning. When embedding is not configured, retrieval is pure BM25.
+        meaning. Default graph expansion is unchanged (`ppr`); entity-level PPR
+        (over `entity_edge` rows including synthetic `entity:` nodes) is used
+        only when `graphMode: "entity-ppr"` is explicitly requested, with BFS
+        as safety floor/fallback. `graphMode` may also force `ppr`,
+        `ppr-pure` or `bfs`. Optional cross-encoder rerank
+        (`LLM_RERANK_ENABLED`) and LLM query rewrite (`LLM_REWRITE_ENABLED`)
+        are default-off and silently fall back to the existing ordering/query
+        on timeout, failure or missing config. When embedding is not
+        configured, retrieval is pure BM25.
       operationId: searchWiki
       requestBody:
         required: true
@@ -437,6 +445,90 @@ paths:
                         $ref: '#/components/schemas/WikiSearchResponse'
         '400':
           description: Missing query
+        '404':
+          description: Wiki not found
+        default:
+          $ref: '#/components/responses/ErrorResponse'
+
+  /wiki/answer:
+    post:
+      tags: [LLM-Wiki]
+      summary: Answer a question with evidence citations from wiki retrieval
+      description: |
+        Retrieves evidence via the wiki search pipeline and asks the configured
+        chat LLM for a Chinese answer grounded strictly in that evidence, with
+        inline `[n]` markers mapping to `citations[]` (source_file,
+        start_line, end_line, quote). `citations[]` contains only the entries
+        actually cited by `cited_indices`; `evidence[]` contains the full
+        retrieved candidate list (empty `citations[]` when no grounding exists).
+        Never answers without evidence: empty retrieval returns
+        `insufficient_evidence: true` without calling the LLM.
+        Missing/failed/timed-out LLM degrades to the evidence list with
+        `degraded: true` and a `degraded_reason`; it never returns 500.
+      operationId: answerWiki
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WikiAnswerRequest'
+      responses:
+        '200':
+          description: Answer or evidence-only degraded response
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponseEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/WikiAnswerResponse'
+        '400':
+          description: Invalid parameters
+        '404':
+          description: Wiki not found
+        default:
+          $ref: '#/components/responses/ErrorResponse'
+
+  /wiki/backfill-entities:
+    post:
+      tags: [LLM-Wiki]
+      summary: Idempotently backfill synthetic entity edges for existing wikis
+      description: |
+        Re-extracts entities/relations from raw/sources for sources that do not
+        yet contribute synthetic entity edges (`entity:<slug>`), enabling
+        entity-level PPR. Does not modify or delete pages, raw files or
+        graph_edge; existing relation edges are kept. Skipped sources can be
+        forced with `force: true`.
+      operationId: backfillWikiEntities
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [wiki_id]
+              properties:
+                wiki_id:
+                  type: string
+                force:
+                  type: boolean
+                  default: false
+      responses:
+        '200':
+          description: Backfill summary
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponseEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/WikiBackfillEntitiesResponse'
+        '400':
+          description: Invalid parameters
         '404':
           description: Wiki not found
         default:
@@ -1071,6 +1163,10 @@ components:
           minimum: 0
           default: 0.1
           description: Minimum final score.
+        graphMode:
+          type: string
+          enum: [entity-ppr, ppr, ppr-pure, bfs]
+          description: Graph expansion mode when hop > 0. Default remains ppr; entity-ppr is opt-in only when explicitly requested.
 
     WikiSearchEvidence:
       type: object
@@ -1131,6 +1227,132 @@ components:
             type: object
         count:
           type: integer
+        timings:
+          type: object
+          description: Present when debugTimings=true; includes embeddingMs/vectorMs/graphMs/evidenceMs/totalMs plus rewriteMs/rerankMs when invoked.
+
+    WikiAnswerRequest:
+      type: object
+      required: [wiki_id]
+      properties:
+        wiki_id:
+          type: string
+        question:
+          type: string
+          description: Question to answer (alias `query` also accepted).
+        query:
+          type: string
+          description: Alias of `question`.
+        max_evidence:
+          type: integer
+          minimum: 1
+          maximum: 20
+          default: 8
+        hop:
+          type: integer
+          minimum: 0
+          maximum: 5
+        decay:
+          type: number
+          minimum: 0
+          maximum: 1
+        minScore:
+          type: number
+          minimum: 0
+
+    WikiCitation:
+      type: object
+      required: [index, source_file, start_line, end_line, quote]
+      properties:
+        index:
+          type: integer
+          description: 1-based citation number referenced as [index] in the answer.
+        source_file:
+          type: string
+        start_line:
+          type: integer
+          description: 1-based inclusive.
+        end_line:
+          type: integer
+          description: 1-based inclusive.
+        quote:
+          type: string
+        path:
+          type: string
+        title:
+          type: string
+
+    WikiAnswerResponse:
+      type: object
+      properties:
+        answer:
+          type: string
+        citations:
+          type: array
+          description: Only the citations referenced by `cited_indices` in `answer`.
+          items:
+            $ref: '#/components/schemas/WikiCitation'
+        evidence:
+          type: array
+          description: Full retrieved evidence candidates (may include uncited items).
+          items:
+            $ref: '#/components/schemas/WikiCitation'
+        insufficient_evidence:
+          type: boolean
+        degraded:
+          type: boolean
+        degraded_reason:
+          type: string
+          enum: [wiki_not_ready, llm_unconfigured, llm_disabled, llm_failed, llm_timeout]
+        cited_indices:
+          type: array
+          items:
+            type: integer
+        model:
+          type: string
+        timings:
+          type: object
+          properties:
+            searchMs:
+              type: number
+            answerMs:
+              type: number
+            totalMs:
+              type: number
+
+    WikiBackfillEntitiesResponse:
+      type: object
+      properties:
+        totalSources:
+          type: integer
+        processedSources:
+          type: integer
+        skippedSources:
+          type: integer
+        failedSources:
+          type: array
+          items:
+            type: object
+            properties:
+              source:
+                type: string
+              error:
+                type: string
+        edgesWritten:
+          type: integer
+        entityVectors:
+          type: object
+          description: Entity/triple vector sidecar generation outcome; unchanged signature/model/dimensions skip embedding.
+          properties:
+            entries:
+              type: integer
+            skipped:
+              type: boolean
+            reason:
+              type: string
+              example: signature-match
+            error:
+              type: string
 
     # ── Code-Graph Schemas ──
 

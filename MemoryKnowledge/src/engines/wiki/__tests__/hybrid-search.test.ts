@@ -111,12 +111,44 @@ describe("evidence", () => {
     expect(ev[0].start_line).toBe(10);
   });
 
-  it("produces a bounded query-centred quote", () => {
+  it("produces a bounded query-centred exact substring quote", () => {
     const text = `${"x".repeat(300)} NEEDLE ${"y".repeat(300)}`;
     const quote = makeQuote(text, ["needle"], 120);
     expect(quote).toContain("NEEDLE");
-    expect(quote.length).toBeLessThanOrEqual(122);
-    expect(quote.startsWith("…")).toBe(true);
+    expect(quote.length).toBeLessThanOrEqual(120);
+    // No synthetic ellipsis: the quote must be an exact substring of the chunk
+    // so its line range can be computed precisely.
+    expect(text.includes(quote)).toBe(true);
+    expect(quote.startsWith("…")).toBe(false);
+  });
+
+  it("reports quote line range distinct from the wider chunk range", () => {
+    const lines = Array.from({ length: 30 }, (_, i) => `line ${i + 1} ${"z".repeat(30)}`);
+    lines[19] = "line 20 NEEDLE here";
+    const text = lines.join("\n");
+    const chunks: ChunkDoc[] = [
+      {
+        page_id: "concepts/cache",
+        source_file: "cache.md",
+        chunk_index: 0,
+        start_line: 5,
+        end_line: 30,
+        text,
+      },
+    ];
+    const ev = pickEvidence(chunks, ["needle"]);
+    expect(ev).toHaveLength(1);
+    expect(ev[0].start_line).toBe(5);
+    expect(ev[0].end_line).toBe(30);
+    expect(ev[0].quote).toContain("NEEDLE");
+    expect(text.includes(ev[0].quote)).toBe(true);
+    const at = text.indexOf(ev[0].quote);
+    const before = text.slice(0, at).split("\n").length - 1;
+    const within = ev[0].quote.split("\n").length - 1;
+    expect(ev[0].quote_start_line).toBe(5 + before);
+    expect(ev[0].quote_end_line).toBe(5 + before + within);
+    // The quote range is narrower than the chunk it came from.
+    expect(ev[0].quote_start_line).toBeGreaterThan(5);
   });
 
   it("scores distinct token overlap", () => {

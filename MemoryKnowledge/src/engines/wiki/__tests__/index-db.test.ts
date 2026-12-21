@@ -118,6 +118,62 @@ describe("source_chunk / page_chunk_link / chunk_vec incremental maintenance", (
       expect(readMeta(db, "build_signature")).toBe("sig-1");
     });
   });
+
+  it("replaces mention edges per page-target when the source chunk changes", () => {
+    const dir = tempWiki();
+    withWriteDb(dir, (db) => {
+      writeEntityEdges(db, [
+        {
+          source_id: "wiki/concepts/a",
+          target_id: "entity:shared",
+          label: "Shared",
+          kind: "mention",
+          source_file: "b.md",
+          source_chunk: "b.md#0",
+          weight: 1,
+        },
+        {
+          source_id: "wiki/concepts/a",
+          target_id: "wiki/concepts/b",
+          label: "uses",
+          kind: "uses",
+          source_file: "b.md",
+          source_chunk: "b.md#0",
+          weight: 1,
+        },
+      ]);
+      writeEntityEdges(db, [
+        {
+          source_id: "wiki/concepts/a",
+          target_id: "entity:shared",
+          label: "Shared",
+          kind: "mention",
+          source_file: "a.md",
+          source_chunk: "a.md#1",
+          weight: 1,
+        },
+        {
+          source_id: "wiki/concepts/a",
+          target_id: "wiki/concepts/b",
+          label: "uses",
+          kind: "uses",
+          source_file: "a.md",
+          source_chunk: "a.md#1",
+          weight: 1,
+        },
+      ]);
+    });
+    withWriteDb(dir, (db) => {
+      const edges = readEntityEdges(db);
+      const mentions = edges.filter(
+        (e) => e.kind === "mention" && e.source_id === "wiki/concepts/a" && e.target_id === "entity:shared",
+      );
+      expect(mentions).toHaveLength(1);
+      expect(mentions[0].source_file).toBe("a.md");
+      // Relation edges are not collapsed across different source chunks.
+      expect(edges.filter((e) => e.kind === "uses")).toHaveLength(2);
+    });
+  });
 });
 
 describe("v2→v3 chunk dedupe migration", () => {

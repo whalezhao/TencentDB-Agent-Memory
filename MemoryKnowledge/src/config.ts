@@ -62,6 +62,70 @@ export interface LlmConfig {
   embeddingBatchSize?: number;
   /** Per-query embedding budget (ms); timeout falls back to BM25 for that query. */
   embeddingQueryTimeoutMs?: number;
+  /** Enrich entity/triple vector text with page titles and relations (env LLM_ENTITY_VECTOR_ENRICH, default true). */
+  entityVectorEnrich?: boolean;
+  /** Optional rerank (endpoint or listwise). Disabled unless explicitly enabled. */
+  rerankEnabled?: boolean;
+  /** endpoint (default, OpenAI-compatible `POST {baseUrl}/rerank`) | listwise (chat LLM). */
+  rerankMode?: "endpoint" | "listwise";
+  rerankBaseUrl?: string;
+  rerankApiKey?: string;
+  rerankModel?: string;
+  rerankTimeoutMs?: number;
+  rerankTopN?: number;
+  /** Listwise rerank max output tokens (env LLM_RERANK_MAX_OUTPUT_TOKENS, default 4096). */
+  rerankMaxOutputTokens?: number;
+  /** Listwise fusion mode: rrf (default, weighted RRF) | full (legacy listwise order). */
+  rerankFusion?: "rrf" | "full";
+  /** RRF weight for original retrieval rank (default 1). */
+  rerankBaseWeight?: number;
+  /** RRF weight for LLM rank (default 1). */
+  rerankLlmWeight?: number;
+  /** Optional LLM query rewrite / keyword expansion (uses the chat LLM). */
+  rewriteEnabled?: boolean;
+  /** keyword (legacy, default) | hyde | multiquery. */
+  rewriteMode?: "keywords" | "hyde" | "multiquery";
+  /** Keywords mode source: deterministic (default, no LLM call) or llm (legacy). */
+  rewriteKeywordsSource?: "llm" | "deterministic";
+  rewriteTimeoutMs?: number;
+  rewriteMaxKeywords?: number;
+  /** HyDE/multiquery output token budget (env LLM_REWRITE_MAX_OUTPUT_TOKENS, default 4096). */
+  rewriteMaxOutputTokens?: number;
+  /** Experimental weighted RRF over keyword expansion lists (env LLM_REWRITE_WEIGHTED_FUSION, default false). */
+  rewriteWeightedFusion?: boolean;
+  /** Safe keyword gate: first keyword top1 outside baseline top5 replaces rank 5 (env LLM_REWRITE_KEYWORD_TAIL, default false). */
+  rewriteKeywordTailReplace?: boolean;
+  /** Query-level keyword fusion gate (env LLM_REWRITE_KEYWORD_FUSION, default true). */
+  rewriteKeywordFusion?: boolean;
+  /** Baseline BM25 top1 score below which keyword fusion activates (env LLM_REWRITE_KEYWORD_GATE_SCORE, default 11). */
+  rewriteKeywordGateScore?: number;
+  /** Weight of the original BM25 ranking in keyword fusion RRF (env LLM_REWRITE_BASE_WEIGHT, default 2). */
+  rewriteBaseWeight?: number;
+  /** Weight of each keyword expansion ranking in keyword fusion RRF (env LLM_REWRITE_KEYWORD_WEIGHT, default 1). */
+  rewriteKeywordWeight?: number;
+  /** Keep baseline BM25 top1 at index 0 after keyword fusion (env LLM_REWRITE_PROTECT_TOP1, default true). */
+  rewriteProtectTop1?: boolean;
+  /**
+   * Hybrid rerank safety: when hybrid fusion + rerank succeed, keep baseline
+   * top-5 and only reorder them unless baseline top1 score is below the gate
+   * (env LLM_RERANK_HYBRID_SAFE, default true; LLM_RERANK_HYBRID_GATE_SCORE, default 12).
+   */
+  rerankHybridSafe?: boolean;
+  rerankHybridGateScore?: number;
+  /** entity-ppr seed/filter tuning (defaults preserve 2b85a9b parity). */
+  entityPprSeedWeight?: number;
+  entityPprVectorSeedWeight?: number;
+  /** Multiplier for hop=0 page seeds before entity-ppr output fusion (default 0). */
+  entityPprSeedDecay?: number;
+  entityPprSeedTopK?: number;
+  entityPprStructuralFilter?: boolean;
+  entityPprDepth1Boost?: boolean;
+  entityPprPageSeedWeight?: number;
+  entityPprBm25Seeds?: boolean;
+  /** Optional answer endpoint budget / evidence cap. */
+  answerEnabled?: boolean;
+  answerTimeoutMs?: number;
+  answerMaxEvidence?: number;
 }
 
 export interface ClickHouseTelemetryConfig {
@@ -128,6 +192,13 @@ function envOptionalInt(key: string): number | undefined {
   if (val === undefined || val === "") return undefined;
   const n = parseInt(val, 10);
   return Number.isInteger(n) && n > 0 ? n : undefined;
+}
+
+function envNumber(key: string, fallback: number): number {
+  const val = process.env[key];
+  if (val === undefined || val.trim() === "") return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
 function clamp(n: number, min: number, max: number): number {
@@ -279,6 +350,53 @@ export function loadConfig(): ServiceConfig {
       embeddingMaxInputChars: envOptionalInt("LLM_EMBEDDING_MAX_INPUT_CHARS"),
       embeddingBatchSize: envOptionalInt("LLM_EMBEDDING_BATCH_SIZE"),
       embeddingQueryTimeoutMs: envOptionalInt("LLM_EMBEDDING_QUERY_TIMEOUT_MS"),
+      entityVectorEnrich: envBool("LLM_ENTITY_VECTOR_ENRICH", true),
+      rerankEnabled: envBool("LLM_RERANK_ENABLED", false),
+      rerankMode: env("LLM_RERANK_MODE", "endpoint") === "listwise" ? "listwise" : "endpoint",
+      rerankBaseUrl: env("LLM_RERANK_BASE_URL", ""),
+      rerankApiKey: env("LLM_RERANK_API_KEY", ""),
+      rerankModel: env("LLM_RERANK_MODEL", ""),
+      rerankTimeoutMs: envOptionalInt("LLM_RERANK_TIMEOUT_MS"),
+      rerankTopN: envInt("LLM_RERANK_TOP_N", 20),
+      rerankMaxOutputTokens: envOptionalInt("LLM_RERANK_MAX_OUTPUT_TOKENS"),
+      rerankFusion: env("LLM_RERANK_FUSION", "rrf").toLowerCase() === "full" ? "full" : "rrf",
+      rerankBaseWeight: envNumber("LLM_RERANK_BASE_WEIGHT", 1),
+      rerankLlmWeight: envNumber("LLM_RERANK_LLM_WEIGHT", 1),
+      rewriteEnabled: envBool("LLM_REWRITE_ENABLED", false),
+      rewriteMode:
+        env("LLM_REWRITE_MODE", "keywords") === "hyde"
+          ? "hyde"
+          : env("LLM_REWRITE_MODE", "keywords") === "multiquery"
+            ? "multiquery"
+            : "keywords",
+      rewriteKeywordsSource:
+        env("LLM_REWRITE_KEYWORDS_SOURCE", "deterministic").toLowerCase() === "llm"
+          ? "llm"
+          : "deterministic",
+      rewriteTimeoutMs: envInt("LLM_REWRITE_TIMEOUT_MS", 1500),
+      rewriteMaxKeywords: envInt("LLM_REWRITE_MAX_KEYWORDS", 5),
+      rewriteMaxOutputTokens: envOptionalInt("LLM_REWRITE_MAX_OUTPUT_TOKENS"),
+      rewriteWeightedFusion: envBool("LLM_REWRITE_WEIGHTED_FUSION", false),
+      rewriteKeywordTailReplace: envBool("LLM_REWRITE_KEYWORD_TAIL", false),
+      rewriteKeywordFusion: envBool("LLM_REWRITE_KEYWORD_FUSION", true),
+      rewriteKeywordGateScore: envNumber("LLM_REWRITE_KEYWORD_GATE_SCORE", 11),
+      rewriteBaseWeight: envNumber("LLM_REWRITE_BASE_WEIGHT", 2),
+      rewriteKeywordWeight: envNumber("LLM_REWRITE_KEYWORD_WEIGHT", 1),
+      rewriteProtectTop1: envBool("LLM_REWRITE_PROTECT_TOP1", true),
+      rerankHybridSafe: envBool("LLM_RERANK_HYBRID_SAFE", true),
+      rerankHybridGateScore: envNumber("LLM_RERANK_HYBRID_GATE_SCORE", 12),
+      entityPprSeedWeight: envNumber("LLM_ENTITY_PPR_SEED_WEIGHT", 0.8),
+      entityPprVectorSeedWeight: envNumber("LLM_ENTITY_PPR_VECTOR_SEED_WEIGHT", 0),
+      entityPprSeedDecay: envNumber("LLM_ENTITY_PPR_SEED_DECAY", 0),
+      entityPprSeedTopK:
+        envOptionalInt("LLM_ENTITY_PPR_SEED_TOP_K") ?? envInt("LLM_ENTITY_PPR_SEED_TOPK", 8),
+      entityPprStructuralFilter: envBool("LLM_ENTITY_PPR_STRUCTURAL_FILTER", false),
+      entityPprDepth1Boost: envBool("LLM_ENTITY_PPR_DEPTH1_BOOST", false),
+      entityPprPageSeedWeight: envNumber("LLM_ENTITY_PPR_PAGE_SEED_WEIGHT", 1),
+      entityPprBm25Seeds: envBool("LLM_ENTITY_PPR_BM25_SEEDS", true),
+      answerEnabled: envBool("LLM_ANSWER_ENABLED", true),
+      answerTimeoutMs: envInt("LLM_ANSWER_TIMEOUT_MS", 30000),
+      answerMaxEvidence: envInt("LLM_ANSWER_MAX_EVIDENCE", 8),
     },
   };
 }

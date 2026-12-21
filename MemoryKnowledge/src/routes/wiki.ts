@@ -3,7 +3,7 @@
  *
  * Asset (6): create / get / list / delete / ingest / reindex
  * File (8): raw/{ls,read,write,rm} + page/{ls,read,write,rm}
- * Derived (2): graph / search
+ * Derived (4): graph / search / answer / backfill-entities
  *
  * All POST, unified ApiResponseEnvelope.
  * Routes are defined WITHOUT /v2 prefix — the prefix is applied once at server.ts mount level.
@@ -21,6 +21,7 @@ import { Hono } from "hono";
 import type { WikiService, RawContent } from "../store/index.js";
 import type { WikiSourceManager } from "../engines/wiki/index.js";
 import { embeddingFromLlmConfig } from "../engines/wiki/embedding.js";
+import { generateAnswer, MAX_QUESTION_CHARS } from "../engines/wiki/answer.js";
 import type { LlmConfig } from "../config.js";
 import type { WikiStatus } from "../store/index.js";
 import { maxBytesOf, toWireFormats } from "../document-converter/format-registry.js";
@@ -50,6 +51,18 @@ function maybeWriteError(outcome: unknown): Response | null {
   if (outcome === "forbidden_path") return Response.json(wrapError(400, "forbidden path (structural file or outside wiki/)"), { status: 400 });
   if (outcome === "too_large") return Response.json(wrapError(413, "content exceeds size limit"), { status: 413 });
   return null;
+}
+
+type RouteGraphMode = "ppr" | "ppr-pure" | "bfs" | "entity-ppr";
+
+const MAX_BACKFILL_TIMEOUT_MS = 600_000;
+
+function parseGraphMode(value: unknown): { mode?: RouteGraphMode; error?: string } {
+  if (value === undefined) return {};
+  if (value === "ppr" || value === "ppr-pure" || value === "bfs" || value === "entity-ppr") {
+    return { mode: value };
+  }
+  return { error: "graphMode must be one of ppr, ppr-pure, bfs, entity-ppr" };
 }
 
 export function createWikiRoutes(deps: WikiRouteDeps): Hono {
@@ -90,6 +103,21 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
     const sources = wikiService.rawLs(serviceId, row.team_id, wikiId);
     if (!sources || sources.length === 0) {
       return c.json(wrapError(400, "wiki has no source files, upload before ingest"), 400);
+    }
+
+    const mgr = wikiMgr as {
+      isOperationBusy?: (name: string) => boolean;
+      getActiveOperation?: (name: string) => "ingest" | "backfill" | null;
+    };
+    const activeOp = typeof mgr.getActiveOperation === "function" ? mgr.getActiveOperation(wikiId) : undefined;
+    const isBusy =
+      activeOp !== undefined && activeOp !== null
+        ? true
+        : typeof mgr.isOperationBusy === "function" && mgr.isOperationBusy(wikiId);
+    // A backfill lock can never be replaced by an ingest; an ingest lock is
+    // handled by the serial wiki queue (reject vs replace).
+    if (isBusy && !(onBusy === "replace" && activeOp !== "backfill")) {
+      return c.json({ code: 409, message: "busy", data: { status: row.status, step: null } }, 409);
     }
 
     const result = wikiService.ingest(serviceId, row.team_id, wikiId, requesterUserId, { onBusy });
@@ -614,9 +642,173 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
       minScore = body.minScore;
     }
 
-    const embedding = embeddingFromLlmConfig(resolveLlm?.(serviceId));
-    const response = await wikiMgr.search(wikiId, query, limit, { hop, decay, minScore, embedding });
+    const graphParsed = parseGraphMode(body.graphMode);
+    if (graphParsed.error) return c.json(wrapError(400, graphParsed.error), 400);
+    const graphMode = graphParsed.mode;
+
+    const llm = resolveLlm?.(serviceId);
+    const embedding = embeddingFromLlmConfig(llm);
+    const response = await wikiMgr.search(wikiId, query, limit, {
+      hop,
+      decay,
+      minScore,
+      graphMode,
+      embedding,
+      llm,
+    });
     return c.json(wrapOk(response));
+  });
+
+  // Evidence-grounded answer with citations (retrieval → cited Chinese answer).
+  app.post("/answer", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>();
+    const serviceId = c.req.header("x-tdai-service-id");
+    if (!isValidIdSegment(serviceId)) return c.json(wrapError(400, "x-tdai-service-id header is required"), 400);
+    const question =
+      typeof body.question === "string" && body.question.trim()
+        ? body.question.trim()
+        : typeof body.query === "string" && body.query.trim()
+          ? body.query.trim()
+          : "";
+    if (!question) return c.json(wrapError(400, "question is required"), 400);
+    if (question.length > MAX_QUESTION_CHARS) {
+      return c.json(wrapError(400, `question exceeds ${MAX_QUESTION_CHARS} characters`), 400);
+    }
+    const wikiId = body.wiki_id;
+    if (!isValidIdSegment(wikiId)) return c.json(wrapError(400, "wiki_id is required"), 400);
+    const row = wikiService.getById(serviceId, wikiId);
+    if (!row) return c.json(wrapError(404, "wiki not found"), 404);
+
+    const started = performance.now();
+    if (row.status !== "ready") {
+      const llm = resolveLlm?.(serviceId);
+      return c.json(
+        wrapOk({
+          answer: "",
+          citations: [],
+          evidence: [],
+          insufficient_evidence: true,
+          degraded: true,
+          degraded_reason: "wiki_not_ready",
+          cited_indices: [],
+          timings: { searchMs: 0, answerMs: 0, totalMs: performance.now() - started },
+          ...(llm?.model ? { model: llm.model } : {}),
+        }),
+      );
+    }
+
+    let maxEvidence: number | undefined;
+    if (body.max_evidence !== undefined) {
+      if (
+        typeof body.max_evidence !== "number" ||
+        !Number.isInteger(body.max_evidence) ||
+        body.max_evidence < 1 ||
+        body.max_evidence > 20
+      ) {
+        return c.json(wrapError(400, "max_evidence must be an integer in 1..20"), 400);
+      }
+      maxEvidence = body.max_evidence;
+    }
+    let hop: number | undefined;
+    if (body.hop !== undefined) {
+      if (typeof body.hop !== "number" || !Number.isInteger(body.hop) || body.hop < 0 || body.hop > 5) {
+        return c.json(wrapError(400, "hop must be an integer in 0..5"), 400);
+      }
+      hop = body.hop;
+    }
+    let decay: number | undefined;
+    if (body.decay !== undefined) {
+      if (typeof body.decay !== "number" || body.decay < 0 || body.decay > 1 || Number.isNaN(body.decay)) {
+        return c.json(wrapError(400, "decay must be a number in 0..1"), 400);
+      }
+      decay = body.decay;
+    }
+    let minScore: number | undefined;
+    if (body.minScore !== undefined) {
+      if (typeof body.minScore !== "number" || body.minScore < 0 || Number.isNaN(body.minScore)) {
+        return c.json(wrapError(400, "minScore must be a non-negative number"), 400);
+      }
+      minScore = body.minScore;
+    }
+    const graphParsed = parseGraphMode(body.graphMode);
+    if (graphParsed.error) return c.json(wrapError(400, graphParsed.error), 400);
+    const graphMode = graphParsed.mode;
+
+    const llm = resolveLlm?.(serviceId);
+    const embedding = embeddingFromLlmConfig(llm);
+    const evidenceLimit = maxEvidence ?? llm?.answerMaxEvidence ?? 8;
+    const searchStarted = performance.now();
+    const searchResponse = await wikiMgr.search(wikiId, question, Math.max(evidenceLimit, 8), {
+      hop,
+      decay,
+      minScore,
+      graphMode,
+      embedding,
+      llm,
+    });
+    const searchMs = performance.now() - searchStarted;
+    const answerStarted = performance.now();
+    const answer = await generateAnswer({
+      question,
+      results: searchResponse.results,
+      llm,
+      maxEvidence: evidenceLimit,
+      timeoutMs: llm?.answerTimeoutMs,
+    });
+    const answerMs = performance.now() - answerStarted;
+    return c.json(
+      wrapOk({
+        ...answer,
+        timings: {
+          searchMs,
+          answerMs,
+          totalMs: performance.now() - started,
+        },
+      }),
+    );
+  });
+
+  // Idempotent entity-edge backfill from raw sources (never rewrites pages/raw/graph_edge).
+  app.post("/backfill-entities", async (c) => {
+    const body = await c.req.json<Record<string, unknown>>();
+    const serviceId = c.req.header("x-tdai-service-id");
+    if (!isValidIdSegment(serviceId)) return c.json(wrapError(400, "x-tdai-service-id header is required"), 400);
+    const wikiId = body.wiki_id;
+    if (!isValidIdSegment(wikiId)) return c.json(wrapError(400, "wiki_id is required"), 400);
+    const row = wikiService.getById(serviceId, wikiId);
+    if (!row) return c.json(wrapError(404, "wiki not found"), 404);
+    if (row.status !== "ready") {
+      return c.json(wrapError(409, "wiki is not ready; cannot backfill entities"), 409);
+    }
+    let timeoutMs: number | undefined;
+    if (body.timeout_ms !== undefined) {
+      if (typeof body.timeout_ms !== "number" || !Number.isFinite(body.timeout_ms) || body.timeout_ms <= 0) {
+        return c.json(wrapError(400, "timeout_ms must be a positive number"), 400);
+      }
+      timeoutMs = Math.min(MAX_BACKFILL_TIMEOUT_MS, Math.floor(body.timeout_ms));
+    }
+    const llm = resolveLlm?.(serviceId);
+    const embedding = embeddingFromLlmConfig(llm);
+    try {
+      const result = await wikiMgr.backfillEntityGraph(wikiId, llm ?? {}, {
+        force: body.force === true,
+        timeoutMs,
+        embedding,
+      });
+      return c.json(wrapOk(result));
+    } catch (err) {
+      if ((err as { name?: string } | null)?.name === "WikiOperationBusyError") {
+        const active = (err as { activeOperation?: "ingest" | "backfill" }).activeOperation;
+        const message =
+          active === "ingest"
+            ? "cannot backfill entities while an ingest is in progress for this wiki"
+            : active === "backfill"
+              ? "backfill already in progress for this wiki"
+              : "another wiki operation is already in progress for this wiki";
+        return c.json(wrapError(409, message), 409);
+      }
+      return c.json(wrapError(500, String(err)), 500);
+    }
   });
 
   return app;

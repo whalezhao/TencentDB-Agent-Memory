@@ -1,5 +1,9 @@
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { resolveLlmConfig, type LlmBindingRow } from "./llm-binding-store.js";
+import { createDb } from "../db/client.js";
+import { createLlmBindingStore, resolveLlmConfig, type LlmBindingRow } from "./llm-binding-store.js";
 import type { LlmConfig } from "../config.js";
 
 const fallback: LlmConfig = {
@@ -17,6 +21,12 @@ const fallback: LlmConfig = {
   embeddingDimensions: 1536,
   embeddingTimeoutMs: 12_345,
   embeddingBatchSize: 7,
+  rerankEnabled: true,
+  rerankBaseUrl: "https://rerank.global/v1",
+  rerankApiKey: "global-rerank-key",
+  rerankModel: "global-rerank-model",
+  rerankTimeoutMs: 1800,
+  rerankTopN: 20,
 };
 
 function binding(overrides: Partial<LlmBindingRow> = {}): LlmBindingRow {
@@ -115,5 +125,164 @@ describe("resolveLlmConfig embedding isolation", () => {
     );
     expect(cfg.embeddingBaseUrl).toBe("https://embed.global/v1");
     expect(cfg.embeddingApiKey).toBe("global-embed-key");
+  });
+});
+
+describe("resolveLlmConfig rerank isolation", () => {
+  it("uses the global rerank profile when binding does not override rerank", () => {
+    const cfg = resolveLlmConfig("svc-1", binding(), fallback);
+    expect(cfg.rerankEnabled).toBe(true);
+    expect(cfg.rerankBaseUrl).toBe("https://rerank.global/v1");
+    expect(cfg.rerankApiKey).toBe("global-rerank-key");
+    expect(cfg.rerankModel).toBe("global-rerank-model");
+    expect(cfg.rerankTimeoutMs).toBe(1800);
+    expect(cfg.rerankTopN).toBe(20);
+  });
+
+  it("uses only the binding's rerank key/model when it overrides the endpoint", () => {
+    const cfg = resolveLlmConfig(
+      "svc-1",
+      binding({
+        rerank_base_url: "https://rerank.binding/v1",
+        rerank_api_key: "binding-rerank-key",
+        rerank_model: "binding-rerank-model",
+      }),
+      fallback,
+    );
+    expect(cfg.rerankBaseUrl).toBe("https://rerank.binding/v1");
+    expect(cfg.rerankApiKey).toBe("binding-rerank-key");
+    expect(cfg.rerankModel).toBe("binding-rerank-model");
+    expect(cfg.rerankTimeoutMs).toBe(1800);
+  });
+
+  it("never borrows the global rerank key/model when the binding endpoint has none", () => {
+    const cfg = resolveLlmConfig(
+      "svc-1",
+      binding({
+        rerank_base_url: "https://rerank.binding/v1",
+        rerank_api_key: null,
+        rerank_model: null,
+      }),
+      fallback,
+    );
+    expect(cfg.rerankBaseUrl).toBe("https://rerank.binding/v1");
+    expect(cfg.rerankApiKey).toBe("");
+    expect(cfg.rerankModel).toBe("");
+  });
+
+  it("respects explicit rerank_enabled=false on the binding and ignores sidecar when binding disabled", () => {
+    const off = resolveLlmConfig(
+      "svc-1",
+      binding({ rerank_base_url: "https://rerank.binding/v1", rerank_model: "m", rerank_enabled: false }),
+      fallback,
+    );
+    expect(off.rerankEnabled).toBe(false);
+    const disabledBinding = resolveLlmConfig(
+      "svc-1",
+      binding({ enabled: false, rerank_base_url: "https://rerank.binding/v1", rerank_model: "m" }),
+      fallback,
+    );
+    expect(disabledBinding.rerankBaseUrl).toBe("https://rerank.global/v1");
+    expect(disabledBinding.rerankApiKey).toBe("global-rerank-key");
+  });
+});
+
+describe("rerank sidecar store", () => {
+  function setup(path: string) {
+    const { db, raw } = createDb({ path: ":memory:" });
+    const store = createLlmBindingStore(db, { rerankSidecarPath: path });
+    return { store, raw };
+  }
+
+  it("drops the old key when base_url changes, clears on explicit null, and keeps on same endpoint", () => {
+    const dir = mkdtempSync(join(tmpdir(), "llm-sidecar-"));
+    const path = join(dir, "llm-bindings.json");
+    const { store, raw } = setup(path);
+    try {
+      store.upsert("svc-1", { mode: "byo", rerank_base_url: "https://a/v1", rerank_api_key: "key-a", rerank_model: "m" });
+      expect(store.get("svc-1")?.rerank_api_key).toBe("key-a");
+
+      // Changing only base_url must not carry the old key over.
+      store.upsert("svc-1", { mode: "byo", rerank_base_url: "https://b/v1" });
+      expect(store.get("svc-1")?.rerank_base_url).toBe("https://b/v1");
+      expect(store.get("svc-1")?.rerank_api_key).toBeNull();
+
+      // Same base_url without api_key preserves the existing key.
+      store.upsert("svc-1", { mode: "byo", rerank_api_key: "key-b" });
+      store.upsert("svc-1", { mode: "byo", rerank_model: "m2" });
+      expect(store.get("svc-1")?.rerank_api_key).toBe("key-b");
+
+      // Explicit null or empty string clears.
+      store.upsert("svc-1", { mode: "byo", rerank_api_key: null });
+      expect(store.get("svc-1")?.rerank_api_key).toBeNull();
+      store.upsert("svc-1", { mode: "byo", rerank_api_key: "key-c" });
+      store.upsert("svc-1", { mode: "byo", rerank_api_key: "" });
+      expect(store.get("svc-1")?.rerank_api_key).toBeNull();
+
+      // File is private and left without temp files.
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+      expect(readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    } finally {
+      raw.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not write the sidecar when the DB upsert fails", () => {
+    const dir = mkdtempSync(join(tmpdir(), "llm-sidecar-dbfail-"));
+    const path = join(dir, "llm-bindings.json");
+    const { store, raw } = setup(path);
+    try {
+      raw.exec(
+        "CREATE TRIGGER fail_llm_binding BEFORE INSERT ON llm_binding BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+      );
+      expect(() =>
+        store.upsert("svc-1", {
+          mode: "byo",
+          rerank_base_url: "https://a/v1",
+          rerank_api_key: "key-a",
+          rerank_model: "m",
+        }),
+      ).toThrow(/boom/);
+      expect(existsSync(path)).toBe(false);
+    } finally {
+      raw.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to the in-memory copy when sidecar writes fail", () => {
+    const dir = mkdtempSync(join(tmpdir(), "llm-sidecar-bad-"));
+    // Point the sidecar at a directory so rename over it fails.
+    const badPath = join(dir, "as-dir");
+    const { store, raw } = setup(badPath);
+    try {
+      store.upsert("svc-1", { mode: "byo", rerank_base_url: "https://a/v1", rerank_api_key: "key-a" });
+      expect(store.get("svc-1")?.rerank_api_key).toBe("key-a");
+      expect(readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+      // Subsequent reads of another instance still see the in-memory copy of this one.
+      expect(store.get("svc-1")?.rerank_base_url).toBe("https://a/v1");
+    } finally {
+      raw.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("resolveLlmConfig keyword gate settings", () => {
+  it("preserves keyword fusion gate settings on resolved bindings", () => {
+    const cfg = resolveLlmConfig("svc-1", binding(), {
+      ...fallback,
+      rewriteKeywordFusion: false,
+      rewriteKeywordGateScore: 7,
+      rewriteBaseWeight: 1.5,
+      rewriteKeywordWeight: 2,
+      rewriteProtectTop1: false,
+    });
+    expect(cfg.rewriteKeywordFusion).toBe(false);
+    expect(cfg.rewriteKeywordGateScore).toBe(7);
+    expect(cfg.rewriteBaseWeight).toBe(1.5);
+    expect(cfg.rewriteKeywordWeight).toBe(2);
+    expect(cfg.rewriteProtectTop1).toBe(false);
   });
 });
