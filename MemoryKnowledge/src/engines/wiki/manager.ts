@@ -194,11 +194,10 @@ export interface SearchOptions {
    */
   embedding?: EmbeddingConfig | null;
   /**
-   * Graph expansion algorithm when hop>0. Default is legacy page PPR,
-   * byte-compatible with baseline behavior. "bfs" is the legacy decayed BFS;
-   * "ppr"/"ppr-pure" select the legacy page graph; "entity-ppr" explicitly
-   * opts into the entity-level graph (requires synthetic entity edges) and
-   * fuses query-matched entity/triple vector seeds + ranked top-K merging.
+   * Graph expansion algorithm when hop>0. Defaults to "entity-ppr" (requires
+   * synthetic entity edges) and fuses query-matched entity/triple vector seeds
+   * + ranked top-K merging. "bfs" is the legacy decayed BFS; "ppr"/"ppr-pure"
+   * select the legacy page graph explicitly.
    */
   graphMode?: "ppr" | "ppr-pure" | "bfs" | "entity-ppr";
   /** Experimental weighted RRF fusion for keyword/expansion lists (default false: safe append-only). */
@@ -217,9 +216,9 @@ export interface SearchOptions {
   rewriteKeywordWeight?: number;
   /** Keep baseline BM25 top1 at index 0 after keyword fusion (default true). */
   rewriteProtectTop1?: boolean;
-  /** Fuse keyword-expanded BM25 hits into the hybrid RRF ranking (default false: parity). */
+  /** Fuse keyword-expanded BM25 hits into the hybrid RRF ranking (default true). */
   hybridKeywordsFusion?: boolean;
-  /** Weight of each keyword-expanded BM25 list in hybrid RRF (default 1). */
+  /** Weight of each keyword-expanded BM25 list in hybrid RRF (default 0.5). */
   hybridKeywordsWeight?: number;
   /** Merge keyword-expanded BM25 top10 candidates into the hybrid rerank pool (default false). */
   hybridKeywordsCandidates?: boolean;
@@ -1715,6 +1714,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     }
 
     const hop = clamp(options.hop ?? DEFAULT_HOP, 0, HOP_LIMIT);
+    const graphMode = options.graphMode ?? (hop > 0 ? "entity-ppr" : undefined);
     const decay = clamp(options.decay ?? DEFAULT_DECAY, 0, 1);
     const minScore = options.minScore ?? DEFAULT_MIN_SCORE;
     const finalLimit = limit > 0 ? limit : DEFAULT_LIMIT;
@@ -1738,17 +1738,18 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const rewriteCfg =
       options.rewrite !== undefined ? options.rewrite : rewriteFromLlmConfig(options.llm);
     const hybridKeywordsFusion =
-      options.hybridKeywordsFusion ?? options.llm?.hybridKeywordsFusion ?? false;
+      options.hybridKeywordsFusion ?? options.llm?.hybridKeywordsFusion ?? true;
     const hybridKeywordsWeightRaw =
-      options.hybridKeywordsWeight ?? options.llm?.hybridKeywordsWeight ?? 1;
+      options.hybridKeywordsWeight ?? options.llm?.hybridKeywordsWeight ?? 0.5;
     const hybridKeywordsWeight = Number.isFinite(hybridKeywordsWeightRaw)
       ? Math.max(0, hybridKeywordsWeightRaw)
-      : 1;
+      : 0.5;
     const hybridKeywordsCandidates =
       options.hybridKeywordsCandidates ?? options.llm?.hybridKeywordsCandidates ?? false;
-    // Deterministic keyword expansion still requires an explicit opt-in
-    // (rewriteEnabled/rewrite config or a caller-supplied keyword option);
-    // default search keeps the pre-rewrite BM25 results byte-identical.
+    // A caller-supplied rewrite/keyword option opts in explicitly. Hybrid
+    // keyword fusion (on by default) also opts in, but when no rewrite config
+    // or options are supplied keyword expansion is withheld from pure BM25
+    // paths so baseline BM25 output stays byte-identical.
     const explicitRewriteOptIn =
       (options.rewrite !== undefined && options.rewrite !== null) ||
       options.keywordsSource !== undefined ||
@@ -2467,11 +2468,12 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
           const maxSeed = seedList.reduce((m, s) => Math.max(m, s.score), 0);
           return rerankPprWithQuery(candidateBfsHits, pprAll, relevance, maxSeed * decay);
         };
-        // Explicit opt-in only: default graph expansion stays identical to
-        // baseline. entity-ppr fuses query-matched entity/triple vector seeds
-        // from the sidecar when available and ranks discoveries into top-K.
-        const useEntityPpr = options.graphMode === "entity-ppr";
-        if (options.graphMode === "bfs") {
+        // Graph mode defaults to entity-ppr when hop>0 unless the caller
+        // selects ppr/ppr-pure/bfs. entity-ppr fuses query-matched
+        // entity/triple vector seeds from the sidecar and ranks discoveries
+        // into top-K.
+        const useEntityPpr = graphMode === "entity-ppr";
+        if (graphMode === "bfs") {
           hits = bfsHits;
         } else if (useEntityPpr) {
           // When rerank succeeded, entity-ppr must expand/rank from the
@@ -2607,7 +2609,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
               ? entityHitsForFusion
               : entityHitsForFusion.map((h) => scaleHit(h, entityPprEntityScale));
           const entityPprRerankActive =
-            entityPprRerank && options.graphMode === "entity-ppr" && rerankCfg !== null;
+            entityPprRerank && graphMode === "entity-ppr" && rerankCfg !== null;
           const entityFusionLimit = entityPprRerankActive
             ? Math.max(finalLimit, entityPprRerankCandidates)
             : finalLimit;
@@ -2677,7 +2679,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
               : entityBfsHits;
           }
         } else {
-          hits = pagePprForQuery(options.graphMode === "ppr-pure");
+          hits = pagePprForQuery(graphMode === "ppr-pure");
         }
       } catch (err) {
         log.warn("图扩展失败，降级为直接命中", { name, error: String(err) });
@@ -2704,7 +2706,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       // reranked seeds) dominates the frozen reorder so the two passes do not
       // fight / double-rerank each other.
       const entityHopSafe =
-        options.graphMode === "entity-ppr" && hop > 0 && entityPprRankOrder !== null;
+        graphMode === "entity-ppr" && hop > 0 && entityPprRankOrder !== null;
       const orderIds = entityHopSafe ? entityPprRankOrder! : rerankOrderIds;
       const rankMap = new Map<string, number>();
       orderIds.forEach((id, index) => {
@@ -2743,7 +2745,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
 
     if (
       entityPprStructuralFilter &&
-      options.graphMode === "entity-ppr" &&
+      graphMode === "entity-ppr" &&
       hits.length > 0
     ) {
       hits = hits.filter((h) => !isEntityPprStructuralPage(metaById.get(h.id)));

@@ -84,6 +84,37 @@ describe("search feature integration", () => {
     expect(degraded.results.map((r) => r.score)).toEqual(baseline.results.map((r) => r.score));
     expect(degraded.timings?.rerankMs).toBeGreaterThanOrEqual(0);
     expect(degraded.timings?.rewriteMs).toBeGreaterThanOrEqual(0);
+
+    // Default-on listwise rerank / rewrite with no LLM credentials must fall
+    // back to baseline rather than throwing or blocking search.
+    const noCredentials: LlmConfig = {
+      ...llm,
+      baseUrl: "",
+      apiKey: "",
+      rerankEnabled: true,
+      rerankMode: "listwise",
+      rerankFusion: "full",
+      rewriteEnabled: true,
+      rewriteMode: "keywords",
+      rewriteKeywordsSource: "deterministic",
+      rewriteKeywordFusion: true,
+      rewriteKeywordGateScore: 11,
+      rewriteBaseWeight: 2,
+      rewriteKeywordWeight: 1,
+      rewriteProtectTop1: true,
+      hybridKeywordsFusion: true,
+      hybridKeywordsWeight: 0.5,
+    };
+    const missingConfig = await mgr.search("w", "Alpha SharedWidget", 10, {
+      embedding: null,
+      llm: noCredentials,
+    });
+    expect(missingConfig.results.map((r) => r.path)).toEqual(
+      baseline.results.map((r) => r.path),
+    );
+    expect(missingConfig.results.map((r) => r.score)).toEqual(
+      baseline.results.map((r) => r.score),
+    );
   });
 
   it("keeps the full FTS BM25 seed list when no seedLimit is given (baseline parity)", async () => {
@@ -563,13 +594,14 @@ describe("search feature integration", () => {
     expect(g.nodes.some((n) => n.id.startsWith("entity:"))).toBe(false);
     expect(g.edges.some((e) => e.source.startsWith("entity:") || e.target.startsWith("entity:"))).toBe(false);
 
-    // Default graph mode is unchanged: no entity-PPR traversal unless explicitly requested.
+    // Explicit legacy ppr stays unchanged: no entity-PPR traversal.
     const legacy = await mgr.search("w", "Alpha", 10, {
       hop: 2,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
       embedding: null,
+      graphMode: "ppr",
     });
     expect(legacy.results.some((r) => r.path === "wiki/concepts/beta.md")).toBe(false);
 
@@ -588,6 +620,31 @@ describe("search feature integration", () => {
     expect(beta).toBeDefined();
     expect(beta!.hop).toBe(2);
     expect(beta!.score).toBeGreaterThan(0);
+
+    // hop>0 without graphMode defaults to entity-ppr.
+    const defaultRes = await mgr.search("w", "Alpha", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding: null,
+    });
+    expect(defaultRes.results.map((r) => r.path)).toEqual(res.results.map((r) => r.path));
+    expect(defaultRes.results.map((r) => r.score)).toEqual(res.results.map((r) => r.score));
+
+    // hop=0 never reaches graph expansion, regardless of graphMode.
+    const hop0 = await mgr.search("w", "Alpha", 10, {
+      hop: 0,
+      embedding: null,
+    });
+    const hop0Entity = await mgr.search("w", "Alpha", 10, {
+      hop: 0,
+      embedding: null,
+      graphMode: "entity-ppr",
+    });
+    expect(hop0.results.map((r) => ({ path: r.path, score: r.score }))).toEqual(
+      hop0Entity.results.map((r) => ({ path: r.path, score: r.score })),
+    );
 
     // With seedDecay=1 the page-PPR baseline is preserved verbatim as the
     // prefix; extras only fill unused slots.
@@ -849,7 +906,7 @@ describe("search feature integration", () => {
     expect(edges.some((e) => e.source_file === "spec.md")).toBe(true);
   });
 
-  it("backfill writes only synthetic entity edges and keeps default retrieval byte-identical", async () => {
+  it("backfill writes only synthetic entity edges and keeps explicit legacy retrieval byte-identical", async () => {
     const { root, dataDir, mgr } = setup();
     cleanup = () => {
       mgr.remove("w");
@@ -859,16 +916,16 @@ describe("search feature integration", () => {
     await mgr.reindex("w");
     const snapshot = async () => {
       const out: Record<string, unknown> = {};
-      for (const graphMode of [undefined, "ppr", "ppr-pure", "bfs"] as const) {
+      for (const graphMode of ["ppr", "ppr-pure", "bfs"] as const) {
         const res = await mgr.search("w", "Alpha", 10, {
           hop: 2,
           decay: 0.8,
           minScore: 0.01,
           seedLimit: 1,
           embedding: null,
-          ...(graphMode ? { graphMode } : {}),
+          graphMode,
         });
-        out[graphMode ?? "default"] = res.results.map((r) => ({ path: r.path, score: r.score, hop: r.hop }));
+        out[graphMode] = res.results.map((r) => ({ path: r.path, score: r.score, hop: r.hop }));
       }
       return out;
     };
@@ -910,6 +967,7 @@ describe("search feature integration", () => {
         minScore: 0.01,
         seedLimit: 1,
         embedding: null,
+        graphMode: "ppr",
       })).results.map((r) => ({ path: r.path, score: r.score, hop: r.hop }));
     const before = await snapshot();
     const analysis =
@@ -996,31 +1054,61 @@ describe("search feature integration", () => {
     await mgr.reindex("w", embedding);
     expect(readEntityVectors(root)?.entries.length).toBe(sidecar?.entries.length);
 
-    // Default graph mode stays closed: entity/triple vector seeds only activate
-    // when entity-ppr is explicitly requested.
+    // Entity-ppr keeps entity/triple vector seeds closed at the default weight
+    // 0: only entityPprVectorSeedWeight > 0 activates them.
     const closed = await mgr.search("w", "SharedWidget routing", 10, {
       hop: 2,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
       embedding,
+      rewrite: null,
+      graphMode: "entity-ppr",
     });
-    expect(closed.results[0].path).toBe("wiki/concepts/alpha.md");
-    expect(closed.results.some((r) => r.path === "wiki/concepts/beta.md")).toBe(false);
+    const shape = (r: typeof closed) =>
+      r.results.map((h) => ({ path: h.path, score: h.score, hop: h.hop }));
 
-    // Explicit entity-ppr embeds the query, takes top-K entity/triple nodes as
-    // extra PPR seeds and ranks the two-hop Beta page into top-K.
+    // Entity-ppr with vector seeds enabled embeds the query, takes top-K
+    // entity/triple nodes as extra PPR seeds and ranks the two-hop Beta page
+    // into top-K.
     const res = await mgr.search("w", "SharedWidget routing", 10, {
       hop: 2,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
       embedding,
+      rewrite: null,
       graphMode: "entity-ppr",
       entityPprVectorSeedWeight: 1,
     });
     expect(res.results[0].path).toBe("wiki/concepts/beta.md");
     expect(res.results.some((r) => r.path === "wiki/concepts/alpha.md")).toBe(true);
+
+    // hop>0 without graphMode defaults to entity-ppr (same result as explicit).
+    const defaultRes = await mgr.search("w", "SharedWidget routing", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding,
+      rewrite: null,
+      entityPprVectorSeedWeight: 1,
+    });
+    expect(shape(defaultRes)).toEqual(shape(res));
+
+    // Without the sidecar, weight 1 falls back to the weight-0 result.
+    rmSync(entityVectorsPath(root));
+    const noSidecar = await mgr.search("w", "SharedWidget routing", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding,
+      rewrite: null,
+      graphMode: "entity-ppr",
+      entityPprVectorSeedWeight: 1,
+    });
+    expect(shape(noSidecar)).toEqual(shape(closed));
   });
 
   it("uses baseline BM25 page seeds for entity-ppr expansion when embedding is enabled", async () => {
@@ -1151,8 +1239,7 @@ describe("search feature integration", () => {
       embedding: null,
       graphMode: "ppr",
     });
-    // Default graph mode stays on the existing PPR path.
-    expect(defaultRes.results.map((r) => r.path)).toEqual(pprRes.results.map((r) => r.path));
+    // Explicit legacy ppr remains available.
     expect(pprRes.results.map((r) => r.path)).toContain("wiki/index.md");
 
     // Default structural filter is off (2b85a9b parity): structural pages stay.
@@ -1163,6 +1250,9 @@ describe("search feature integration", () => {
       embedding: null,
       graphMode: "entity-ppr",
     });
+    // Default graph mode for hop>0 is entity-ppr.
+    expect(defaultRes.results.map((r) => r.path)).toEqual(entityDefaultRes.results.map((r) => r.path));
+    expect(defaultRes.results.map((r) => r.score)).toEqual(entityDefaultRes.results.map((r) => r.score));
     expect(entityDefaultRes.results.map((r) => r.path)).toContain("wiki/index.md");
 
     const entityRes = await mgr.search("w", "SharedWidget", 5, {
@@ -1375,6 +1465,14 @@ describe("search feature integration", () => {
       res.results.map((r) => ({ path: r.path, score: r.score, hop: r.hop }));
     expect(shape(defaults)).toEqual(shape(explicit012));
 
+    const defaultMode = await mgr.search("w", "decaytoken", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0,
+      embedding: null,
+    });
+    expect(shape(defaultMode)).toEqual(shape(defaults));
+
     const noDecay = await mgr.search("w", "decaytoken", 10, {
       ...baseOpts,
       entityPprSeedDecay: 1,
@@ -1384,14 +1482,14 @@ describe("search feature integration", () => {
     expect(seedScore(defaults)).toBeLessThan(seedScore(noDecay));
 
     // Non-entity modes ignore entityPprSeedDecay entirely (35e parity).
-    for (const graphMode of [undefined, "ppr", "ppr-pure", "bfs"] as const) {
+    for (const graphMode of ["ppr", "ppr-pure", "bfs"] as const) {
       const opts = {
         hop: 2,
         decay: 0.8,
         minScore: 0.01,
         seedLimit: 1,
         embedding: null,
-        ...(graphMode ? { graphMode } : {}),
+        graphMode,
       };
       const plain = await mgr.search("w", "decaytoken", 10, opts);
       const withDecay = await mgr.search("w", "decaytoken", 10, {
@@ -1714,20 +1812,35 @@ describe("search feature integration", () => {
       });
       const hybridDefault = await mgr.search("w", "缓存如何设计", 5, { embedding: embeddingCfg });
       expect(hybridBase.results.length).toBeGreaterThan(0);
-      expect(hybridDefault.results.map((r) => r.path)).toEqual(
+      // Hybrid keyword fusion is on by default (weight 0.5): it adds
+      // keyword-expanded BM25 lists as extra weighted RRF rankings.
+      expect(hybridDefault.results.map((r) => r.path)).not.toEqual(
         hybridBase.results.map((r) => r.path),
       );
-      expect(hybridDefault.results.map((r) => r.score)).toEqual(
+      expect(hybridDefault.results.map((r) => r.path)).toContain("wiki/concepts/hidden.md");
+      const hybridOff = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: embeddingCfg,
+        hybridKeywordsFusion: false,
+      });
+      expect(hybridOff.results.map((r) => r.path)).toEqual(
+        hybridBase.results.map((r) => r.path),
+      );
+      expect(hybridOff.results.map((r) => r.score)).toEqual(
         hybridBase.results.map((r) => r.score),
       );
 
-      // Opt-in hybrid keyword fusion adds keyword-expanded BM25 lists as
-      // extra weighted RRF rankings before reranking/graph expansion.
+      // Explicit opt-in reproduces the default behavior.
       const hybridOn = await mgr.search("w", "缓存如何设计", 5, {
         embedding: embeddingCfg,
         rewrite: { mode: "keywords", keywordsSource: "deterministic" },
         hybridKeywordsFusion: true,
       });
+      expect(hybridOn.results.map((r) => r.path)).toEqual(
+        hybridDefault.results.map((r) => r.path),
+      );
+      expect(hybridOn.results.map((r) => r.score)).toEqual(
+        hybridDefault.results.map((r) => r.score),
+      );
       expect(hybridOn.results.map((r) => r.path)).not.toEqual(
         hybridBase.results.map((r) => r.path),
       );
@@ -1778,6 +1891,7 @@ describe("search feature integration", () => {
       const candidatesNoRerank = await mgr.search("w", "缓存如何设计", 5, {
         embedding: embeddingCfg,
         rewrite: { mode: "keywords", keywordsSource: "deterministic" },
+        hybridKeywordsFusion: false,
         hybridKeywordsCandidates: true,
       });
       expect(candidatesNoRerank.results.map((r) => r.path)).toEqual(
@@ -1785,6 +1899,18 @@ describe("search feature integration", () => {
       );
       expect(candidatesNoRerank.results.map((r) => r.score)).toEqual(
         hybridBase.results.map((r) => r.score),
+      );
+      // Even with default hybrid keyword fusion on, the candidate knob alone
+      // does not change ordering while rerank is off.
+      const candidatesNoRerankDefault = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: embeddingCfg,
+        hybridKeywordsCandidates: true,
+      });
+      expect(candidatesNoRerankDefault.results.map((r) => r.path)).toEqual(
+        hybridDefault.results.map((r) => r.path),
+      );
+      expect(candidatesNoRerankDefault.results.map((r) => r.score)).toEqual(
+        hybridDefault.results.map((r) => r.score),
       );
 
       const rerankChat = vi.fn(async (params: { prompt?: string }) => {
@@ -1812,6 +1938,7 @@ describe("search feature integration", () => {
         embedding: embeddingCfg,
         rewrite: { mode: "keywords", keywordsSource: "deterministic" },
         rerank: listwiseRerank("hybrid-cand-off"),
+        hybridKeywordsFusion: false,
       });
       const rerankOnlyPrompts = rerankChat.mock.calls
         .map((c) => String((c[0] as { prompt?: string }).prompt ?? ""))
@@ -1826,6 +1953,7 @@ describe("search feature integration", () => {
         embedding: embeddingCfg,
         rewrite: { mode: "keywords", keywordsSource: "deterministic" },
         rerank: listwiseRerank("hybrid-cand-on"),
+        hybridKeywordsFusion: false,
         hybridKeywordsCandidates: true,
       });
       const rerankWithPrompts = rerankChat.mock.calls

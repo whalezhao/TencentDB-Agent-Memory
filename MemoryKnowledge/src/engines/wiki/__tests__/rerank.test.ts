@@ -27,11 +27,17 @@ describe("rerank", () => {
       rerankFromLlmConfig({ ...baseLlm, rerankBaseUrl: "https://r.example/v1", rerankModel: "m" }),
     ).toBeNull();
     expect(
-      rerankFromLlmConfig({ ...baseLlm, rerankEnabled: true, rerankModel: "m" }),
+      rerankFromLlmConfig({
+        ...baseLlm,
+        rerankEnabled: true,
+        rerankMode: "endpoint",
+        rerankModel: "m",
+      }),
     ).toBeNull();
     const cfg = rerankFromLlmConfig({
       ...baseLlm,
       rerankEnabled: true,
+      rerankMode: "endpoint",
       rerankBaseUrl: "https://r.example/v1/",
       rerankApiKey: "rk",
       rerankModel: "bge-reranker-v2-m3",
@@ -40,7 +46,7 @@ describe("rerank", () => {
     expect(cfg).toMatchObject({ baseUrl: "https://r.example/v1/", apiKey: "rk", model: "bge-reranker-v2-m3" });
   });
 
-  it("builds listwise mode from the existing chat LLM config with a 30s default timeout", () => {
+  it("builds listwise mode by default from the existing chat LLM config with a 30s default timeout", () => {
     expect(
       rerankFromLlmConfig({ ...baseLlm, rerankEnabled: true, rerankMode: "listwise" }),
     ).toMatchObject({
@@ -50,12 +56,17 @@ describe("rerank", () => {
       model: "chat",
       timeoutMs: 30000,
     });
+    expect(rerankFromLlmConfig({ ...baseLlm, rerankEnabled: true })).toMatchObject({
+      mode: "listwise",
+      fusionMode: "full",
+    });
     expect(
       rerankFromLlmConfig({ ...baseLlm, baseUrl: "", rerankEnabled: true, rerankMode: "listwise" }),
     ).toBeNull();
     const endpoint = rerankFromLlmConfig({
       ...baseLlm,
       rerankEnabled: true,
+      rerankMode: "endpoint",
       rerankBaseUrl: "https://r.example/v1",
       rerankModel: "m",
     });
@@ -320,8 +331,10 @@ describe("rerank", () => {
     expect(out.hits.map((h) => h.score)).toEqual([10, 8, 6, 4]);
   });
 
-  it("maps fusion env vars and defaults into listwise rerank config", () => {
+  it("maps fusion and rerank env vars and defaults into listwise rerank config", () => {
     const keys = [
+      "LLM_RERANK_ENABLED",
+      "LLM_RERANK_MODE",
       "LLM_RERANK_FUSION",
       "LLM_RERANK_BASE_WEIGHT",
       "LLM_RERANK_LLM_WEIGHT",
@@ -330,7 +343,9 @@ describe("rerank", () => {
     try {
       for (const k of keys) delete process.env[k];
       const defaults = loadConfig().llm;
-      expect(defaults.rerankFusion).toBe("rrf");
+      expect(defaults.rerankEnabled).toBe(true);
+      expect(defaults.rerankMode).toBe("listwise");
+      expect(defaults.rerankFusion).toBe("full");
       expect(defaults.rerankBaseWeight).toBe(1);
       expect(defaults.rerankLlmWeight).toBe(1);
       expect(
@@ -341,17 +356,21 @@ describe("rerank", () => {
         }),
       ).toMatchObject({
         mode: "listwise",
-        fusionMode: "rrf",
+        fusionMode: "full",
         baseWeight: 1,
         llmWeight: 1,
         rrfK: 60,
       });
 
-      process.env.LLM_RERANK_FUSION = "full";
+      process.env.LLM_RERANK_ENABLED = "false";
+      process.env.LLM_RERANK_MODE = "endpoint";
+      process.env.LLM_RERANK_FUSION = "rrf";
       process.env.LLM_RERANK_BASE_WEIGHT = "2";
       process.env.LLM_RERANK_LLM_WEIGHT = "0.5";
       const env = loadConfig().llm;
-      expect(env.rerankFusion).toBe("full");
+      expect(env.rerankEnabled).toBe(false);
+      expect(env.rerankMode).toBe("endpoint");
+      expect(env.rerankFusion).toBe("rrf");
       expect(env.rerankBaseWeight).toBe(2);
       expect(env.rerankLlmWeight).toBe(0.5);
       expect(
@@ -365,7 +384,7 @@ describe("rerank", () => {
         }),
       ).toMatchObject({
         mode: "listwise",
-        fusionMode: "full",
+        fusionMode: "rrf",
         baseWeight: 2,
         llmWeight: 0.5,
       });
@@ -411,8 +430,8 @@ describe("rerank", () => {
       expect(defaults.entityPprSeedFloor).toBe(0);
       expect(defaults.entityPprPageScale).toBe(1);
       expect(defaults.entityPprEntityScale).toBe(1);
-      expect(defaults.hybridKeywordsFusion).toBe(false);
-      expect(defaults.hybridKeywordsWeight).toBe(1);
+      expect(defaults.hybridKeywordsFusion).toBe(true);
+      expect(defaults.hybridKeywordsWeight).toBe(0.5);
       expect(defaults.hybridKeywordsCandidates).toBe(false);
       expect(defaults.entityPprRerank).toBe(false);
       expect(defaults.entityPprRerankCandidates).toBe(20);
@@ -423,7 +442,13 @@ describe("rerank", () => {
       expect(defaults.entityPprBm25Seeds).toBe(true);
       expect(defaults.rewriteKeywordTailReplace).toBe(false);
       expect(
-        rerankFromLlmConfig({ ...baseLlm, rerankEnabled: true, rerankBaseUrl: "https://r.example/v1", rerankModel: "m" }),
+        rerankFromLlmConfig({
+          ...baseLlm,
+          rerankEnabled: true,
+          rerankMode: "endpoint",
+          rerankBaseUrl: "https://r.example/v1",
+          rerankModel: "m",
+        }),
       ).toMatchObject({ hybridSafe: true, hybridGateScore: 12 });
 
       process.env.LLM_RERANK_HYBRID_SAFE = "false";
@@ -434,8 +459,8 @@ describe("rerank", () => {
       process.env.LLM_ENTITY_PPR_SEED_FLOOR = "0.4";
       process.env.LLM_ENTITY_PPR_PAGE_SCALE = "2";
       process.env.LLM_ENTITY_PPR_ENTITY_SCALE = "3";
-      process.env.LLM_HYBRID_KEYWORDS_FUSION = "true";
-      process.env.LLM_HYBRID_KEYWORDS_WEIGHT = "0.5";
+      process.env.LLM_HYBRID_KEYWORDS_FUSION = "false";
+      process.env.LLM_HYBRID_KEYWORDS_WEIGHT = "0.25";
       process.env.LLM_HYBRID_KEYWORDS_CANDIDATES = "true";
       process.env.LLM_ENTITY_PPR_RERANK = "true";
       process.env.LLM_ENTITY_PPR_RERANK_CANDIDATES = "7";
@@ -454,8 +479,8 @@ describe("rerank", () => {
       expect(env.entityPprSeedFloor).toBe(0.4);
       expect(env.entityPprPageScale).toBe(2);
       expect(env.entityPprEntityScale).toBe(3);
-      expect(env.hybridKeywordsFusion).toBe(true);
-      expect(env.hybridKeywordsWeight).toBe(0.5);
+      expect(env.hybridKeywordsFusion).toBe(false);
+      expect(env.hybridKeywordsWeight).toBe(0.25);
       expect(env.hybridKeywordsCandidates).toBe(true);
       expect(env.entityPprRerank).toBe(true);
       expect(env.entityPprRerankCandidates).toBe(7);
@@ -469,12 +494,79 @@ describe("rerank", () => {
         rerankFromLlmConfig({
           ...baseLlm,
           rerankEnabled: true,
+          rerankMode: "endpoint",
           rerankBaseUrl: "https://r.example/v1",
           rerankModel: "m",
           rerankHybridSafe: env.rerankHybridSafe,
           rerankHybridGateScore: env.rerankHybridGateScore,
         }),
       ).toMatchObject({ hybridSafe: false, hybridGateScore: 3 });
+    } finally {
+      for (const k of keys) {
+        if (prev[k] === undefined) delete process.env[k];
+        else process.env[k] = prev[k]!;
+      }
+    }
+  });
+
+  it("defaults rewrite, answer and hybrid keyword knobs on with env overrides", () => {
+    const keys = [
+      "LLM_REWRITE_ENABLED",
+      "LLM_REWRITE_MODE",
+      "LLM_REWRITE_KEYWORDS_SOURCE",
+      "LLM_REWRITE_KEYWORD_FUSION",
+      "LLM_REWRITE_KEYWORD_GATE_SCORE",
+      "LLM_REWRITE_BASE_WEIGHT",
+      "LLM_REWRITE_KEYWORD_WEIGHT",
+      "LLM_REWRITE_PROTECT_TOP1",
+      "LLM_ANSWER_ENABLED",
+      "LLM_HYBRID_KEYWORDS_FUSION",
+      "LLM_HYBRID_KEYWORDS_WEIGHT",
+    ] as const;
+    const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    try {
+      for (const k of keys) delete process.env[k];
+      const defaults = loadConfig().llm;
+      expect(defaults.rerankEnabled).toBe(true);
+      expect(defaults.rerankMode).toBe("listwise");
+      expect(defaults.rerankFusion).toBe("full");
+      expect(defaults.rewriteEnabled).toBe(true);
+      expect(defaults.rewriteMode).toBe("keywords");
+      expect(defaults.rewriteKeywordsSource).toBe("deterministic");
+      expect(defaults.rewriteWeightedFusion).toBe(false);
+      expect(defaults.rewriteKeywordTailReplace).toBe(false);
+      expect(defaults.rewriteKeywordFusion).toBe(true);
+      expect(defaults.rewriteKeywordGateScore).toBe(11);
+      expect(defaults.rewriteBaseWeight).toBe(2);
+      expect(defaults.rewriteKeywordWeight).toBe(1);
+      expect(defaults.rewriteProtectTop1).toBe(true);
+      expect(defaults.hybridKeywordsFusion).toBe(true);
+      expect(defaults.hybridKeywordsWeight).toBe(0.5);
+      expect(defaults.answerEnabled).toBe(true);
+
+      process.env.LLM_REWRITE_ENABLED = "false";
+      process.env.LLM_REWRITE_MODE = "hyde";
+      process.env.LLM_REWRITE_KEYWORDS_SOURCE = "llm";
+      process.env.LLM_REWRITE_KEYWORD_FUSION = "false";
+      process.env.LLM_REWRITE_KEYWORD_GATE_SCORE = "7";
+      process.env.LLM_REWRITE_BASE_WEIGHT = "1.5";
+      process.env.LLM_REWRITE_KEYWORD_WEIGHT = "2";
+      process.env.LLM_REWRITE_PROTECT_TOP1 = "false";
+      process.env.LLM_ANSWER_ENABLED = "false";
+      process.env.LLM_HYBRID_KEYWORDS_FUSION = "false";
+      process.env.LLM_HYBRID_KEYWORDS_WEIGHT = "0.2";
+      const env = loadConfig().llm;
+      expect(env.rewriteEnabled).toBe(false);
+      expect(env.rewriteMode).toBe("hyde");
+      expect(env.rewriteKeywordsSource).toBe("llm");
+      expect(env.rewriteKeywordFusion).toBe(false);
+      expect(env.rewriteKeywordGateScore).toBe(7);
+      expect(env.rewriteBaseWeight).toBe(1.5);
+      expect(env.rewriteKeywordWeight).toBe(2);
+      expect(env.rewriteProtectTop1).toBe(false);
+      expect(env.answerEnabled).toBe(false);
+      expect(env.hybridKeywordsFusion).toBe(false);
+      expect(env.hybridKeywordsWeight).toBe(0.2);
     } finally {
       for (const k of keys) {
         if (prev[k] === undefined) delete process.env[k];

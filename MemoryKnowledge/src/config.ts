@@ -64,9 +64,9 @@ export interface LlmConfig {
   embeddingQueryTimeoutMs?: number;
   /** Enrich entity/triple vector text with page titles and relations (env LLM_ENTITY_VECTOR_ENRICH, default true). */
   entityVectorEnrich?: boolean;
-  /** Optional rerank (endpoint or listwise). Disabled unless explicitly enabled. */
+  /** Optional rerank (endpoint or listwise). Enabled by default; degrades gracefully when unreachable/unconfigured. */
   rerankEnabled?: boolean;
-  /** endpoint (default, OpenAI-compatible `POST {baseUrl}/rerank`) | listwise (chat LLM). */
+  /** listwise (default, chat LLM) | endpoint (OpenAI-compatible `POST {baseUrl}/rerank`, still opt-in). */
   rerankMode?: "endpoint" | "listwise";
   rerankBaseUrl?: string;
   rerankApiKey?: string;
@@ -75,13 +75,13 @@ export interface LlmConfig {
   rerankTopN?: number;
   /** Listwise rerank max output tokens (env LLM_RERANK_MAX_OUTPUT_TOKENS, default 4096). */
   rerankMaxOutputTokens?: number;
-  /** Listwise fusion mode: rrf (default, weighted RRF) | full (legacy listwise order). */
+  /** Listwise fusion mode: full (default, full rerank adoption) | rrf (weighted RRF). */
   rerankFusion?: "rrf" | "full";
   /** RRF weight for original retrieval rank (default 1). */
   rerankBaseWeight?: number;
   /** RRF weight for LLM rank (default 1). */
   rerankLlmWeight?: number;
-  /** Optional LLM query rewrite / keyword expansion (uses the chat LLM). */
+  /** Optional LLM query rewrite / keyword expansion (enabled by default; degrades when chat LLM is unavailable). */
   rewriteEnabled?: boolean;
   /** keyword (legacy, default) | hyde | multiquery. */
   rewriteMode?: "keywords" | "hyde" | "multiquery";
@@ -105,9 +105,9 @@ export interface LlmConfig {
   rewriteKeywordWeight?: number;
   /** Keep baseline BM25 top1 at index 0 after keyword fusion (env LLM_REWRITE_PROTECT_TOP1, default true). */
   rewriteProtectTop1?: boolean;
-  /** Fuse keyword-expanded BM25 hits into the hybrid RRF ranking (env LLM_HYBRID_KEYWORDS_FUSION, default false). */
+  /** Fuse keyword-expanded BM25 hits into the hybrid RRF ranking (env LLM_HYBRID_KEYWORDS_FUSION, default true). */
   hybridKeywordsFusion?: boolean;
-  /** Weight of each keyword-expanded BM25 list in hybrid RRF (env LLM_HYBRID_KEYWORDS_WEIGHT, default 1). */
+  /** Weight of each keyword-expanded BM25 list in hybrid RRF (env LLM_HYBRID_KEYWORDS_WEIGHT, default 0.5). */
   hybridKeywordsWeight?: number;
   /** Merge keyword-expanded BM25 top10 candidates into the hybrid rerank candidate pool (env LLM_HYBRID_KEYWORDS_CANDIDATES, default false). */
   hybridKeywordsCandidates?: boolean;
@@ -367,18 +367,18 @@ export function loadConfig(): ServiceConfig {
       embeddingBatchSize: envOptionalInt("LLM_EMBEDDING_BATCH_SIZE"),
       embeddingQueryTimeoutMs: envOptionalInt("LLM_EMBEDDING_QUERY_TIMEOUT_MS"),
       entityVectorEnrich: envBool("LLM_ENTITY_VECTOR_ENRICH", true),
-      rerankEnabled: envBool("LLM_RERANK_ENABLED", false),
-      rerankMode: env("LLM_RERANK_MODE", "endpoint") === "listwise" ? "listwise" : "endpoint",
+      rerankEnabled: envBool("LLM_RERANK_ENABLED", true),
+      rerankMode: env("LLM_RERANK_MODE", "listwise") === "endpoint" ? "endpoint" : "listwise",
       rerankBaseUrl: env("LLM_RERANK_BASE_URL", ""),
       rerankApiKey: env("LLM_RERANK_API_KEY", ""),
       rerankModel: env("LLM_RERANK_MODEL", ""),
       rerankTimeoutMs: envOptionalInt("LLM_RERANK_TIMEOUT_MS"),
       rerankTopN: envInt("LLM_RERANK_TOP_N", 20),
       rerankMaxOutputTokens: envOptionalInt("LLM_RERANK_MAX_OUTPUT_TOKENS"),
-      rerankFusion: env("LLM_RERANK_FUSION", "rrf").toLowerCase() === "full" ? "full" : "rrf",
+      rerankFusion: env("LLM_RERANK_FUSION", "full").toLowerCase() === "rrf" ? "rrf" : "full",
       rerankBaseWeight: envNumber("LLM_RERANK_BASE_WEIGHT", 1),
       rerankLlmWeight: envNumber("LLM_RERANK_LLM_WEIGHT", 1),
-      rewriteEnabled: envBool("LLM_REWRITE_ENABLED", false),
+      rewriteEnabled: envBool("LLM_REWRITE_ENABLED", true),
       rewriteMode:
         env("LLM_REWRITE_MODE", "keywords") === "hyde"
           ? "hyde"
@@ -399,8 +399,8 @@ export function loadConfig(): ServiceConfig {
       rewriteBaseWeight: envNumber("LLM_REWRITE_BASE_WEIGHT", 2),
       rewriteKeywordWeight: envNumber("LLM_REWRITE_KEYWORD_WEIGHT", 1),
       rewriteProtectTop1: envBool("LLM_REWRITE_PROTECT_TOP1", true),
-      hybridKeywordsFusion: envBool("LLM_HYBRID_KEYWORDS_FUSION", false),
-      hybridKeywordsWeight: envNumber("LLM_HYBRID_KEYWORDS_WEIGHT", 1),
+      hybridKeywordsFusion: envBool("LLM_HYBRID_KEYWORDS_FUSION", true),
+      hybridKeywordsWeight: envNumber("LLM_HYBRID_KEYWORDS_WEIGHT", 0.5),
       hybridKeywordsCandidates: envBool("LLM_HYBRID_KEYWORDS_CANDIDATES", false),
       rerankHybridSafe: envBool("LLM_RERANK_HYBRID_SAFE", true),
       rerankHybridGateScore: envNumber("LLM_RERANK_HYBRID_GATE_SCORE", 12),
