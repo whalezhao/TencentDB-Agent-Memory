@@ -113,6 +113,42 @@ describe("search feature integration", () => {
     expect(res.timings?.rerankMs).toBeGreaterThanOrEqual(0);
   });
 
+  it("supports LLM listwise rerank over rich documents while preserving the score scale", async () => {
+    const { root, dataDir, mgr } = setup();
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    await mgr.reindex("w");
+    const baseline = await mgr.search("w", "Alpha SharedWidget", 10, { embedding: null });
+    expect(baseline.results.length).toBeGreaterThan(1);
+    let seenPrompt = "";
+    const chat = vi.fn(async (params: { prompt: string }) => {
+      seenPrompt = params.prompt;
+      const count = (params.prompt.match(/^\[\d+\]/gm) ?? []).length;
+      return JSON.stringify(Array.from({ length: count }, (_, i) => count - 1 - i));
+    });
+    const res = await mgr.search("w", "Alpha SharedWidget", 10, {
+      embedding: null,
+      rerank: {
+        mode: "listwise",
+        baseUrl: "https://chat.example/v1",
+        model: "listwise-model",
+        topN: 10,
+        client: { chat },
+      },
+      debugTimings: true,
+    });
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(seenPrompt).toContain("Alpha uses SharedWidget");
+    expect(res.results[0].path).not.toBe(baseline.results[0].path);
+    expect(res.results.map((r) => r.score).sort((a, b) => b - a)).toEqual(
+      baseline.results.map((r) => r.score).sort((a, b) => b - a),
+    );
+    expect(res.timings?.rerankMs).toBeGreaterThanOrEqual(0);
+  });
+
   it("multiquery expansion recalls pages the original BM25 query misses", async () => {
     const { root, dataDir, mgr } = setup();
     cleanup = () => {

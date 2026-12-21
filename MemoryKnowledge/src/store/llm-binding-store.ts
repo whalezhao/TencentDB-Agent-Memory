@@ -356,11 +356,18 @@ export function resolveLlmConfig(
   // key → none, never the deployment global rerank key).
   const rerank = (b: LlmBindingRow | null): Pick<
     LlmConfig,
-    "rerankEnabled" | "rerankBaseUrl" | "rerankApiKey" | "rerankModel" | "rerankTimeoutMs" | "rerankTopN"
+    | "rerankEnabled"
+    | "rerankMode"
+    | "rerankBaseUrl"
+    | "rerankApiKey"
+    | "rerankModel"
+    | "rerankTimeoutMs"
+    | "rerankTopN"
   > => {
     if (b?.rerank_base_url) {
       return {
         rerankEnabled: b.rerank_enabled !== false,
+        rerankMode: fallback.rerankMode,
         rerankBaseUrl: b.rerank_base_url,
         rerankApiKey: b.rerank_api_key ?? "",
         rerankModel: b.rerank_model ?? "",
@@ -370,6 +377,7 @@ export function resolveLlmConfig(
     }
     return {
       rerankEnabled: fallback.rerankEnabled,
+      rerankMode: fallback.rerankMode,
       rerankBaseUrl: fallback.rerankBaseUrl,
       rerankApiKey: fallback.rerankApiKey,
       rerankModel: fallback.rerankModel,

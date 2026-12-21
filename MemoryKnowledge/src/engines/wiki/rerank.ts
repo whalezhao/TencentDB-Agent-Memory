@@ -9,6 +9,28 @@
 import { createHash } from "node:crypto";
 import { LRUCache } from "lru-cache";
 import type { LlmConfig } from "../../config.js";
+import { createLlmClient, type LlmClient, type RawLlmConfig } from "./ingest-v2/llm.js";
+
+export type RerankMode = "endpoint" | "listwise";
+
+export interface RerankFusionInput {
+  /** Candidate indices (0..topN-1) ordered by listwise relevance. */
+  listwiseOrder: number[];
+  /** Candidate indices in original pre-rerank order (0..topN-1). */
+  originalOrder: number[];
+  /** Original scores in original rank order (descending). */
+  originalScores: number[];
+  topN: number;
+}
+
+/**
+ * Pluggable order-fusion hook for listwise rerank (e.g. full replacement,
+ * weighted fusion with original retrieval scores, or promote-only). Returns
+ * the reordered top-N candidate indices; invalid/missing indices are repaired.
+ */
+export type RerankFusion = (input: RerankFusionInput) => number[];
+
+export const rerankFusionFull: RerankFusion = ({ listwiseOrder }) => listwiseOrder;
 
 export interface RerankConfig {
   baseUrl: string;
@@ -17,7 +39,15 @@ export interface RerankConfig {
   timeoutMs?: number;
   /** Number of top fused hits sent to the reranker (default 20). */
   topN?: number;
-  /** Test-only fetch override. */
+  /** endpoint (default, `POST {baseUrl}/rerank`) | listwise (chat LLM). */
+  mode?: RerankMode;
+  /** Chat LLM config used by listwise mode (reuses existing chat LlmConfig). */
+  llm?: LlmConfig;
+  /** Test-only chat client override for listwise mode. */
+  client?: Pick<LlmClient, "chat">;
+  /** Optional fusion strategy for listwise ordering; defaults to full replacement. */
+  fusion?: RerankFusion;
+  /** Test-only fetch override (endpoint mode). */
   fetchImpl?: typeof fetch;
 }
 
@@ -34,9 +64,12 @@ export interface RerankChunk {
 }
 
 const DEFAULT_TIMEOUT_MS = 1800;
+const DEFAULT_LISTWISE_TIMEOUT_MS = 30_000;
 const DEFAULT_TOP_N = 20;
 const DEFAULT_DOC_CHARS = 1400;
+const LISTWISE_MAX_OUTPUT_TOKENS = 1024;
 const cache = new LRUCache<string, number[]>({ max: 256 });
+const listwiseCache = new LRUCache<string, number[]>({ max: 256 });
 
 function tokenCoverage(text: string, tokens: string[]): number {
   if (!text || tokens.length === 0) return 0;
@@ -87,6 +120,21 @@ export function buildRerankDocument(
 /** Effective rerank config from LlmConfig; null unless explicitly enabled + complete. */
 export function rerankFromLlmConfig(llm: LlmConfig | null | undefined): RerankConfig | null {
   if (!llm || llm.rerankEnabled !== true) return null;
+  if (llm.rerankMode === "listwise") {
+    const baseUrl = llm.baseUrl?.trim();
+    const model = llm.model?.trim();
+    const apiKey = llm.apiKey?.trim();
+    if (!baseUrl || !model || !apiKey) return null;
+    return {
+      mode: "listwise",
+      baseUrl,
+      apiKey,
+      model,
+      llm,
+      timeoutMs: llm.rerankTimeoutMs ?? DEFAULT_LISTWISE_TIMEOUT_MS,
+      topN: llm.rerankTopN,
+    };
+  }
   const baseUrl = llm.rerankBaseUrl?.trim();
   const model = llm.rerankModel?.trim();
   if (!baseUrl || !model) return null;
@@ -94,7 +142,7 @@ export function rerankFromLlmConfig(llm: LlmConfig | null | undefined): RerankCo
     baseUrl,
     apiKey: llm.rerankApiKey?.trim() || undefined,
     model,
-    timeoutMs: llm.rerankTimeoutMs,
+    timeoutMs: llm.rerankTimeoutMs ?? DEFAULT_TIMEOUT_MS,
     topN: llm.rerankTopN,
   };
 }
@@ -174,6 +222,130 @@ export async function rerankDocuments(
   }
 }
 
+function toRawLlmConfig(llm: LlmConfig): RawLlmConfig {
+  return {
+    protocol: llm.protocol,
+    provider: llm.provider,
+    apiKey: llm.apiKey,
+    model: llm.model,
+    baseUrl: llm.baseUrl,
+    maxTokens: llm.maxTokens,
+    timeoutMs: llm.timeoutMs,
+    stream: llm.stream,
+  };
+}
+
+/** Parse a listwise JSON index array, tolerating fences/prose/partial output. */
+export function parseListwiseOrder(text: string, expected: number): number[] | null {
+  if (expected <= 0) return [];
+  const cleaned = text.replace(/```(?:json)?/gi, "").trim();
+  const start = cleaned.indexOf("[");
+  const end = cleaned.lastIndexOf("]");
+  let raw: unknown = null;
+  if (start >= 0 && end > start) {
+    try {
+      raw = JSON.parse(cleaned.slice(start, end + 1));
+    } catch {
+      raw = null;
+    }
+  } else {
+    try {
+      raw = JSON.parse(cleaned);
+    } catch {
+      raw = null;
+    }
+  }
+  if (raw && !Array.isArray(raw) && typeof raw === "object") {
+    const r = raw as Record<string, unknown>;
+    for (const key of ["order", "indices", "ranking", "results"]) {
+      if (Array.isArray(r[key])) {
+        raw = r[key];
+        break;
+      }
+    }
+  }
+  let items: unknown[] | null = Array.isArray(raw) ? raw : null;
+  if (!items) {
+    const body = start >= 0 ? cleaned.slice(start + 1, end > start ? end : undefined) : cleaned;
+    const nums = body.match(/-?\d+/g) ?? [];
+    if (nums.length > 0) items = nums;
+  }
+  if (!items) return null;
+  const out: number[] = [];
+  const seen = new Set<number>();
+  for (const item of items) {
+    const n = typeof item === "number" ? item : typeof item === "string" ? Number(item.trim()) : Number.NaN;
+    if (!Number.isInteger(n) || n < 0 || n >= expected || seen.has(n)) continue;
+    seen.add(n);
+    out.push(n);
+  }
+  if (out.length === 0) return null;
+  for (let i = 0; i < expected; i++) if (!seen.has(i)) out.push(i);
+  return out;
+}
+
+function buildListwisePrompt(query: string, documents: string[]): { system: string; prompt: string } {
+  const system =
+    "You are a search result reranker. Given a query and numbered candidate passages, return ONLY a JSON array of 0-based candidate indices ordered from most relevant to least relevant. Include every candidate index exactly once. Do not output explanations or markdown.";
+  const candidates = documents.map((doc, index) => `[${index}] ${doc}`).join("\n\n");
+  return {
+    system,
+    prompt: `Query: ${query}\n\nCandidates:\n${candidates}\n\nReturn the JSON array of candidate indices.`,
+  };
+}
+
+/** Call the chat LLM for a listwise ordering. Returns indices or null on any failure. */
+export async function rerankListwiseOrder(
+  cfg: RerankConfig,
+  query: string,
+  documents: string[],
+): Promise<number[] | null> {
+  if (documents.length === 0) return [];
+  const timeoutMs = Math.max(100, cfg.timeoutMs ?? DEFAULT_LISTWISE_TIMEOUT_MS);
+  const key = createHash("sha256")
+    .update(JSON.stringify(["listwise", cfg.baseUrl, cfg.model, cfg.apiKey ?? "", query, documents]))
+    .digest("hex");
+  const cached = listwiseCache.get(key);
+  if (cached) return [...cached];
+  let client = cfg.client;
+  if (!client) {
+    if (!cfg.llm) return null;
+    try {
+      client = createLlmClient(toRawLlmConfig(cfg.llm));
+    } catch {
+      return null;
+    }
+  }
+  const { system, prompt } = buildListwisePrompt(query, documents);
+  try {
+    const text = await client.chat({
+      system,
+      prompt,
+      maxOutputTokens: LISTWISE_MAX_OUTPUT_TOKENS,
+      temperature: 0,
+      abortSignal: AbortSignal.timeout(timeoutMs),
+      label: "wiki-rerank-listwise",
+    });
+    const order = parseListwiseOrder(text, documents.length);
+    if (order) listwiseCache.set(key, [...order]);
+    return order;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeFusedOrder(order: number[], size: number): number[] {
+  const out: number[] = [];
+  const seen = new Set<number>();
+  for (const index of order) {
+    if (!Number.isInteger(index) || index < 0 || index >= size || seen.has(index)) continue;
+    seen.add(index);
+    out.push(index);
+  }
+  for (let i = 0; i < size; i++) if (!seen.has(i)) out.push(i);
+  return out;
+}
+
 /**
  * Rerank the top-N hits while preserving the original score multiset: the
  * reranker changes order, but scores keep their previous scale so hop/decay and
@@ -186,6 +358,33 @@ export async function rerankHits<T extends RerankHit>(
   documentOf: (hit: T) => string,
 ): Promise<{ hits: T[]; reranked: boolean }> {
   if (!cfg || hits.length <= 1) return { hits, reranked: false };
+  if (cfg.mode === "listwise") {
+    const topN = Math.max(1, Math.min(cfg.topN ?? DEFAULT_TOP_N, hits.length));
+    const top = hits.slice(0, topN);
+    let docs: string[];
+    try {
+      docs = top.map(documentOf);
+    } catch {
+      return { hits, reranked: false };
+    }
+    const listwiseOrder = await rerankListwiseOrder(cfg, query, docs);
+    if (!listwiseOrder) return { hits, reranked: false };
+    const originalOrder = top.map((_, index) => index);
+    const originalScores = top.map((h) => h.score).sort((a, b) => b - a);
+    let fusedOrder = listwiseOrder;
+    if (cfg.fusion) {
+      try {
+        fusedOrder = cfg.fusion({ listwiseOrder, originalOrder, originalScores, topN: top.length });
+      } catch {
+        return { hits, reranked: false };
+      }
+    }
+    const reordered = sanitizeFusedOrder(fusedOrder, top.length).map((index, i) => ({
+      ...top[index]!,
+      score: originalScores[i] ?? top[index]!.score,
+    }));
+    return { hits: [...reordered, ...hits.slice(topN)], reranked: true };
+  }
   const topN = Math.max(1, Math.min(cfg.topN ?? DEFAULT_TOP_N, hits.length));
   const top = hits.slice(0, topN);
   let docs: string[];

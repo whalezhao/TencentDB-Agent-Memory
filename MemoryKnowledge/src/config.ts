@@ -62,8 +62,10 @@ export interface LlmConfig {
   embeddingBatchSize?: number;
   /** Per-query embedding budget (ms); timeout falls back to BM25 for that query. */
   embeddingQueryTimeoutMs?: number;
-  /** Optional cross-encoder rerank (OpenAI-compatible `POST {baseUrl}/rerank`). */
+  /** Optional rerank (endpoint or listwise). Disabled unless explicitly enabled. */
   rerankEnabled?: boolean;
+  /** endpoint (default, OpenAI-compatible `POST {baseUrl}/rerank`) | listwise (chat LLM). */
+  rerankMode?: "endpoint" | "listwise";
   rerankBaseUrl?: string;
   rerankApiKey?: string;
   rerankModel?: string;
@@ -297,10 +299,11 @@ export function loadConfig(): ServiceConfig {
       embeddingBatchSize: envOptionalInt("LLM_EMBEDDING_BATCH_SIZE"),
       embeddingQueryTimeoutMs: envOptionalInt("LLM_EMBEDDING_QUERY_TIMEOUT_MS"),
       rerankEnabled: envBool("LLM_RERANK_ENABLED", false),
+      rerankMode: env("LLM_RERANK_MODE", "endpoint") === "listwise" ? "listwise" : "endpoint",
       rerankBaseUrl: env("LLM_RERANK_BASE_URL", ""),
       rerankApiKey: env("LLM_RERANK_API_KEY", ""),
       rerankModel: env("LLM_RERANK_MODEL", ""),
-      rerankTimeoutMs: envInt("LLM_RERANK_TIMEOUT_MS", 1800),
+      rerankTimeoutMs: envOptionalInt("LLM_RERANK_TIMEOUT_MS"),
       rerankTopN: envInt("LLM_RERANK_TOP_N", 20),
       rewriteEnabled: envBool("LLM_REWRITE_ENABLED", false),
       rewriteMode:

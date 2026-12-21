@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { buildRerankDocument, rerankFromLlmConfig, rerankHits } from "../rerank.js";
+import { buildRerankDocument, parseListwiseOrder, rerankFromLlmConfig, rerankHits } from "../rerank.js";
 
 const baseLlm = {
   mode: "custom" as const,
@@ -37,6 +37,29 @@ describe("rerank", () => {
       rerankTopN: 20,
     });
     expect(cfg).toMatchObject({ baseUrl: "https://r.example/v1/", apiKey: "rk", model: "bge-reranker-v2-m3" });
+  });
+
+  it("builds listwise mode from the existing chat LLM config with a 30s default timeout", () => {
+    expect(
+      rerankFromLlmConfig({ ...baseLlm, rerankEnabled: true, rerankMode: "listwise" }),
+    ).toMatchObject({
+      mode: "listwise",
+      baseUrl: "https://chat.example/v1",
+      apiKey: "k",
+      model: "chat",
+      timeoutMs: 30000,
+    });
+    expect(
+      rerankFromLlmConfig({ ...baseLlm, baseUrl: "", rerankEnabled: true, rerankMode: "listwise" }),
+    ).toBeNull();
+    const endpoint = rerankFromLlmConfig({
+      ...baseLlm,
+      rerankEnabled: true,
+      rerankBaseUrl: "https://r.example/v1",
+      rerankModel: "m",
+    });
+    expect(endpoint).toMatchObject({ timeoutMs: 1800 });
+    expect(endpoint?.mode).toBeUndefined();
   });
 
   it("reorders top-N hits by reranker score while preserving the score multiset", async () => {
@@ -100,6 +123,114 @@ describe("rerank", () => {
     expect(first.hits.map((h) => h.id)).toEqual(["y", "x"]);
     expect(second.hits.map((h) => h.id)).toEqual(["y", "x"]);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("listwise mode orders rich documents via chat LLM, preserves scores, caches and falls back", async () => {
+    const hits = [
+      { id: "a", score: 10 },
+      { id: "b", score: 8 },
+      { id: "c", score: 6 },
+      { id: "d", score: 4 },
+    ];
+    const chat = vi.fn(async () => "```json\n[2, 0, 1]\n```");
+    const cfg = {
+      mode: "listwise" as const,
+      baseUrl: "https://chat.example/v1",
+      model: "listwise-model",
+      apiKey: "k",
+      topN: 3,
+      client: { chat },
+    };
+    const docs = (h: { id: string }) => `title-${h.id}\nsnippet-${h.id}`;
+    const out = await rerankHits(cfg, "listwise query", hits, docs);
+    expect(out.reranked).toBe(true);
+    expect(out.hits.map((h) => h.id)).toEqual(["c", "a", "b", "d"]);
+    expect(out.hits.map((h) => h.score)).toEqual([10, 8, 6, 4]);
+    expect(chat).toHaveBeenCalledTimes(1);
+    const params = chat.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(String(params.prompt)).toContain("title-a\nsnippet-a");
+    expect(String(params.prompt)).toContain("[2] title-c\nsnippet-c");
+    expect(params.maxOutputTokens).toBe(1024);
+    expect(params.temperature).toBe(0);
+    expect(params.abortSignal).toBeInstanceOf(AbortSignal);
+
+    const cached = await rerankHits(cfg, "listwise query", hits, docs);
+    expect(cached.hits.map((h) => h.id)).toEqual(["c", "a", "b", "d"]);
+    expect(chat).toHaveBeenCalledTimes(1);
+
+    const failing = await rerankHits(
+      { ...cfg, client: { chat: vi.fn(async () => { throw new Error("timeout"); }) } },
+      "unique-listwise-fail",
+      hits,
+      docs,
+    );
+    expect(failing.reranked).toBe(false);
+    expect(failing.hits).toEqual(hits);
+
+    const malformed = await rerankHits(
+      { ...cfg, client: { chat: vi.fn(async () => "no indices here") } },
+      "unique-listwise-malformed",
+      hits,
+      docs,
+    );
+    expect(malformed.reranked).toBe(false);
+    expect(malformed.hits).toEqual(hits);
+  });
+
+  it("supports a pluggable listwise fusion hook and repairs its index order", async () => {
+    const hits = [
+      { id: "a", score: 9 },
+      { id: "b", score: 7 },
+      { id: "c", score: 5 },
+    ];
+    const chat = vi.fn(async () => "[2, 0, 1]");
+    const seen: unknown[] = [];
+    const out = await rerankHits(
+      {
+        mode: "listwise",
+        baseUrl: "https://chat.example/v1",
+        model: "fusion-model",
+        topN: 3,
+        client: { chat },
+        fusion: (input) => {
+          seen.push(input);
+          // Promote only listwise's top item, keep the rest original.
+          return [input.listwiseOrder[0]!, 0, 1, 2, 9];
+        },
+      },
+      "fusion query",
+      hits,
+      (h) => h.id,
+    );
+    expect(seen[0]).toMatchObject({ listwiseOrder: [2, 0, 1], originalOrder: [0, 1, 2], originalScores: [9, 7, 5], topN: 3 });
+    expect(out.hits.map((h) => h.id)).toEqual(["c", "a", "b"]);
+    expect(out.hits.map((h) => h.score)).toEqual([9, 7, 5]);
+
+    const throwing = await rerankHits(
+      {
+        mode: "listwise",
+        baseUrl: "https://chat.example/v1",
+        model: "fusion-throw-model",
+        topN: 3,
+        client: { chat },
+        fusion: () => {
+          throw new Error("bad fusion");
+        },
+      },
+      "fusion-throw query",
+      hits,
+      (h) => h.id,
+    );
+    expect(throwing.reranked).toBe(false);
+    expect(throwing.hits).toEqual(hits);
+  });
+
+  it("parses robust listwise index arrays", () => {
+    expect(parseListwiseOrder('```json\n[2, 0, 1]\n```', 3)).toEqual([2, 0, 1]);
+    expect(parseListwiseOrder('{"order":[1,0]}', 2)).toEqual([1, 0]);
+    expect(parseListwiseOrder("[2, 0", 3)).toEqual([2, 0, 1]);
+    expect(parseListwiseOrder("[2, 2, 9, -1, 0]", 3)).toEqual([2, 0, 1]);
+    expect(parseListwiseOrder("no indices", 3)).toBeNull();
   });
 
   it("builds rerank documents from the 1-2 most query-relevant evidence chunks and truncates", () => {
