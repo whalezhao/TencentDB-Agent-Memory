@@ -102,6 +102,39 @@ describe("query rewrite", () => {
     expect(chat).toHaveBeenCalledTimes(1);
   });
 
+  it("uses 4096 output budget for hyde/multiquery, keeps keywords short and honors overrides", async () => {
+    const seen: number[] = [];
+    const mkClient = (response: string) => ({
+      chat: async (params: ChatParams) => {
+        seen.push(params.maxOutputTokens ?? 0);
+        return response;
+      },
+    });
+    await expandQuery("budget-hyde-default", {
+      mode: "hyde",
+      client: mkClient("hypothetical answer passage"),
+    });
+    await expandQuery("budget-hyde-override", {
+      mode: "hyde",
+      maxOutputTokens: 8192,
+      client: mkClient("hypothetical answer passage"),
+    });
+    await expandQuery("budget-multiquery-default", {
+      mode: "multiquery",
+      client: mkClient('["query one", "query two"]'),
+    });
+    await expandQuery("budget-multiquery-override", {
+      mode: "multiquery",
+      maxOutputTokens: 6000,
+      client: mkClient('["query three", "query four"]'),
+    });
+    await rewriteQuery("budget-keywords-short", {
+      client: mkClient('["keyword one"]'),
+      maxOutputTokens: 8192,
+    });
+    expect(seen).toEqual([4096, 8192, 4096, 6000, 1024]);
+  });
+
   it("rewriteFromLlmConfig defaults to legacy keywords and passes hyde/multiquery mode through", () => {
     expect(rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k" })?.mode).toBe("keywords");
     expect(rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k" })?.timeoutMs).toBe(1500);
@@ -119,5 +152,9 @@ describe("query rewrite", () => {
     expect(
       rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k", rewriteMode: "hyde", rewriteTimeoutMs: 2500 })?.timeoutMs,
     ).toBe(2500);
+    expect(
+      rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k", rewriteMode: "hyde", rewriteMaxOutputTokens: 8192 })
+        ?.maxOutputTokens,
+    ).toBe(8192);
   });
 });

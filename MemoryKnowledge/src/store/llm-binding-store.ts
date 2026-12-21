@@ -398,6 +398,23 @@ export function resolveLlmConfig(
     };
   };
 
+  // Rewrite settings are deployment-level chat-LLM options; keep them
+  // when a per-instance binding supplies proxy/BYO chat credentials.
+  const rewrite = (): Pick<
+    LlmConfig,
+    | "rewriteEnabled"
+    | "rewriteMode"
+    | "rewriteTimeoutMs"
+    | "rewriteMaxKeywords"
+    | "rewriteMaxOutputTokens"
+  > => ({
+    rewriteEnabled: fallback.rewriteEnabled,
+    rewriteMode: fallback.rewriteMode,
+    rewriteTimeoutMs: fallback.rewriteTimeoutMs,
+    rewriteMaxKeywords: fallback.rewriteMaxKeywords,
+    rewriteMaxOutputTokens: fallback.rewriteMaxOutputTokens,
+  });
+
   // Global default when no per-instance binding is usable.
   const globalDefault = (): LlmConfig => {
     const base: LlmConfig =
@@ -421,6 +438,7 @@ export function resolveLlmConfig(
       stream: fallback.stream,
       ...embedding(binding),
       ...rerank(binding),
+      ...rewrite(),
     };
   }
 
@@ -438,5 +456,6 @@ export function resolveLlmConfig(
     stream: fallback.stream,
     ...embedding(binding),
     ...rerank(binding),
+    ...rewrite(),
   };
 }

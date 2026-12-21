@@ -1671,38 +1671,25 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         }
         rewriteMs = performance.now() - rewriteStarted;
         if (keywords.length > 0) {
-          const expandedLists: string[][] = [];
+          // Expanded keyword rankings join the same weighted RRF as the
+          // original query list (original weight 2, each keyword list weight 1,
+          // k=60); full re-rank lets a keyword rescue a lower-ranked original
+          // hit into top-K. Failed/empty/no-hit expansions leave bm25Ranked
+          // untouched (original order/scores fallback).
           for (const kw of keywords) {
+            const cleaned = kw.trim();
+            if (!cleaned) continue;
             try {
-              const kwHits = rerankBm25ByTitle(db, ftsSearch(db, kw, seedPoolSize), tokenize(kw));
-              if (kwHits.length > 0) expandedLists.push(kwHits.map((h) => h.id));
+              const kwHits = rerankBm25ByTitle(
+                db,
+                ftsSearch(db, cleaned, seedPoolSize),
+                tokenize(cleaned),
+              );
+              if (kwHits.length > 0) {
+                expansionBm25Lists.push({ ids: kwHits.map((h) => h.id), weight: 1 });
+              }
             } catch {
               /* a single failed expansion must not break search */
-            }
-          }
-          if (expandedLists.length > 0) {
-            const originalIds = bm25Ranked.map((h) => h.id);
-            const originalSet = new Set(originalIds);
-            // Expansions only supplement results the original query missed. Keep
-            // every original hit in its exact original order: 5 expanded keyword
-            // lists must never outvote and reorder the original top-K.
-            const expandedFused = rrfFuseWeighted(
-              expandedLists.map((ids) => ({ ids, weight: 1 })),
-            );
-            const extra = [...expandedFused.entries()]
-              .filter(([id]) => !originalSet.has(id))
-              .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-            if (extra.length > 0) {
-              const positiveScores = bm25Ranked.map((h) => h.score).filter((s) => s > 0);
-              const tail =
-                positiveScores.length > 0
-                  ? Math.min(...positiveScores) * 0.5
-                  : 1;
-              const maxExtra = Math.max(0, ...extra.map(([, score]) => score));
-              const scale = maxExtra > 0 ? tail / maxExtra : 1;
-              const extraHits = extra.map(([id, score]) => ({ id, score: score * scale }));
-              bm25Ranked = [...bm25Ranked, ...extraHits];
-              bm25 = bm25Ranked;
             }
           }
         }
@@ -1718,7 +1705,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
           if (expansion?.hyde) {
             expansionEmbedTexts.push({
               text: expansion.hyde,
-              weight: 0.5,
+              weight: 1,
               tokens: tokenize(expansion.hyde),
             });
           }
@@ -1734,7 +1721,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
               if (variantHits.length > 0) {
                 expansionBm25Lists.push({ ids: variantHits.map((h) => h.id), weight: 1 });
               }
-              expansionEmbedTexts.push({ text: variant, weight: 0.5, tokens: variantTokens });
+              expansionEmbedTexts.push({ text: variant, weight: 1, tokens: variantTokens });
             } catch {
               /* a single failed variant must not break search */
             }

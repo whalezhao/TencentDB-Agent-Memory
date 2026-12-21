@@ -85,6 +85,8 @@ export interface LlmConfig {
   rewriteMode?: "keywords" | "hyde" | "multiquery";
   rewriteTimeoutMs?: number;
   rewriteMaxKeywords?: number;
+  /** HyDE/multiquery output token budget (env LLM_REWRITE_MAX_OUTPUT_TOKENS, default 4096). */
+  rewriteMaxOutputTokens?: number;
   /** Optional answer endpoint budget / evidence cap. */
   answerEnabled?: boolean;
   answerTimeoutMs?: number;
@@ -333,6 +335,7 @@ export function loadConfig(): ServiceConfig {
             : "keywords",
       rewriteTimeoutMs: envInt("LLM_REWRITE_TIMEOUT_MS", 1500),
       rewriteMaxKeywords: envInt("LLM_REWRITE_MAX_KEYWORDS", 5),
+      rewriteMaxOutputTokens: envOptionalInt("LLM_REWRITE_MAX_OUTPUT_TOKENS"),
       answerEnabled: envBool("LLM_ANSWER_ENABLED", true),
       answerTimeoutMs: envInt("LLM_ANSWER_TIMEOUT_MS", 30000),
       answerMaxEvidence: envInt("LLM_ANSWER_MAX_EVIDENCE", 8),

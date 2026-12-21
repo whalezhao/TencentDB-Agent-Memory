@@ -18,6 +18,8 @@ export interface QueryRewriteConfig {
   client?: Pick<LlmClient, "chat">;
   timeoutMs?: number;
   maxKeywords?: number;
+  /** Output budget override for hyde/multiquery (keywords keeps a fixed short budget). */
+  maxOutputTokens?: number;
   /** keywords (default legacy) | hyde | multiquery. */
   mode?: RewriteMode;
 }
@@ -34,9 +36,11 @@ const DEFAULT_TIMEOUT_MS = 1500;
 const DEFAULT_GENERATIVE_TIMEOUT_MS = 8000;
 const DEFAULT_MAX_KEYWORDS = 5;
 const DEFAULT_MAX_VARIANTS = 3;
-// Reasoning models spend output tokens on hidden reasoning before the JSON
-// answer. 160 was too small and truncated valid arrays; leave headroom.
-const REWRITE_MAX_OUTPUT_TOKENS = 1024;
+// Reasoning models spend output tokens on hidden reasoning before the answer.
+// Keywords stay on a short budget; HyDE/multiquery need enough headroom for a
+// reasoning model to finish producing visible text (default 4096, env override).
+const KEYWORDS_MAX_OUTPUT_TOKENS = 1024;
+const DEFAULT_GENERATIVE_MAX_OUTPUT_TOKENS = 4096;
 const cache = new LRUCache<string, string[]>({ max: 256 });
 const expansionCache = new LRUCache<string, QueryExpansion>({ max: 256 });
 
@@ -49,6 +53,15 @@ function defaultTimeoutForMode(mode: RewriteMode): number {
   return mode === "keywords" ? DEFAULT_TIMEOUT_MS : DEFAULT_GENERATIVE_TIMEOUT_MS;
 }
 
+function maxOutputTokensForMode(mode: RewriteMode, cfg: QueryRewriteConfig): number {
+  if (mode === "keywords") return KEYWORDS_MAX_OUTPUT_TOKENS;
+  const override = cfg.maxOutputTokens;
+  if (typeof override === "number" && Number.isFinite(override) && override > 0) {
+    return Math.floor(override);
+  }
+  return DEFAULT_GENERATIVE_MAX_OUTPUT_TOKENS;
+}
+
 /** Effective rewrite config from LlmConfig; null unless explicitly enabled + complete. */
 export function rewriteFromLlmConfig(llm: LlmConfig | null | undefined): QueryRewriteConfig | null {
   if (!llm || !llm.rewriteEnabled) return null;
@@ -58,6 +71,9 @@ export function rewriteFromLlmConfig(llm: LlmConfig | null | undefined): QueryRe
     llm,
     timeoutMs: llm.rewriteTimeoutMs ?? defaultTimeoutForMode(mode),
     maxKeywords: llm.rewriteMaxKeywords ?? DEFAULT_MAX_KEYWORDS,
+    ...(llm.rewriteMaxOutputTokens !== undefined
+      ? { maxOutputTokens: llm.rewriteMaxOutputTokens }
+      : {}),
     mode,
   };
 }
@@ -171,7 +187,7 @@ export async function rewriteQuery(
         "你是知识库检索查询改写助手。把用户问题改写成 2-5 条适合全文/向量检索的短查询短语，" +
         "拆出核心实体、同义说法、英文术语或相关组件名。只输出一个 JSON 字符串数组，不要解释。",
       prompt: `用户问题：${q}\n请输出 JSON 字符串数组。`,
-      maxOutputTokens: REWRITE_MAX_OUTPUT_TOKENS,
+      maxOutputTokens: KEYWORDS_MAX_OUTPUT_TOKENS,
       temperature: 0,
       abortSignal: AbortSignal.timeout(timeoutMs),
       label: "wiki-rewrite",
@@ -222,6 +238,7 @@ export async function expandQuery(
     return { mode, variants: await rewriteQuery(q, cfg) };
   }
   const timeoutMs = Math.max(100, cfg.timeoutMs ?? defaultTimeoutForMode(mode));
+  const maxOutputTokens = maxOutputTokensForMode(mode, cfg);
   const maxItems =
     mode === "multiquery"
       ? Math.max(1, Math.min(DEFAULT_MAX_VARIANTS, cfg.maxKeywords ?? DEFAULT_MAX_VARIANTS))
@@ -234,6 +251,7 @@ export async function expandQuery(
         cfg.llm?.model ?? "injected",
         cfg.llm?.apiKey ?? "injected",
         maxItems,
+        maxOutputTokens,
         q,
       ]),
     )
@@ -255,7 +273,7 @@ export async function expandQuery(
           "你是知识库检索查询扩展助手。根据用户问题写一段 80-200 字的假设性知识库段落，" +
           "描述如果知识库中存在答案，相关页面可能包含的概念、实体、配置项和解释。只输出这段文字，不要标题、标记或解释。",
         prompt: `用户问题：${q}\n请写出假设性检索段落。`,
-        maxOutputTokens: REWRITE_MAX_OUTPUT_TOKENS,
+        maxOutputTokens,
         temperature: 0,
         abortSignal: AbortSignal.timeout(timeoutMs),
         label: "wiki-rewrite-hyde",
@@ -270,7 +288,7 @@ export async function expandQuery(
         "你是知识库检索查询改写助手。把用户问题改写为 2-3 条完整、可直接用于全文/向量检索的查询，" +
         "保留原问题的实体与关键术语，可补充同义说法、英文术语或相关组件名。只输出一个 JSON 字符串数组，不要解释。",
       prompt: `用户问题：${q}\n请输出 JSON 字符串数组。`,
-      maxOutputTokens: REWRITE_MAX_OUTPUT_TOKENS,
+      maxOutputTokens,
       temperature: 0,
       abortSignal: AbortSignal.timeout(timeoutMs),
       label: "wiki-rewrite-multiquery",

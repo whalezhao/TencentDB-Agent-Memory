@@ -201,6 +201,79 @@ describe("search feature integration", () => {
     expect(res.timings?.rerankMs).toBeGreaterThanOrEqual(0);
   });
 
+  it("keywords expansion rescues a lower-ranked original hit into top5 via weighted RRF", async () => {
+    const root = mkdtempSync(join(tmpdir(), "wiki-keywords-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "wiki-keywords-data-"));
+    const concepts = join(root, "wiki", "concepts");
+    const sources = join(root, "raw", "sources");
+    mkdirSync(concepts, { recursive: true });
+    mkdirSync(sources, { recursive: true });
+    writeFileSync(join(sources, "corpus.md"), "Needle corpus with uniqueexpansionterm.");
+    for (let i = 1; i <= 5; i++) {
+      writeFileSync(
+        join(concepts, `hit${i}.md`),
+        buildPage(
+          { type: "concept", title: `Needle Hit ${i}`, sources: ["corpus.md"] },
+          `needle needle needle hit page ${i}.`,
+        ),
+      );
+    }
+    writeFileSync(
+      join(concepts, "target.md"),
+      buildPage(
+        { type: "concept", title: "Extended Target", sources: ["corpus.md"] },
+        "A much longer target body with needle once and uniqueexpansionterm buried near the end so it ranks below the top five.",
+      ),
+    );
+    const mgr = createWikiSourceManager(dataDir);
+    mgr.register({ name: "w", path: root });
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    await mgr.reindex("w");
+
+    const baseline = await mgr.search("w", "needle", 5, { embedding: null });
+    expect(baseline.results.map((r) => r.path)).not.toContain("wiki/concepts/target.md");
+    expect(baseline.results.length).toBe(5);
+
+    const chat = vi.fn(async () => '["uniqueexpansionterm"]');
+    const res = await mgr.search("w", "needle", 5, {
+      embedding: null,
+      rewrite: { client: { chat } },
+      debugTimings: true,
+    });
+    expect(chat).toHaveBeenCalledTimes(1);
+    const paths = res.results.map((r) => r.path);
+    expect(paths).toContain("wiki/concepts/target.md");
+    expect(paths.length).toBe(5);
+    expect(res.timings?.rewriteMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("empty or no-hit keyword expansions keep the original order and scores", async () => {
+    const { root, dataDir, mgr } = setup();
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    await mgr.reindex("w");
+    const baseline = await mgr.search("w", "Alpha SharedWidget", 10, { embedding: null });
+    const empty = await mgr.search("w", "Alpha SharedWidget", 10, {
+      embedding: null,
+      rewrite: { client: { chat: vi.fn(async () => '["   ", ""]') } },
+    });
+    expect(empty.results.map((r) => r.path)).toEqual(baseline.results.map((r) => r.path));
+    expect(empty.results.map((r) => r.score)).toEqual(baseline.results.map((r) => r.score));
+    const noHits = await mgr.search("w", "Alpha SharedWidget", 10, {
+      embedding: null,
+      rewrite: { client: { chat: vi.fn(async () => '["zzzznotfoundterm"]') } },
+    });
+    expect(noHits.results.map((r) => r.path)).toEqual(baseline.results.map((r) => r.path));
+    expect(noHits.results.map((r) => r.score)).toEqual(baseline.results.map((r) => r.score));
+  });
+
   it("multiquery expansion recalls pages the original BM25 query misses", async () => {
     const { root, dataDir, mgr } = setup();
     cleanup = () => {
