@@ -509,9 +509,14 @@ export function resolveLlmConfig(
     | "rewriteBaseWeight"
     | "rewriteKeywordWeight"
     | "rewriteProtectTop1"
+    | "hybridKeywordsFusion"
+    | "hybridKeywordsWeight"
     | "entityPprSeedWeight"
     | "entityPprVectorSeedWeight"
     | "entityPprSeedDecay"
+    | "entityPprSeedFloor"
+    | "entityPprPageScale"
+    | "entityPprEntityScale"
     | "entityPprSeedTopK"
     | "entityPprStructuralFilter"
     | "entityPprDepth1Boost"
@@ -531,9 +536,14 @@ export function resolveLlmConfig(
     rewriteBaseWeight: fallback.rewriteBaseWeight,
     rewriteKeywordWeight: fallback.rewriteKeywordWeight,
     rewriteProtectTop1: fallback.rewriteProtectTop1,
+    hybridKeywordsFusion: fallback.hybridKeywordsFusion,
+    hybridKeywordsWeight: fallback.hybridKeywordsWeight,
     entityPprSeedWeight: fallback.entityPprSeedWeight,
     entityPprVectorSeedWeight: fallback.entityPprVectorSeedWeight,
     entityPprSeedDecay: fallback.entityPprSeedDecay,
+    entityPprSeedFloor: fallback.entityPprSeedFloor,
+    entityPprPageScale: fallback.entityPprPageScale,
+    entityPprEntityScale: fallback.entityPprEntityScale,
     entityPprSeedTopK: fallback.entityPprSeedTopK,
     entityPprStructuralFilter: fallback.entityPprStructuralFilter,
     entityPprDepth1Boost: fallback.entityPprDepth1Boost,

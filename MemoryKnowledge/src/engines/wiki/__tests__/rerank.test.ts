@@ -384,6 +384,11 @@ describe("rerank", () => {
       "LLM_ENTITY_PPR_SEED_WEIGHT",
       "LLM_ENTITY_PPR_VECTOR_SEED_WEIGHT",
       "LLM_ENTITY_PPR_SEED_DECAY",
+      "LLM_ENTITY_PPR_SEED_FLOOR",
+      "LLM_ENTITY_PPR_PAGE_SCALE",
+      "LLM_ENTITY_PPR_ENTITY_SCALE",
+      "LLM_HYBRID_KEYWORDS_FUSION",
+      "LLM_HYBRID_KEYWORDS_WEIGHT",
       "LLM_ENTITY_PPR_SEED_TOP_K",
       "LLM_ENTITY_PPR_PAGE_SEED_WEIGHT",
       "LLM_ENTITY_PPR_STRUCTURAL_FILTER",
@@ -400,6 +405,11 @@ describe("rerank", () => {
       expect(defaults.entityPprSeedWeight).toBe(0.8);
       expect(defaults.entityPprVectorSeedWeight).toBe(0);
       expect(defaults.entityPprSeedDecay).toBe(0);
+      expect(defaults.entityPprSeedFloor).toBe(0);
+      expect(defaults.entityPprPageScale).toBe(1);
+      expect(defaults.entityPprEntityScale).toBe(1);
+      expect(defaults.hybridKeywordsFusion).toBe(false);
+      expect(defaults.hybridKeywordsWeight).toBe(1);
       expect(defaults.entityPprSeedTopK).toBe(8);
       expect(defaults.entityPprPageSeedWeight).toBe(1);
       expect(defaults.entityPprStructuralFilter).toBe(false);
@@ -415,6 +425,11 @@ describe("rerank", () => {
       process.env.LLM_ENTITY_PPR_SEED_WEIGHT = "0.3";
       process.env.LLM_ENTITY_PPR_VECTOR_SEED_WEIGHT = "0.5";
       process.env.LLM_ENTITY_PPR_SEED_DECAY = "0.25";
+      process.env.LLM_ENTITY_PPR_SEED_FLOOR = "0.4";
+      process.env.LLM_ENTITY_PPR_PAGE_SCALE = "2";
+      process.env.LLM_ENTITY_PPR_ENTITY_SCALE = "3";
+      process.env.LLM_HYBRID_KEYWORDS_FUSION = "true";
+      process.env.LLM_HYBRID_KEYWORDS_WEIGHT = "0.5";
       process.env.LLM_ENTITY_PPR_SEED_TOP_K = "4";
       process.env.LLM_ENTITY_PPR_PAGE_SEED_WEIGHT = "0.5";
       process.env.LLM_ENTITY_PPR_STRUCTURAL_FILTER = "true";
@@ -427,6 +442,11 @@ describe("rerank", () => {
       expect(env.entityPprSeedWeight).toBe(0.3);
       expect(env.entityPprVectorSeedWeight).toBe(0.5);
       expect(env.entityPprSeedDecay).toBe(0.25);
+      expect(env.entityPprSeedFloor).toBe(0.4);
+      expect(env.entityPprPageScale).toBe(2);
+      expect(env.entityPprEntityScale).toBe(3);
+      expect(env.hybridKeywordsFusion).toBe(true);
+      expect(env.hybridKeywordsWeight).toBe(0.5);
       expect(env.entityPprSeedTopK).toBe(4);
       expect(env.entityPprPageSeedWeight).toBe(0.5);
       expect(env.entityPprStructuralFilter).toBe(true);

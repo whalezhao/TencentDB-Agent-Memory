@@ -1240,6 +1240,48 @@ describe("search feature integration", () => {
     expect(decayedPaths[0]).not.toBe("wiki/concepts/gamma.md");
     expect(decayedPaths).toContain("wiki/concepts/alpha.md");
     expect(decayedPaths).toContain("wiki/concepts/beta.md");
+
+    // seedFloor sets a minimum hop=0 decay (effective decay = max(decay, floor)):
+    // floor=1 preserves the original seed score so the direct BM25 seed stays top.
+    const floored = await mgr.search("w", "Gamma HiddenBridge", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding: null,
+      graphMode: "entity-ppr",
+      entityPprSeedDecay: 0,
+      entityPprSeedFloor: 1,
+    });
+    expect(floored.results.map((r) => r.path)[0]).toBe("wiki/concepts/gamma.md");
+
+    // page/entity scale adjust the pre-fusion balance of page-PPR vs entity-PPR
+    // scores (defaults 1 keep parity).
+    const pageScaled = await mgr.search("w", "Gamma HiddenBridge", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding: null,
+      graphMode: "entity-ppr",
+      entityPprSeedDecay: 0,
+      entityPprSeedFloor: 0.1,
+      entityPprPageScale: 100,
+    });
+    expect(pageScaled.results.map((r) => r.path)[0]).toBe("wiki/concepts/gamma.md");
+    const entityScaled = await mgr.search("w", "Gamma HiddenBridge", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding: null,
+      graphMode: "entity-ppr",
+      entityPprSeedDecay: 0,
+      entityPprSeedFloor: 0.1,
+      entityPprPageScale: 0.1,
+      entityPprEntityScale: 100,
+    });
+    expect(entityScaled.results.map((r) => r.path)[0]).not.toBe("wiki/concepts/gamma.md");
   });
 
   it("uses reranked seeds for entity-ppr expansion and rank order when hop > 0", async () => {
@@ -1438,6 +1480,59 @@ describe("search feature integration", () => {
       );
       expect(hybridDefault.results.map((r) => r.score)).toEqual(
         hybridBase.results.map((r) => r.score),
+      );
+
+      // Opt-in hybrid keyword fusion adds keyword-expanded BM25 lists as
+      // extra weighted RRF rankings before reranking/graph expansion.
+      const hybridOn = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: embeddingCfg,
+        rewrite: { mode: "keywords", keywordsSource: "deterministic" },
+        hybridKeywordsFusion: true,
+      });
+      expect(hybridOn.results.map((r) => r.path)).not.toEqual(
+        hybridBase.results.map((r) => r.path),
+      );
+      expect(hybridOn.results.map((r) => r.path)).toContain("wiki/concepts/hidden.md");
+      const hybridWeightZero = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: embeddingCfg,
+        rewrite: { mode: "keywords", keywordsSource: "deterministic" },
+        hybridKeywordsFusion: true,
+        hybridKeywordsWeight: 0,
+      });
+      expect(hybridWeightZero.results.map((r) => r.path)).toEqual(
+        hybridBase.results.map((r) => r.path),
+      );
+      const hybridLlmOn = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: embeddingCfg,
+        llm: {
+          ...llm,
+          rewriteEnabled: true,
+          rewriteKeywordsSource: "deterministic",
+          hybridKeywordsFusion: true,
+        },
+      });
+      expect(hybridLlmOn.results.map((r) => r.path)).toEqual(
+        hybridOn.results.map((r) => r.path),
+      );
+      // The hybrid env flag alone (without LLM rewriteEnabled) still enables
+      // deterministic keyword expansion for the hybrid list.
+      const hybridStandalone = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: embeddingCfg,
+        hybridKeywordsFusion: true,
+      });
+      expect(hybridStandalone.results.map((r) => r.path)).toEqual(
+        hybridOn.results.map((r) => r.path),
+      );
+      // ...while the pure BM25 path stays byte-identical to baseline.
+      const bm25HybridFlag = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: null,
+        hybridKeywordsFusion: true,
+      });
+      expect(bm25HybridFlag.results.map((r) => r.path)).toEqual(
+        baseline.results.map((r) => r.path),
+      );
+      expect(bm25HybridFlag.results.map((r) => r.score)).toEqual(
+        baseline.results.map((r) => r.score),
       );
     } finally {
       server.close();

@@ -212,12 +212,22 @@ export interface SearchOptions {
   rewriteKeywordWeight?: number;
   /** Keep baseline BM25 top1 at index 0 after keyword fusion (default true). */
   rewriteProtectTop1?: boolean;
+  /** Fuse keyword-expanded BM25 hits into the hybrid RRF ranking (default false: parity). */
+  hybridKeywordsFusion?: boolean;
+  /** Weight of each keyword-expanded BM25 list in hybrid RRF (default 1). */
+  hybridKeywordsWeight?: number;
   /** entity-ppr tuning overrides (default: seedWeight .8, seedTopK 8, structuralFilter false, depth1Boost false, pageSeedWeight 1.0). */
   entityPprSeedWeight?: number;
   /** Weight of embedding-based entity/triple seeds (default 0 = off). */
   entityPprVectorSeedWeight?: number;
   /** Multiplier for hop=0 page seed scores before entity-ppr output fusion (default 0). */
   entityPprSeedDecay?: number;
+  /** Minimum hop=0 decay for entity-ppr seed scores; effective decay = max(SEED_DECAY, SEED_FLOOR) (default 0). */
+  entityPprSeedFloor?: number;
+  /** Multiplier applied to page-PPR hit scores before entity-ppr fusion (default 1). */
+  entityPprPageScale?: number;
+  /** Multiplier applied to entity-PPR hit scores before entity-ppr fusion (default 1). */
+  entityPprEntityScale?: number;
   entityPprSeedTopK?: number;
   entityPprStructuralFilter?: boolean;
   entityPprDepth1Boost?: boolean;
@@ -1716,12 +1726,25 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const rewriteDisabled = options.rewrite === null;
     const rewriteCfg =
       options.rewrite !== undefined ? options.rewrite : rewriteFromLlmConfig(options.llm);
+    const hybridKeywordsFusion =
+      options.hybridKeywordsFusion ?? options.llm?.hybridKeywordsFusion ?? false;
+    const hybridKeywordsWeightRaw =
+      options.hybridKeywordsWeight ?? options.llm?.hybridKeywordsWeight ?? 1;
+    const hybridKeywordsWeight = Number.isFinite(hybridKeywordsWeightRaw)
+      ? Math.max(0, hybridKeywordsWeightRaw)
+      : 1;
     // Deterministic keyword expansion still requires an explicit opt-in
     // (rewriteEnabled/rewrite config or a caller-supplied keyword option);
     // default search keeps the pre-rewrite BM25 results byte-identical.
     const explicitRewriteOptIn =
       (options.rewrite !== undefined && options.rewrite !== null) ||
-      options.keywordsSource !== undefined;
+      options.keywordsSource !== undefined ||
+      hybridKeywordsFusion;
+    const keywordExpansionOnlyForHybrid =
+      hybridKeywordsFusion &&
+      rewriteCfg === null &&
+      options.rewrite === undefined &&
+      options.keywordsSource === undefined;
     const rewriteMode = rewriteCfg?.mode ?? "keywords";
     const explicitKeywordsSource =
       options.keywordsSource ??
@@ -1778,6 +1801,21 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const entityPprSeedDecay = Number.isFinite(entityPprSeedDecayRaw)
       ? Math.max(0, entityPprSeedDecayRaw)
       : 1;
+    const entityPprSeedFloorRaw =
+      options.entityPprSeedFloor ?? options.llm?.entityPprSeedFloor ?? 0;
+    const entityPprSeedFloor = Number.isFinite(entityPprSeedFloorRaw)
+      ? clamp(entityPprSeedFloorRaw, 0, 1)
+      : 0;
+    const entityPprPageScaleRaw =
+      options.entityPprPageScale ?? options.llm?.entityPprPageScale ?? 1;
+    const entityPprPageScale = Number.isFinite(entityPprPageScaleRaw)
+      ? Math.max(0, entityPprPageScaleRaw)
+      : 1;
+    const entityPprEntityScaleRaw =
+      options.entityPprEntityScale ?? options.llm?.entityPprEntityScale ?? 1;
+    const entityPprEntityScale = Number.isFinite(entityPprEntityScaleRaw)
+      ? Math.max(0, entityPprEntityScaleRaw)
+      : 1;
     const entityPprSeedTopK =
       options.entityPprSeedTopK ?? options.llm?.entityPprSeedTopK ?? 8;
     const entityPprStructuralFilter =
@@ -1792,6 +1830,8 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const rerankHybridGateScore = rerankCfg?.hybridGateScore ?? 12;
     /** Multiquery variant BM25 rankings, fused with a lower weight than original. */
     const expansionBm25Lists: Array<{ ids: string[]; weight: number }> = [];
+    /** Keyword-expanded BM25 rankings reserved for hybrid RRF fusion (opt-in). */
+    const hybridKeywordLists: Array<{ ids: string[]; weight: number }> = [];
     /** HyDE passage / multiquery variants embedded for extra vector recall. */
     const expansionEmbedTexts: Array<{ text: string; weight: number; tokens: string[] }> = [];
     if (
@@ -1816,9 +1856,31 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         rewriteMs = performance.now() - rewriteStarted;
         if (keywords.length > 0) {
           const cleanedKeywords = keywords.map((kw) => kw.trim()).filter(Boolean);
+          if (hybridKeywordsFusion && hybridKeywordsWeight > 0 && cleanedKeywords.length > 0) {
+            const keywordListLimit =
+              keywordsSource === "deterministic" ? 10 : seedPoolSize;
+            for (const cleaned of cleanedKeywords) {
+              try {
+                const kwHits = rerankBm25ByTitle(
+                  db,
+                  ftsSearch(db, cleaned, keywordListLimit),
+                  tokenize(cleaned),
+                );
+                if (kwHits.length > 0) {
+                  hybridKeywordLists.push({
+                    ids: kwHits.map((h) => h.id),
+                    weight: hybridKeywordsWeight,
+                  });
+                }
+              } catch {
+                /* a single failed expansion must not break search */
+              }
+            }
+          }
           const baselineTop1 = bm25Ranked[0];
           const baselineTop1Score = baselineTop1?.score ?? 0;
           const useKeywordFusion =
+            !keywordExpansionOnlyForHybrid &&
             cleanedKeywords.length > 0 &&
             (weightedRewriteFusion ||
               (keywordFusionEnabled && baselineTop1Score < keywordGateScore));
@@ -2164,6 +2226,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       const bm25Rankings = [
         { ids: bm25.map((h) => h.id), weight: BM25_RRF_WEIGHT },
         ...expansionBm25Lists,
+        ...hybridKeywordLists,
       ];
       const vecRankings = [
         ...(vectorHits.length > 0
@@ -2450,15 +2513,26 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
           // fallback whenever the entity graph yields nothing. Seed decay
           // scales frozen hop=0 page seeds before fusion so entity-bridge
           // depth-1/2 discoveries can enter top-K.
+          const effectiveSeedDecay = Math.max(entityPprSeedDecay, entityPprSeedFloor);
           const decaySeedHit = (h: GraphSearchHit): GraphSearchHit =>
-            h.hop === 0 && entityPprSeedDecay !== 1
-              ? { ...h, score: h.score * entityPprSeedDecay }
+            h.hop === 0 && effectiveSeedDecay !== 1
+              ? { ...h, score: h.score * effectiveSeedDecay }
               : h;
+          const scaleHit = (h: GraphSearchHit, scale: number): GraphSearchHit =>
+            scale === 1 ? h : { ...h, score: h.score * scale };
           const pagePprForFusion =
             entityPprSeedDecay === 1 ? pagePprHits : pagePprHits.map(decaySeedHit);
           const entityHitsForFusion =
             entityPprSeedDecay === 1 ? entityHits : entityHits.map(decaySeedHit);
-          hits = fuseEntityPprRanked(pagePprForFusion, entityHitsForFusion, finalLimit, {
+          const pagePprScaled =
+            entityPprPageScale === 1
+              ? pagePprForFusion
+              : pagePprForFusion.map((h) => scaleHit(h, entityPprPageScale));
+          const entityHitsScaled =
+            entityPprEntityScale === 1
+              ? entityHitsForFusion
+              : entityHitsForFusion.map((h) => scaleHit(h, entityPprEntityScale));
+          hits = fuseEntityPprRanked(pagePprScaled, entityHitsScaled, finalLimit, {
             seedOrder: graphSeeds.map((s) => s.id),
             ...(depth1BoostIds ? { depth1BoostIds } : {}),
           });

@@ -105,6 +105,10 @@ export interface LlmConfig {
   rewriteKeywordWeight?: number;
   /** Keep baseline BM25 top1 at index 0 after keyword fusion (env LLM_REWRITE_PROTECT_TOP1, default true). */
   rewriteProtectTop1?: boolean;
+  /** Fuse keyword-expanded BM25 hits into the hybrid RRF ranking (env LLM_HYBRID_KEYWORDS_FUSION, default false). */
+  hybridKeywordsFusion?: boolean;
+  /** Weight of each keyword-expanded BM25 list in hybrid RRF (env LLM_HYBRID_KEYWORDS_WEIGHT, default 1). */
+  hybridKeywordsWeight?: number;
   /**
    * Hybrid rerank safety: when hybrid fusion + rerank succeed, keep baseline
    * top-5 and only reorder them unless baseline top1 score is below the gate
@@ -117,6 +121,12 @@ export interface LlmConfig {
   entityPprVectorSeedWeight?: number;
   /** Multiplier for hop=0 page seeds before entity-ppr output fusion (default 0). */
   entityPprSeedDecay?: number;
+  /** Minimum hop=0 decay for entity-ppr seed scores; effective decay = max(SEED_DECAY, SEED_FLOOR) (default 0). */
+  entityPprSeedFloor?: number;
+  /** Multiplier applied to page-PPR hit scores before entity-ppr fusion (default 1). */
+  entityPprPageScale?: number;
+  /** Multiplier applied to entity-PPR hit scores before entity-ppr fusion (default 1). */
+  entityPprEntityScale?: number;
   entityPprSeedTopK?: number;
   entityPprStructuralFilter?: boolean;
   entityPprDepth1Boost?: boolean;
@@ -383,11 +393,16 @@ export function loadConfig(): ServiceConfig {
       rewriteBaseWeight: envNumber("LLM_REWRITE_BASE_WEIGHT", 2),
       rewriteKeywordWeight: envNumber("LLM_REWRITE_KEYWORD_WEIGHT", 1),
       rewriteProtectTop1: envBool("LLM_REWRITE_PROTECT_TOP1", true),
+      hybridKeywordsFusion: envBool("LLM_HYBRID_KEYWORDS_FUSION", false),
+      hybridKeywordsWeight: envNumber("LLM_HYBRID_KEYWORDS_WEIGHT", 1),
       rerankHybridSafe: envBool("LLM_RERANK_HYBRID_SAFE", true),
       rerankHybridGateScore: envNumber("LLM_RERANK_HYBRID_GATE_SCORE", 12),
       entityPprSeedWeight: envNumber("LLM_ENTITY_PPR_SEED_WEIGHT", 0.8),
       entityPprVectorSeedWeight: envNumber("LLM_ENTITY_PPR_VECTOR_SEED_WEIGHT", 0),
       entityPprSeedDecay: envNumber("LLM_ENTITY_PPR_SEED_DECAY", 0),
+      entityPprSeedFloor: envNumber("LLM_ENTITY_PPR_SEED_FLOOR", 0),
+      entityPprPageScale: envNumber("LLM_ENTITY_PPR_PAGE_SCALE", 1),
+      entityPprEntityScale: envNumber("LLM_ENTITY_PPR_ENTITY_SCALE", 1),
       entityPprSeedTopK:
         envOptionalInt("LLM_ENTITY_PPR_SEED_TOP_K") ?? envInt("LLM_ENTITY_PPR_SEED_TOPK", 8),
       entityPprStructuralFilter: envBool("LLM_ENTITY_PPR_STRUCTURAL_FILTER", false),
