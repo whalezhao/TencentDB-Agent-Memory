@@ -398,7 +398,7 @@ describe("rerank", () => {
       expect(defaults.rerankHybridGateScore).toBe(12);
       expect(defaults.entityPprSeedWeight).toBe(0.8);
       expect(defaults.entityPprVectorSeedWeight).toBe(0);
-      expect(defaults.entityPprSeedDecay).toBe(1);
+      expect(defaults.entityPprSeedDecay).toBe(0);
       expect(defaults.entityPprSeedTopK).toBe(8);
       expect(defaults.entityPprPageSeedWeight).toBe(1);
       expect(defaults.entityPprStructuralFilter).toBe(false);

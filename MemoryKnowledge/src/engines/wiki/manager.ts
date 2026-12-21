@@ -212,7 +212,7 @@ export interface SearchOptions {
   entityPprSeedWeight?: number;
   /** Weight of embedding-based entity/triple seeds (default 0 = off). */
   entityPprVectorSeedWeight?: number;
-  /** Multiplier for hop=0 page seed scores before entity-ppr output fusion (default 1). */
+  /** Multiplier for hop=0 page seed scores before entity-ppr output fusion (default 0). */
   entityPprSeedDecay?: number;
   entityPprSeedTopK?: number;
   entityPprStructuralFilter?: boolean;
@@ -1723,7 +1723,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       options.entityPprVectorSeedWeight ?? options.llm?.entityPprVectorSeedWeight ?? 0,
     );
     const entityPprSeedDecayRaw =
-      options.entityPprSeedDecay ?? options.llm?.entityPprSeedDecay ?? 1;
+      options.entityPprSeedDecay ?? options.llm?.entityPprSeedDecay ?? 0;
     const entityPprSeedDecay = Number.isFinite(entityPprSeedDecayRaw)
       ? Math.max(0, entityPprSeedDecayRaw)
       : 1;

@@ -579,14 +579,24 @@ describe("search feature integration", () => {
       embedding: null,
       graphMode: "entity-ppr",
     });
-    expect(res.results[0].path).toBe("wiki/concepts/alpha.md");
+    expect(res.results[0].path).toBe("wiki/concepts/beta.md");
+    expect(res.results.some((r) => r.path === "wiki/concepts/alpha.md")).toBe(true);
     const beta = res.results.find((r) => r.path === "wiki/concepts/beta.md");
     expect(beta).toBeDefined();
     expect(beta!.hop).toBe(2);
     expect(beta!.score).toBeGreaterThan(0);
 
-    // Entity-PPR never demotes the page-PPR baseline: its full result list is
-    // preserved verbatim as the prefix, extras only fill unused slots.
+    // With seedDecay=1 the page-PPR baseline is preserved verbatim as the
+    // prefix; extras only fill unused slots.
+    const parityRes = await mgr.search("w", "Alpha", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding: null,
+      graphMode: "entity-ppr",
+      entityPprSeedDecay: 1,
+    });
     const ppr = await mgr.search("w", "Alpha", 10, {
       hop: 2,
       decay: 0.8,
@@ -596,10 +606,10 @@ describe("search feature integration", () => {
       graphMode: "ppr",
     });
     expect(ppr.results.length).toBeLessThan(10);
-    expect(res.results.slice(0, ppr.results.length).map((r) => r.path)).toEqual(
+    expect(parityRes.results.slice(0, ppr.results.length).map((r) => r.path)).toEqual(
       ppr.results.map((r) => r.path),
     );
-    expect(res.results.slice(0, ppr.results.length).map((r) => r.score)).toEqual(
+    expect(parityRes.results.slice(0, ppr.results.length).map((r) => r.score)).toEqual(
       ppr.results.map((r) => r.score),
     );
   });
@@ -1006,8 +1016,8 @@ describe("search feature integration", () => {
       graphMode: "entity-ppr",
       entityPprVectorSeedWeight: 1,
     });
-    expect(res.results[0].path).toBe("wiki/concepts/alpha.md");
-    expect(res.results.some((r) => r.path === "wiki/concepts/beta.md")).toBe(true);
+    expect(res.results[0].path).toBe("wiki/concepts/beta.md");
+    expect(res.results.some((r) => r.path === "wiki/concepts/alpha.md")).toBe(true);
   });
 
   it("filters structural/generic pages from entity-ppr results but leaves default PPR unchanged", async () => {

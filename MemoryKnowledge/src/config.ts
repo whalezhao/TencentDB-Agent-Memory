@@ -113,7 +113,7 @@ export interface LlmConfig {
   /** entity-ppr seed/filter tuning (defaults preserve 2b85a9b parity). */
   entityPprSeedWeight?: number;
   entityPprVectorSeedWeight?: number;
-  /** Multiplier for hop=0 page seeds before entity-ppr output fusion (default 1.0). */
+  /** Multiplier for hop=0 page seeds before entity-ppr output fusion (default 0). */
   entityPprSeedDecay?: number;
   entityPprSeedTopK?: number;
   entityPprStructuralFilter?: boolean;
@@ -380,7 +380,7 @@ export function loadConfig(): ServiceConfig {
       rerankHybridGateScore: envNumber("LLM_RERANK_HYBRID_GATE_SCORE", 12),
       entityPprSeedWeight: envNumber("LLM_ENTITY_PPR_SEED_WEIGHT", 0.8),
       entityPprVectorSeedWeight: envNumber("LLM_ENTITY_PPR_VECTOR_SEED_WEIGHT", 0),
-      entityPprSeedDecay: envNumber("LLM_ENTITY_PPR_SEED_DECAY", 1),
+      entityPprSeedDecay: envNumber("LLM_ENTITY_PPR_SEED_DECAY", 0),
       entityPprSeedTopK:
         envOptionalInt("LLM_ENTITY_PPR_SEED_TOP_K") ?? envInt("LLM_ENTITY_PPR_SEED_TOPK", 8),
       entityPprStructuralFilter: envBool("LLM_ENTITY_PPR_STRUCTURAL_FILTER", false),
