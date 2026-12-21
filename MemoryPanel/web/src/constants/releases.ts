@@ -24,6 +24,22 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    id: '2.0.4.6',
+    version: '2.0.4.6',
+    date: '2026-12-21',
+    title: { zh: '代码图谱改为增量更新', en: 'Code graph updates are now incremental' },
+    items: [
+      {
+        zh: '服务重启后，代码仓库没有新提交时不再重新编译代码图谱；有新提交时只处理变化的文件，启动和同步更快、占用更少。',
+        en: 'After a restart, repositories with no new commits no longer rebuild their code graph; when there are new commits, only changed files are processed, so startup and sync are faster and use less CPU.',
+      },
+      {
+        zh: '需要 HTTPS 访问令牌的私有仓库同样支持增量同步，令牌不再写入仓库配置。',
+        en: 'Private HTTPS repositories that need an access token also support incremental sync, and tokens are no longer written into repository configuration.',
+      },
+    ],
+  },
+  {
     id: '2.0.4.5',
     version: '2.0.4.5',
     date: '2026-12-21',
