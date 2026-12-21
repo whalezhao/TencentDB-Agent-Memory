@@ -321,13 +321,15 @@ POST /v3/wiki/raw/write
   自动降级为**纯 BM25**，行为与改造前一致。
 - 每条结果带 `evidence`：命中源文件、1-based 行号区间与原文片段；没有 chunk 索引时省略。
 - `snippet` 改为命中源片段（无 evidence 时回退页面摘要），字段类型不变。
-- 可选增强（均默认关闭或自动降级，响应契约不变）：
-  - **Rerank**（`LLM_RERANK_ENABLED=true` 或 per-instance binding `rerank_*`）：对融合后 top-N seed 调
-    cross-encoder `/rerank`，超时/失败/未配置静默保持原排序；`debugTimings=true` 时 `timings` 增加 `rerankMs`。
-  - **Query 改写**（`LLM_REWRITE_ENABLED=true`）：LLM 生成检索关键词并与原 query 的 BM25 列表 RRF 融合，
-    超时/失败静默只用原 query；`timings` 增加 `rewriteMs`。
-  - **实体图谱 PPR**（`hop > 0`）：若索引含 `entity_edge`（页面→实体 mention 与类型化关系），默认走实体级 PPR，
-    `graphMode` 可显式选 `entity-ppr` / `ppr` / `ppr-pure` / `bfs`；失败或空图自动回退 BFS / 直接命中。
+- 检索增强默认启用，均自动降级（未配置 LLM/rerank 或调用失败时静默回退 baseline，不抛错、不阻断搜索，响应契约不变）：
+  - **Rerank**（`LLM_RERANK_ENABLED` 默认 `true`，`LLM_RERANK_MODE` 默认 `listwise`，`LLM_RERANK_FUSION` 默认 `full`；endpoint 仍可选）：
+    对融合后 top-N seed 重排，超时/失败/未配置（无 chat LLM 凭据或 endpoint 未配置）静默保持原排序；
+    `debugTimings=true` 时 `timings` 增加 `rerankMs`。per-instance binding `rerank_*` 可覆盖。
+  - **Query 改写**（`LLM_REWRITE_ENABLED` 默认 `true`）：确定性关键词扩展（`rewriteKeywordsSource` 默认 `deterministic`）并与原 query 的 BM25 列表 RRF 融合，
+    超时/失败/无 LLM 配置静默只用原 query；`timings` 增加 `rewriteMs`。hybrid 路径默认融合关键词 BM25 列表（`LLM_HYBRID_KEYWORDS_FUSION=true`，权重 0.5）。
+  - **实体图谱 PPR**（`hop > 0` 且未显式指定 `graphMode` 时默认 `entity-ppr`）：若索引含 `entity_edge`（页面→实体 mention 与类型化关系），默认走实体级 PPR，
+    `graphMode` 可显式选 `entity-ppr` / `ppr` / `ppr-pure` / `bfs`（显式 `ppr`/`bfs` 保持旧行为）；失败或空图自动回退 BFS / 直接命中。
+    `hop=0` 不触达图算法，结果不受该默认影响。
 
 **请求体**
 
@@ -336,10 +338,10 @@ POST /v3/wiki/raw/write
 | wiki_id | string | 是 | Wiki ID |
 | query | string | 是 | 检索词 |
 | limit | number | 否 | 默认 20 |
-| hop | number | 否 | 图扩展跳数，整数 0–5（>0 走 PPR） |
+| hop | number | 否 | 图扩展跳数，整数 0–5（>0 默认走 entity-ppr） |
 | decay | number | 否 | 每跳衰减系数 0–1（兼容旧 BFS 语义） |
 | minScore | number | 否 | 最低最终得分（非负；融合分已归一到 BM25 量级） |
-| graphMode | string | 否 | `entity-ppr`（默认，有实体图时）/ `ppr` / `ppr-pure` / `bfs` |
+| graphMode | string | 否 | `entity-ppr`（默认，hop>0 时）/ `ppr` / `ppr-pure` / `bfs`（显式选择旧 page 图/BFS） |
 
 **响应** `data`：`{ results, links, count }`。`results[]` 主要字段：
 

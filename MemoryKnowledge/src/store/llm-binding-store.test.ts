@@ -278,11 +278,27 @@ describe("resolveLlmConfig keyword gate settings", () => {
       rewriteBaseWeight: 1.5,
       rewriteKeywordWeight: 2,
       rewriteProtectTop1: false,
+      hybridKeywordsFusion: true,
+      hybridKeywordsWeight: 0.5,
+      hybridKeywordsCandidates: true,
+      entityPprRerank: true,
+      entityPprRerankCandidates: 9,
+      entityPprSeedFloor: 0.2,
+      entityPprPageScale: 2,
+      entityPprEntityScale: 3,
     });
     expect(cfg.rewriteKeywordFusion).toBe(false);
     expect(cfg.rewriteKeywordGateScore).toBe(7);
     expect(cfg.rewriteBaseWeight).toBe(1.5);
     expect(cfg.rewriteKeywordWeight).toBe(2);
     expect(cfg.rewriteProtectTop1).toBe(false);
+    expect(cfg.hybridKeywordsFusion).toBe(true);
+    expect(cfg.hybridKeywordsWeight).toBe(0.5);
+    expect(cfg.hybridKeywordsCandidates).toBe(true);
+    expect(cfg.entityPprRerank).toBe(true);
+    expect(cfg.entityPprRerankCandidates).toBe(9);
+    expect(cfg.entityPprSeedFloor).toBe(0.2);
+    expect(cfg.entityPprPageScale).toBe(2);
+    expect(cfg.entityPprEntityScale).toBe(3);
   });
 });

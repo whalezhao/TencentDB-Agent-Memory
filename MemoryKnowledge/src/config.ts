@@ -64,9 +64,9 @@ export interface LlmConfig {
   embeddingQueryTimeoutMs?: number;
   /** Enrich entity/triple vector text with page titles and relations (env LLM_ENTITY_VECTOR_ENRICH, default true). */
   entityVectorEnrich?: boolean;
-  /** Optional rerank (endpoint or listwise). Disabled unless explicitly enabled. */
+  /** Optional rerank (endpoint or listwise). Enabled by default; degrades gracefully when unreachable/unconfigured. */
   rerankEnabled?: boolean;
-  /** endpoint (default, OpenAI-compatible `POST {baseUrl}/rerank`) | listwise (chat LLM). */
+  /** listwise (default, chat LLM) | endpoint (OpenAI-compatible `POST {baseUrl}/rerank`, still opt-in). */
   rerankMode?: "endpoint" | "listwise";
   rerankBaseUrl?: string;
   rerankApiKey?: string;
@@ -75,13 +75,13 @@ export interface LlmConfig {
   rerankTopN?: number;
   /** Listwise rerank max output tokens (env LLM_RERANK_MAX_OUTPUT_TOKENS, default 4096). */
   rerankMaxOutputTokens?: number;
-  /** Listwise fusion mode: rrf (default, weighted RRF) | full (legacy listwise order). */
+  /** Listwise fusion mode: full (default, full rerank adoption) | rrf (weighted RRF). */
   rerankFusion?: "rrf" | "full";
   /** RRF weight for original retrieval rank (default 1). */
   rerankBaseWeight?: number;
   /** RRF weight for LLM rank (default 1). */
   rerankLlmWeight?: number;
-  /** Optional LLM query rewrite / keyword expansion (uses the chat LLM). */
+  /** Optional LLM query rewrite / keyword expansion (enabled by default; degrades when chat LLM is unavailable). */
   rewriteEnabled?: boolean;
   /** keyword (legacy, default) | hyde | multiquery. */
   rewriteMode?: "keywords" | "hyde" | "multiquery";
@@ -105,6 +105,12 @@ export interface LlmConfig {
   rewriteKeywordWeight?: number;
   /** Keep baseline BM25 top1 at index 0 after keyword fusion (env LLM_REWRITE_PROTECT_TOP1, default true). */
   rewriteProtectTop1?: boolean;
+  /** Fuse keyword-expanded BM25 hits into the hybrid RRF ranking (env LLM_HYBRID_KEYWORDS_FUSION, default true). */
+  hybridKeywordsFusion?: boolean;
+  /** Weight of each keyword-expanded BM25 list in hybrid RRF (env LLM_HYBRID_KEYWORDS_WEIGHT, default 0.5). */
+  hybridKeywordsWeight?: number;
+  /** Merge keyword-expanded BM25 top10 candidates into the hybrid rerank candidate pool (env LLM_HYBRID_KEYWORDS_CANDIDATES, default false). */
+  hybridKeywordsCandidates?: boolean;
   /**
    * Hybrid rerank safety: when hybrid fusion + rerank succeed, keep baseline
    * top-5 and only reorder them unless baseline top1 score is below the gate
@@ -115,13 +121,23 @@ export interface LlmConfig {
   /** entity-ppr seed/filter tuning (defaults preserve 2b85a9b parity). */
   entityPprSeedWeight?: number;
   entityPprVectorSeedWeight?: number;
-  /** Multiplier for hop=0 page seeds before entity-ppr output fusion (default 0). */
+  /** Multiplier for hop=0 page seeds before entity-ppr output fusion (default 0.12). */
   entityPprSeedDecay?: number;
+  /** Minimum hop=0 decay for entity-ppr seed scores; effective decay = max(SEED_DECAY, SEED_FLOOR) (default 0). */
+  entityPprSeedFloor?: number;
+  /** Multiplier applied to page-PPR hit scores before entity-ppr fusion (default 1). */
+  entityPprPageScale?: number;
+  /** Multiplier applied to entity-PPR hit scores before entity-ppr fusion (default 1). */
+  entityPprEntityScale?: number;
   entityPprSeedTopK?: number;
   entityPprStructuralFilter?: boolean;
   entityPprDepth1Boost?: boolean;
   entityPprPageSeedWeight?: number;
   entityPprBm25Seeds?: boolean;
+  /** Re-rank the post-fusion entity-ppr candidate pool with the configured reranker (env LLM_ENTITY_PPR_RERANK, default false). */
+  entityPprRerank?: boolean;
+  /** Candidate pool size for entity-ppr rerank (env LLM_ENTITY_PPR_RERANK_CANDIDATES, default 20). */
+  entityPprRerankCandidates?: number;
   /** Optional answer endpoint budget / evidence cap. */
   answerEnabled?: boolean;
   answerTimeoutMs?: number;
@@ -351,18 +367,18 @@ export function loadConfig(): ServiceConfig {
       embeddingBatchSize: envOptionalInt("LLM_EMBEDDING_BATCH_SIZE"),
       embeddingQueryTimeoutMs: envOptionalInt("LLM_EMBEDDING_QUERY_TIMEOUT_MS"),
       entityVectorEnrich: envBool("LLM_ENTITY_VECTOR_ENRICH", true),
-      rerankEnabled: envBool("LLM_RERANK_ENABLED", false),
-      rerankMode: env("LLM_RERANK_MODE", "endpoint") === "listwise" ? "listwise" : "endpoint",
+      rerankEnabled: envBool("LLM_RERANK_ENABLED", true),
+      rerankMode: env("LLM_RERANK_MODE", "listwise") === "endpoint" ? "endpoint" : "listwise",
       rerankBaseUrl: env("LLM_RERANK_BASE_URL", ""),
       rerankApiKey: env("LLM_RERANK_API_KEY", ""),
       rerankModel: env("LLM_RERANK_MODEL", ""),
       rerankTimeoutMs: envOptionalInt("LLM_RERANK_TIMEOUT_MS"),
       rerankTopN: envInt("LLM_RERANK_TOP_N", 20),
       rerankMaxOutputTokens: envOptionalInt("LLM_RERANK_MAX_OUTPUT_TOKENS"),
-      rerankFusion: env("LLM_RERANK_FUSION", "rrf").toLowerCase() === "full" ? "full" : "rrf",
+      rerankFusion: env("LLM_RERANK_FUSION", "full").toLowerCase() === "rrf" ? "rrf" : "full",
       rerankBaseWeight: envNumber("LLM_RERANK_BASE_WEIGHT", 1),
       rerankLlmWeight: envNumber("LLM_RERANK_LLM_WEIGHT", 1),
-      rewriteEnabled: envBool("LLM_REWRITE_ENABLED", false),
+      rewriteEnabled: envBool("LLM_REWRITE_ENABLED", true),
       rewriteMode:
         env("LLM_REWRITE_MODE", "keywords") === "hyde"
           ? "hyde"
@@ -383,17 +399,26 @@ export function loadConfig(): ServiceConfig {
       rewriteBaseWeight: envNumber("LLM_REWRITE_BASE_WEIGHT", 2),
       rewriteKeywordWeight: envNumber("LLM_REWRITE_KEYWORD_WEIGHT", 1),
       rewriteProtectTop1: envBool("LLM_REWRITE_PROTECT_TOP1", true),
+      hybridKeywordsFusion: envBool("LLM_HYBRID_KEYWORDS_FUSION", true),
+      hybridKeywordsWeight: envNumber("LLM_HYBRID_KEYWORDS_WEIGHT", 0.5),
+      hybridKeywordsCandidates: envBool("LLM_HYBRID_KEYWORDS_CANDIDATES", false),
       rerankHybridSafe: envBool("LLM_RERANK_HYBRID_SAFE", true),
       rerankHybridGateScore: envNumber("LLM_RERANK_HYBRID_GATE_SCORE", 12),
       entityPprSeedWeight: envNumber("LLM_ENTITY_PPR_SEED_WEIGHT", 0.8),
       entityPprVectorSeedWeight: envNumber("LLM_ENTITY_PPR_VECTOR_SEED_WEIGHT", 0),
-      entityPprSeedDecay: envNumber("LLM_ENTITY_PPR_SEED_DECAY", 0),
+      entityPprSeedDecay: envNumber("LLM_ENTITY_PPR_SEED_DECAY", 0.12),
+      entityPprSeedFloor: envNumber("LLM_ENTITY_PPR_SEED_FLOOR", 0),
+      entityPprPageScale: envNumber("LLM_ENTITY_PPR_PAGE_SCALE", 1),
+      entityPprEntityScale: envNumber("LLM_ENTITY_PPR_ENTITY_SCALE", 1),
       entityPprSeedTopK:
         envOptionalInt("LLM_ENTITY_PPR_SEED_TOP_K") ?? envInt("LLM_ENTITY_PPR_SEED_TOPK", 8),
       entityPprStructuralFilter: envBool("LLM_ENTITY_PPR_STRUCTURAL_FILTER", false),
       entityPprDepth1Boost: envBool("LLM_ENTITY_PPR_DEPTH1_BOOST", false),
       entityPprPageSeedWeight: envNumber("LLM_ENTITY_PPR_PAGE_SEED_WEIGHT", 1),
       entityPprBm25Seeds: envBool("LLM_ENTITY_PPR_BM25_SEEDS", true),
+      entityPprRerank: envBool("LLM_ENTITY_PPR_RERANK", false),
+      entityPprRerankCandidates:
+        envOptionalInt("LLM_ENTITY_PPR_RERANK_CANDIDATES") ?? 20,
       answerEnabled: envBool("LLM_ANSWER_ENABLED", true),
       answerTimeoutMs: envInt("LLM_ANSWER_TIMEOUT_MS", 30000),
       answerMaxEvidence: envInt("LLM_ANSWER_MAX_EVIDENCE", 8),

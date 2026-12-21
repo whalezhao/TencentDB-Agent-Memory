@@ -229,10 +229,10 @@ export function buildRerankDocument(
   return full.length > maxChars ? full.slice(0, maxChars).trimEnd() : full;
 }
 
-/** Effective rerank config from LlmConfig; null unless explicitly enabled + complete. */
+/** Effective rerank config from LlmConfig; null unless enabled + complete (listwise is the default mode). */
 export function rerankFromLlmConfig(llm: LlmConfig | null | undefined): RerankConfig | null {
   if (!llm || llm.rerankEnabled !== true) return null;
-  if (llm.rerankMode === "listwise") {
+  if (llm.rerankMode !== "endpoint") {
     const baseUrl = llm.baseUrl?.trim();
     const model = llm.model?.trim();
     const apiKey = llm.apiKey?.trim();
@@ -246,7 +246,7 @@ export function rerankFromLlmConfig(llm: LlmConfig | null | undefined): RerankCo
       timeoutMs: llm.rerankTimeoutMs ?? DEFAULT_LISTWISE_TIMEOUT_MS,
       topN: llm.rerankTopN,
       maxOutputTokens: llm.rerankMaxOutputTokens,
-      fusionMode: llm.rerankFusion === "full" ? "full" : "rrf",
+      fusionMode: llm.rerankFusion === "rrf" ? "rrf" : "full",
       baseWeight: llm.rerankBaseWeight ?? DEFAULT_RERANK_BASE_WEIGHT,
       llmWeight: llm.rerankLlmWeight ?? DEFAULT_RERANK_LLM_WEIGHT,
       rrfK: DEFAULT_RERANK_RRF_K,

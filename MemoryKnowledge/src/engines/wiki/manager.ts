@@ -51,7 +51,12 @@ import {
   readEntityVectors,
   type EntityVectorsStatus,
 } from "./entity-vectors.js";
-import { buildRerankDocument, rerankFromLlmConfig, rerankHits, type RerankConfig } from "./rerank.js";
+import {
+  buildRerankDocument,
+  rerankFromLlmConfig,
+  rerankHits,
+  type RerankConfig,
+} from "./rerank.js";
 import {
   DEFAULT_REWRITE_BASE_WEIGHT,
   DEFAULT_REWRITE_KEYWORD_GATE_SCORE,
@@ -189,11 +194,10 @@ export interface SearchOptions {
    */
   embedding?: EmbeddingConfig | null;
   /**
-   * Graph expansion algorithm when hop>0. Default is legacy page PPR,
-   * byte-compatible with baseline behavior. "bfs" is the legacy decayed BFS;
-   * "ppr"/"ppr-pure" select the legacy page graph; "entity-ppr" explicitly
-   * opts into the entity-level graph (requires synthetic entity edges) and
-   * fuses query-matched entity/triple vector seeds + ranked top-K merging.
+   * Graph expansion algorithm when hop>0. Defaults to "entity-ppr" (requires
+   * synthetic entity edges) and fuses query-matched entity/triple vector seeds
+   * + ranked top-K merging. "bfs" is the legacy decayed BFS; "ppr"/"ppr-pure"
+   * select the legacy page graph explicitly.
    */
   graphMode?: "ppr" | "ppr-pure" | "bfs" | "entity-ppr";
   /** Experimental weighted RRF fusion for keyword/expansion lists (default false: safe append-only). */
@@ -212,18 +216,34 @@ export interface SearchOptions {
   rewriteKeywordWeight?: number;
   /** Keep baseline BM25 top1 at index 0 after keyword fusion (default true). */
   rewriteProtectTop1?: boolean;
-  /** entity-ppr tuning overrides (default: seedWeight .8, seedTopK 8, structuralFilter false, depth1Boost false, pageSeedWeight 1.0). */
+  /** Fuse keyword-expanded BM25 hits into the hybrid RRF ranking (default true). */
+  hybridKeywordsFusion?: boolean;
+  /** Weight of each keyword-expanded BM25 list in hybrid RRF (default 0.5). */
+  hybridKeywordsWeight?: number;
+  /** Merge keyword-expanded BM25 top10 candidates into the hybrid rerank pool (default false). */
+  hybridKeywordsCandidates?: boolean;
+  /** entity-ppr tuning overrides (default: seedWeight .8, seedDecay .12, seedTopK 8, structuralFilter false, depth1Boost false, pageSeedWeight 1.0). */
   entityPprSeedWeight?: number;
   /** Weight of embedding-based entity/triple seeds (default 0 = off). */
   entityPprVectorSeedWeight?: number;
-  /** Multiplier for hop=0 page seed scores before entity-ppr output fusion (default 0). */
+  /** Multiplier for hop=0 page seed scores before entity-ppr output fusion (default 0.12). */
   entityPprSeedDecay?: number;
+  /** Minimum hop=0 decay for entity-ppr seed scores; effective decay = max(SEED_DECAY, SEED_FLOOR) (default 0). */
+  entityPprSeedFloor?: number;
+  /** Multiplier applied to page-PPR hit scores before entity-ppr fusion (default 1). */
+  entityPprPageScale?: number;
+  /** Multiplier applied to entity-PPR hit scores before entity-ppr fusion (default 1). */
+  entityPprEntityScale?: number;
   entityPprSeedTopK?: number;
   entityPprStructuralFilter?: boolean;
   entityPprDepth1Boost?: boolean;
   entityPprPageSeedWeight?: number;
   /** Use pre-hybrid BM25 page seeds for entity-ppr graph expansion (default true). */
   entityPprBm25Seeds?: boolean;
+  /** Re-rank the post-fusion entity-ppr candidate pool with the configured reranker (default false). */
+  entityPprRerank?: boolean;
+  /** Candidate pool size for entity-ppr rerank (default 20). */
+  entityPprRerankCandidates?: number;
   /** Resolved LLM profile (answer/rewrite chat + rerank binding overrides). */
   llm?: LlmConfig | null;
   /** Optional test/eval injection overrides (take precedence over llm). */
@@ -1694,6 +1714,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     }
 
     const hop = clamp(options.hop ?? DEFAULT_HOP, 0, HOP_LIMIT);
+    const graphMode = options.graphMode ?? (hop > 0 ? "entity-ppr" : undefined);
     const decay = clamp(options.decay ?? DEFAULT_DECAY, 0, 1);
     const minScore = options.minScore ?? DEFAULT_MIN_SCORE;
     const finalLimit = limit > 0 ? limit : DEFAULT_LIMIT;
@@ -1716,12 +1737,28 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const rewriteDisabled = options.rewrite === null;
     const rewriteCfg =
       options.rewrite !== undefined ? options.rewrite : rewriteFromLlmConfig(options.llm);
-    // Deterministic keyword expansion still requires an explicit opt-in
-    // (rewriteEnabled/rewrite config or a caller-supplied keyword option);
-    // default search keeps the pre-rewrite BM25 results byte-identical.
+    const hybridKeywordsFusion =
+      options.hybridKeywordsFusion ?? options.llm?.hybridKeywordsFusion ?? true;
+    const hybridKeywordsWeightRaw =
+      options.hybridKeywordsWeight ?? options.llm?.hybridKeywordsWeight ?? 0.5;
+    const hybridKeywordsWeight = Number.isFinite(hybridKeywordsWeightRaw)
+      ? Math.max(0, hybridKeywordsWeightRaw)
+      : 0.5;
+    const hybridKeywordsCandidates =
+      options.hybridKeywordsCandidates ?? options.llm?.hybridKeywordsCandidates ?? false;
+    // A caller-supplied rewrite/keyword option opts in explicitly. Hybrid
+    // keyword fusion (on by default) also opts in, but when no rewrite config
+    // or options are supplied keyword expansion is withheld from pure BM25
+    // paths so baseline BM25 output stays byte-identical.
     const explicitRewriteOptIn =
       (options.rewrite !== undefined && options.rewrite !== null) ||
-      options.keywordsSource !== undefined;
+      options.keywordsSource !== undefined ||
+      hybridKeywordsFusion;
+    const keywordExpansionOnlyForHybrid =
+      hybridKeywordsFusion &&
+      rewriteCfg === null &&
+      options.rewrite === undefined &&
+      options.keywordsSource === undefined;
     const rewriteMode = rewriteCfg?.mode ?? "keywords";
     const explicitKeywordsSource =
       options.keywordsSource ??
@@ -1774,9 +1811,24 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       options.entityPprVectorSeedWeight ?? options.llm?.entityPprVectorSeedWeight ?? 0,
     );
     const entityPprSeedDecayRaw =
-      options.entityPprSeedDecay ?? options.llm?.entityPprSeedDecay ?? 0;
+      options.entityPprSeedDecay ?? options.llm?.entityPprSeedDecay ?? 0.12;
     const entityPprSeedDecay = Number.isFinite(entityPprSeedDecayRaw)
       ? Math.max(0, entityPprSeedDecayRaw)
+      : 1;
+    const entityPprSeedFloorRaw =
+      options.entityPprSeedFloor ?? options.llm?.entityPprSeedFloor ?? 0;
+    const entityPprSeedFloor = Number.isFinite(entityPprSeedFloorRaw)
+      ? clamp(entityPprSeedFloorRaw, 0, 1)
+      : 0;
+    const entityPprPageScaleRaw =
+      options.entityPprPageScale ?? options.llm?.entityPprPageScale ?? 1;
+    const entityPprPageScale = Number.isFinite(entityPprPageScaleRaw)
+      ? Math.max(0, entityPprPageScaleRaw)
+      : 1;
+    const entityPprEntityScaleRaw =
+      options.entityPprEntityScale ?? options.llm?.entityPprEntityScale ?? 1;
+    const entityPprEntityScale = Number.isFinite(entityPprEntityScaleRaw)
+      ? Math.max(0, entityPprEntityScaleRaw)
       : 1;
     const entityPprSeedTopK =
       options.entityPprSeedTopK ?? options.llm?.entityPprSeedTopK ?? 8;
@@ -1788,10 +1840,20 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       options.entityPprPageSeedWeight ?? options.llm?.entityPprPageSeedWeight ?? 1;
     const entityPprBm25Seeds =
       options.entityPprBm25Seeds ?? options.llm?.entityPprBm25Seeds ?? true;
+    const entityPprRerank = options.entityPprRerank ?? options.llm?.entityPprRerank ?? false;
+    const entityPprRerankCandidatesRaw =
+      options.entityPprRerankCandidates ?? options.llm?.entityPprRerankCandidates ?? 20;
+    const entityPprRerankCandidates = Number.isFinite(entityPprRerankCandidatesRaw)
+      ? Math.max(1, Math.floor(entityPprRerankCandidatesRaw))
+      : 20;
     const rerankHybridSafe = rerankCfg?.hybridSafe !== false;
     const rerankHybridGateScore = rerankCfg?.hybridGateScore ?? 12;
     /** Multiquery variant BM25 rankings, fused with a lower weight than original. */
     const expansionBm25Lists: Array<{ ids: string[]; weight: number }> = [];
+    /** Keyword-expanded BM25 rankings reserved for hybrid RRF fusion (opt-in). */
+    const hybridKeywordLists: Array<{ ids: string[]; weight: number }> = [];
+    /** Keyword-expanded BM25 top10 candidates merged into the rerank pool (opt-in). */
+    const hybridKeywordCandidateHits: Array<{ id: string; score: number }> = [];
     /** HyDE passage / multiquery variants embedded for extra vector recall. */
     const expansionEmbedTexts: Array<{ text: string; weight: number; tokens: string[] }> = [];
     if (
@@ -1816,9 +1878,50 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         rewriteMs = performance.now() - rewriteStarted;
         if (keywords.length > 0) {
           const cleanedKeywords = keywords.map((kw) => kw.trim()).filter(Boolean);
+          if (hybridKeywordsFusion && hybridKeywordsWeight > 0 && cleanedKeywords.length > 0) {
+            const keywordListLimit =
+              keywordsSource === "deterministic" ? 10 : seedPoolSize;
+            for (const cleaned of cleanedKeywords) {
+              try {
+                const kwHits = rerankBm25ByTitle(
+                  db,
+                  ftsSearch(db, cleaned, keywordListLimit),
+                  tokenize(cleaned),
+                );
+                if (kwHits.length > 0) {
+                  hybridKeywordLists.push({
+                    ids: kwHits.map((h) => h.id),
+                    weight: hybridKeywordsWeight,
+                  });
+                }
+              } catch {
+                /* a single failed expansion must not break search */
+              }
+            }
+          }
+          if (hybridKeywordsCandidates && cleanedKeywords.length > 0) {
+            const seen = new Set(hybridKeywordCandidateHits.map((h) => h.id));
+            for (const cleaned of cleanedKeywords) {
+              try {
+                const kwHits = rerankBm25ByTitle(
+                  db,
+                  ftsSearch(db, cleaned, 10),
+                  tokenize(cleaned),
+                );
+                for (const h of kwHits) {
+                  if (seen.has(h.id)) continue;
+                  seen.add(h.id);
+                  hybridKeywordCandidateHits.push({ id: h.id, score: h.score });
+                }
+              } catch {
+                /* a single failed expansion must not break search */
+              }
+            }
+          }
           const baselineTop1 = bm25Ranked[0];
           const baselineTop1Score = baselineTop1?.score ?? 0;
           const useKeywordFusion =
+            !keywordExpansionOnlyForHybrid &&
             cleanedKeywords.length > 0 &&
             (weightedRewriteFusion ||
               (keywordFusionEnabled && baselineTop1Score < keywordGateScore));
@@ -2164,6 +2267,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       const bm25Rankings = [
         { ids: bm25.map((h) => h.id), weight: BM25_RRF_WEIGHT },
         ...expansionBm25Lists,
+        ...hybridKeywordLists,
       ];
       const vecRankings = [
         ...(vectorHits.length > 0
@@ -2252,38 +2356,72 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const baselineTop1Score = seeds[0]?.score ?? 0;
     let rerankSucceeded = false;
     let rerankOrderIds: string[] = [];
+    const loadRerankChunks = (ids: string[]): Map<string, PageChunkRow[]> => {
+      const byPage = new Map<string, PageChunkRow[]>();
+      try {
+        for (const row of readPageChunks(db, ids)) {
+          const list = byPage.get(row.page_id);
+          if (list) list.push(row);
+          else byPage.set(row.page_id, [row]);
+        }
+      } catch (err) {
+        log.debug("rerank 读取 evidence chunk 失败，回退摘要", { name, error: String(err) });
+      }
+      return byPage;
+    };
+    const rerankDocumentOf =
+      (chunks: Map<string, PageChunkRow[]>) =>
+      (id: string): string => {
+        const meta = metaById.get(id);
+        if (!meta) return id;
+        let fallbackBody: string | undefined;
+        if (!chunks.has(id)) {
+          try {
+            const fullPath = join(state.path, meta.relPath);
+            if (fullPath.startsWith(state.path)) fallbackBody = readFileSync(fullPath, "utf-8");
+          } catch {
+            /* use snippet fallback */
+          }
+        }
+        return buildRerankDocument(meta, chunks.get(id) ?? [], tokens, { fallbackBody });
+      };
     // ── Optional cross-encoder rerank over top-N fused seeds ──
     if (rerankCfg && seeds.length > 1) {
       const rerankStarted = performance.now();
       try {
         const topN = Math.max(1, Math.min(rerankCfg.topN ?? 20, seeds.length));
-        const candidateIds = seeds.slice(0, topN).map((s) => s.id);
-        const rerankChunks = new Map<string, PageChunkRow[]>();
-        try {
-          for (const row of readPageChunks(db, candidateIds)) {
-            const list = rerankChunks.get(row.page_id);
-            if (list) list.push(row);
-            else rerankChunks.set(row.page_id, [row]);
+        let rerankSeeds = seeds;
+        let rerankCandidateLimit = topN;
+        if (hybridKeywordsCandidates && isHybrid && hybridKeywordCandidateHits.length > 0) {
+          const topPoolIds = new Set(seeds.slice(0, topN).map((s) => s.id));
+          const additions = hybridKeywordCandidateHits.filter(
+            (h) => metaById.has(h.id) && !topPoolIds.has(h.id),
+          );
+          if (additions.length > 0) {
+            // Keyword-expanded candidates join the rerank pool without RRF
+            // weight fusion; baseline seeds stay first for the fallback order.
+            const addedIds = new Set(additions.map((h) => h.id));
+            rerankSeeds = [
+              ...seeds.slice(0, topN),
+              ...additions,
+              ...seeds.slice(topN).filter((s) => !addedIds.has(s.id)),
+            ];
+            rerankCandidateLimit = topN + additions.length;
           }
-        } catch (err) {
-          log.debug("rerank 读取 evidence chunk 失败，回退摘要", { name, error: String(err) });
         }
-        const reranked = await rerankHits(rerankCfg, query, seeds, (s) => {
-          const meta = metaById.get(s.id);
-          if (!meta) return s.id;
-          let fallbackBody: string | undefined;
-          if (!rerankChunks.has(s.id)) {
-            try {
-              const fullPath = join(state.path, meta.relPath);
-              if (fullPath.startsWith(state.path)) fallbackBody = readFileSync(fullPath, "utf-8");
-            } catch {
-              /* use snippet fallback */
-            }
-          }
-          return buildRerankDocument(meta, rerankChunks.get(s.id) ?? [], tokens, { fallbackBody });
-        });
-        seeds = reranked.hits;
-        if (reranked.reranked) rerankSucceeded = true;
+        const candidateIds = rerankSeeds.slice(0, rerankCandidateLimit).map((s) => s.id);
+        const rerankChunks = loadRerankChunks(candidateIds);
+        const docOf = rerankDocumentOf(rerankChunks);
+        const reranked = await rerankHits(
+          rerankCandidateLimit === topN ? rerankCfg : { ...rerankCfg, topN: rerankCandidateLimit },
+          query,
+          rerankSeeds,
+          (s) => docOf(s.id),
+        );
+        if (reranked.reranked) {
+          seeds = reranked.hits;
+          rerankSucceeded = true;
+        }
       } catch {
         /* keep existing ordering */
       }
@@ -2330,11 +2468,12 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
           const maxSeed = seedList.reduce((m, s) => Math.max(m, s.score), 0);
           return rerankPprWithQuery(candidateBfsHits, pprAll, relevance, maxSeed * decay);
         };
-        // Explicit opt-in only: default graph expansion stays identical to
-        // baseline. entity-ppr fuses query-matched entity/triple vector seeds
-        // from the sidecar when available and ranks discoveries into top-K.
-        const useEntityPpr = options.graphMode === "entity-ppr";
-        if (options.graphMode === "bfs") {
+        // Graph mode defaults to entity-ppr when hop>0 unless the caller
+        // selects ppr/ppr-pure/bfs. entity-ppr fuses query-matched
+        // entity/triple vector seeds from the sidecar and ranks discoveries
+        // into top-K.
+        const useEntityPpr = graphMode === "entity-ppr";
+        if (graphMode === "bfs") {
           hits = bfsHits;
         } else if (useEntityPpr) {
           // When rerank succeeded, entity-ppr must expand/rank from the
@@ -2450,15 +2589,31 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
           // fallback whenever the entity graph yields nothing. Seed decay
           // scales frozen hop=0 page seeds before fusion so entity-bridge
           // depth-1/2 discoveries can enter top-K.
+          const effectiveSeedDecay = Math.max(entityPprSeedDecay, entityPprSeedFloor);
           const decaySeedHit = (h: GraphSearchHit): GraphSearchHit =>
-            h.hop === 0 && entityPprSeedDecay !== 1
-              ? { ...h, score: h.score * entityPprSeedDecay }
+            h.hop === 0 && effectiveSeedDecay !== 1
+              ? { ...h, score: h.score * effectiveSeedDecay }
               : h;
+          const scaleHit = (h: GraphSearchHit, scale: number): GraphSearchHit =>
+            scale === 1 ? h : { ...h, score: h.score * scale };
           const pagePprForFusion =
             entityPprSeedDecay === 1 ? pagePprHits : pagePprHits.map(decaySeedHit);
           const entityHitsForFusion =
             entityPprSeedDecay === 1 ? entityHits : entityHits.map(decaySeedHit);
-          hits = fuseEntityPprRanked(pagePprForFusion, entityHitsForFusion, finalLimit, {
+          const pagePprScaled =
+            entityPprPageScale === 1
+              ? pagePprForFusion
+              : pagePprForFusion.map((h) => scaleHit(h, entityPprPageScale));
+          const entityHitsScaled =
+            entityPprEntityScale === 1
+              ? entityHitsForFusion
+              : entityHitsForFusion.map((h) => scaleHit(h, entityPprEntityScale));
+          const entityPprRerankActive =
+            entityPprRerank && graphMode === "entity-ppr" && rerankCfg !== null;
+          const entityFusionLimit = entityPprRerankActive
+            ? Math.max(finalLimit, entityPprRerankCandidates)
+            : finalLimit;
+          hits = fuseEntityPprRanked(pagePprScaled, entityHitsScaled, entityFusionLimit, {
             seedOrder: graphSeeds.map((s) => s.id),
             ...(depth1BoostIds ? { depth1BoostIds } : {}),
           });
@@ -2485,13 +2640,46 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
               }
             }
           }
+          if (entityPprRerankActive && rerankCfg && hits.length > 1) {
+            const candidateLimit = Math.max(
+              1,
+              Math.min(entityPprRerankCandidates, hits.length),
+            );
+            if (candidateLimit > 1) {
+              const rerankStarted = performance.now();
+              try {
+                const rerankChunks = loadRerankChunks(
+                  hits.slice(0, candidateLimit).map((h) => h.id),
+                );
+                const docOf = rerankDocumentOf(rerankChunks);
+                const reranked = await rerankHits(
+                  { ...rerankCfg, topN: candidateLimit },
+                  query,
+                  hits,
+                  (h) => docOf(h.id),
+                );
+                if (reranked.reranked) {
+                  // Hybrid-safe gate ranks frozen baseline top5 by this order.
+                  entityPprRankOrder = reranked.hits.map((h) => h.id);
+                  hits = reranked.hits.slice(0, finalLimit);
+                  rerankSucceeded = true;
+                }
+              } catch {
+                /* fall back to original fusion order */
+              }
+              rerankMs += performance.now() - rerankStarted;
+            }
+          }
+          if (entityPprRerankActive && hits.length > finalLimit) {
+            hits = hits.slice(0, finalLimit);
+          }
           if (hits.length === 0) {
             hits = entityPprStructuralFilter
               ? entityBfsHits.filter((h) => !structuralPageIds.has(h.id))
               : entityBfsHits;
           }
         } else {
-          hits = pagePprForQuery(options.graphMode === "ppr-pure");
+          hits = pagePprForQuery(graphMode === "ppr-pure");
         }
       } catch (err) {
         log.warn("图扩展失败，降级为直接命中", { name, error: String(err) });
@@ -2518,7 +2706,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       // reranked seeds) dominates the frozen reorder so the two passes do not
       // fight / double-rerank each other.
       const entityHopSafe =
-        options.graphMode === "entity-ppr" && hop > 0 && entityPprRankOrder !== null;
+        graphMode === "entity-ppr" && hop > 0 && entityPprRankOrder !== null;
       const orderIds = entityHopSafe ? entityPprRankOrder! : rerankOrderIds;
       const rankMap = new Map<string, number>();
       orderIds.forEach((id, index) => {
@@ -2557,7 +2745,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
 
     if (
       entityPprStructuralFilter &&
-      options.graphMode === "entity-ppr" &&
+      graphMode === "entity-ppr" &&
       hits.length > 0
     ) {
       hits = hits.filter((h) => !isEntityPprStructuralPage(metaById.get(h.id)));

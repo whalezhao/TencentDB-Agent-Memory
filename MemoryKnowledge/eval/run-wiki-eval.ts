@@ -358,7 +358,36 @@ async function main(): Promise<void> {
     const hybrid = await evaluate(answerQueries, (q) =>
       mgr.search("eval", q, 5, { embedding, hop: 0 }),
     );
-    const featureOpts = { ...(rerank ? { rerank } : {}), ...(rewrite ? { rewrite } : {}) };
+    const featureOpts = {
+      ...(rerank ? { rerank } : {}),
+      ...(rewrite ? { rewrite } : {}),
+      ...(cfg.llm.hybridKeywordsFusion !== undefined
+        ? { hybridKeywordsFusion: cfg.llm.hybridKeywordsFusion }
+        : {}),
+      ...(cfg.llm.hybridKeywordsWeight !== undefined
+        ? { hybridKeywordsWeight: cfg.llm.hybridKeywordsWeight }
+        : {}),
+      ...(cfg.llm.hybridKeywordsCandidates !== undefined
+        ? { hybridKeywordsCandidates: cfg.llm.hybridKeywordsCandidates }
+        : {}),
+      ...(cfg.llm.entityPprRerank !== undefined
+        ? { entityPprRerank: cfg.llm.entityPprRerank }
+        : {}),
+      ...(cfg.llm.entityPprRerankCandidates !== undefined
+        ? { entityPprRerankCandidates: cfg.llm.entityPprRerankCandidates }
+        : {}),
+    };
+    const entityPprTuningOpts = {
+      ...(cfg.llm.entityPprSeedFloor !== undefined
+        ? { entityPprSeedFloor: cfg.llm.entityPprSeedFloor }
+        : {}),
+      ...(cfg.llm.entityPprPageScale !== undefined
+        ? { entityPprPageScale: cfg.llm.entityPprPageScale }
+        : {}),
+      ...(cfg.llm.entityPprEntityScale !== undefined
+        ? { entityPprEntityScale: cfg.llm.entityPprEntityScale }
+        : {}),
+    };
     const hybridPlus =
       rerank || rewrite
         ? await evaluate(answerQueries, (q) => mgr.search("eval", q, 5, { embedding, hop: 0, ...featureOpts }))
@@ -387,6 +416,7 @@ async function main(): Promise<void> {
                 graphMode: "entity-ppr",
                 seedLimit: 1,
                 ...featureOpts,
+                ...entityPprTuningOpts,
               }),
             relationK,
           )

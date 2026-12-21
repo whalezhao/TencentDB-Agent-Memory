@@ -84,6 +84,37 @@ describe("search feature integration", () => {
     expect(degraded.results.map((r) => r.score)).toEqual(baseline.results.map((r) => r.score));
     expect(degraded.timings?.rerankMs).toBeGreaterThanOrEqual(0);
     expect(degraded.timings?.rewriteMs).toBeGreaterThanOrEqual(0);
+
+    // Default-on listwise rerank / rewrite with no LLM credentials must fall
+    // back to baseline rather than throwing or blocking search.
+    const noCredentials: LlmConfig = {
+      ...llm,
+      baseUrl: "",
+      apiKey: "",
+      rerankEnabled: true,
+      rerankMode: "listwise",
+      rerankFusion: "full",
+      rewriteEnabled: true,
+      rewriteMode: "keywords",
+      rewriteKeywordsSource: "deterministic",
+      rewriteKeywordFusion: true,
+      rewriteKeywordGateScore: 11,
+      rewriteBaseWeight: 2,
+      rewriteKeywordWeight: 1,
+      rewriteProtectTop1: true,
+      hybridKeywordsFusion: true,
+      hybridKeywordsWeight: 0.5,
+    };
+    const missingConfig = await mgr.search("w", "Alpha SharedWidget", 10, {
+      embedding: null,
+      llm: noCredentials,
+    });
+    expect(missingConfig.results.map((r) => r.path)).toEqual(
+      baseline.results.map((r) => r.path),
+    );
+    expect(missingConfig.results.map((r) => r.score)).toEqual(
+      baseline.results.map((r) => r.score),
+    );
   });
 
   it("keeps the full FTS BM25 seed list when no seedLimit is given (baseline parity)", async () => {
@@ -563,13 +594,14 @@ describe("search feature integration", () => {
     expect(g.nodes.some((n) => n.id.startsWith("entity:"))).toBe(false);
     expect(g.edges.some((e) => e.source.startsWith("entity:") || e.target.startsWith("entity:"))).toBe(false);
 
-    // Default graph mode is unchanged: no entity-PPR traversal unless explicitly requested.
+    // Explicit legacy ppr stays unchanged: no entity-PPR traversal.
     const legacy = await mgr.search("w", "Alpha", 10, {
       hop: 2,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
       embedding: null,
+      graphMode: "ppr",
     });
     expect(legacy.results.some((r) => r.path === "wiki/concepts/beta.md")).toBe(false);
 
@@ -588,6 +620,31 @@ describe("search feature integration", () => {
     expect(beta).toBeDefined();
     expect(beta!.hop).toBe(2);
     expect(beta!.score).toBeGreaterThan(0);
+
+    // hop>0 without graphMode defaults to entity-ppr.
+    const defaultRes = await mgr.search("w", "Alpha", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding: null,
+    });
+    expect(defaultRes.results.map((r) => r.path)).toEqual(res.results.map((r) => r.path));
+    expect(defaultRes.results.map((r) => r.score)).toEqual(res.results.map((r) => r.score));
+
+    // hop=0 never reaches graph expansion, regardless of graphMode.
+    const hop0 = await mgr.search("w", "Alpha", 10, {
+      hop: 0,
+      embedding: null,
+    });
+    const hop0Entity = await mgr.search("w", "Alpha", 10, {
+      hop: 0,
+      embedding: null,
+      graphMode: "entity-ppr",
+    });
+    expect(hop0.results.map((r) => ({ path: r.path, score: r.score }))).toEqual(
+      hop0Entity.results.map((r) => ({ path: r.path, score: r.score })),
+    );
 
     // With seedDecay=1 the page-PPR baseline is preserved verbatim as the
     // prefix; extras only fill unused slots.
@@ -849,7 +906,7 @@ describe("search feature integration", () => {
     expect(edges.some((e) => e.source_file === "spec.md")).toBe(true);
   });
 
-  it("backfill writes only synthetic entity edges and keeps default retrieval byte-identical", async () => {
+  it("backfill writes only synthetic entity edges and keeps explicit legacy retrieval byte-identical", async () => {
     const { root, dataDir, mgr } = setup();
     cleanup = () => {
       mgr.remove("w");
@@ -859,16 +916,16 @@ describe("search feature integration", () => {
     await mgr.reindex("w");
     const snapshot = async () => {
       const out: Record<string, unknown> = {};
-      for (const graphMode of [undefined, "ppr", "ppr-pure", "bfs"] as const) {
+      for (const graphMode of ["ppr", "ppr-pure", "bfs"] as const) {
         const res = await mgr.search("w", "Alpha", 10, {
           hop: 2,
           decay: 0.8,
           minScore: 0.01,
           seedLimit: 1,
           embedding: null,
-          ...(graphMode ? { graphMode } : {}),
+          graphMode,
         });
-        out[graphMode ?? "default"] = res.results.map((r) => ({ path: r.path, score: r.score, hop: r.hop }));
+        out[graphMode] = res.results.map((r) => ({ path: r.path, score: r.score, hop: r.hop }));
       }
       return out;
     };
@@ -910,6 +967,7 @@ describe("search feature integration", () => {
         minScore: 0.01,
         seedLimit: 1,
         embedding: null,
+        graphMode: "ppr",
       })).results.map((r) => ({ path: r.path, score: r.score, hop: r.hop }));
     const before = await snapshot();
     const analysis =
@@ -996,31 +1054,61 @@ describe("search feature integration", () => {
     await mgr.reindex("w", embedding);
     expect(readEntityVectors(root)?.entries.length).toBe(sidecar?.entries.length);
 
-    // Default graph mode stays closed: entity/triple vector seeds only activate
-    // when entity-ppr is explicitly requested.
+    // Entity-ppr keeps entity/triple vector seeds closed at the default weight
+    // 0: only entityPprVectorSeedWeight > 0 activates them.
     const closed = await mgr.search("w", "SharedWidget routing", 10, {
       hop: 2,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
       embedding,
+      rewrite: null,
+      graphMode: "entity-ppr",
     });
-    expect(closed.results[0].path).toBe("wiki/concepts/alpha.md");
-    expect(closed.results.some((r) => r.path === "wiki/concepts/beta.md")).toBe(false);
+    const shape = (r: typeof closed) =>
+      r.results.map((h) => ({ path: h.path, score: h.score, hop: h.hop }));
 
-    // Explicit entity-ppr embeds the query, takes top-K entity/triple nodes as
-    // extra PPR seeds and ranks the two-hop Beta page into top-K.
+    // Entity-ppr with vector seeds enabled embeds the query, takes top-K
+    // entity/triple nodes as extra PPR seeds and ranks the two-hop Beta page
+    // into top-K.
     const res = await mgr.search("w", "SharedWidget routing", 10, {
       hop: 2,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
       embedding,
+      rewrite: null,
       graphMode: "entity-ppr",
       entityPprVectorSeedWeight: 1,
     });
     expect(res.results[0].path).toBe("wiki/concepts/beta.md");
     expect(res.results.some((r) => r.path === "wiki/concepts/alpha.md")).toBe(true);
+
+    // hop>0 without graphMode defaults to entity-ppr (same result as explicit).
+    const defaultRes = await mgr.search("w", "SharedWidget routing", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding,
+      rewrite: null,
+      entityPprVectorSeedWeight: 1,
+    });
+    expect(shape(defaultRes)).toEqual(shape(res));
+
+    // Without the sidecar, weight 1 falls back to the weight-0 result.
+    rmSync(entityVectorsPath(root));
+    const noSidecar = await mgr.search("w", "SharedWidget routing", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding,
+      rewrite: null,
+      graphMode: "entity-ppr",
+      entityPprVectorSeedWeight: 1,
+    });
+    expect(shape(noSidecar)).toEqual(shape(closed));
   });
 
   it("uses baseline BM25 page seeds for entity-ppr expansion when embedding is enabled", async () => {
@@ -1151,8 +1239,7 @@ describe("search feature integration", () => {
       embedding: null,
       graphMode: "ppr",
     });
-    // Default graph mode stays on the existing PPR path.
-    expect(defaultRes.results.map((r) => r.path)).toEqual(pprRes.results.map((r) => r.path));
+    // Explicit legacy ppr remains available.
     expect(pprRes.results.map((r) => r.path)).toContain("wiki/index.md");
 
     // Default structural filter is off (2b85a9b parity): structural pages stay.
@@ -1163,6 +1250,9 @@ describe("search feature integration", () => {
       embedding: null,
       graphMode: "entity-ppr",
     });
+    // Default graph mode for hop>0 is entity-ppr.
+    expect(defaultRes.results.map((r) => r.path)).toEqual(entityDefaultRes.results.map((r) => r.path));
+    expect(defaultRes.results.map((r) => r.score)).toEqual(entityDefaultRes.results.map((r) => r.score));
     expect(entityDefaultRes.results.map((r) => r.path)).toContain("wiki/index.md");
 
     const entityRes = await mgr.search("w", "SharedWidget", 5, {
@@ -1240,6 +1330,174 @@ describe("search feature integration", () => {
     expect(decayedPaths[0]).not.toBe("wiki/concepts/gamma.md");
     expect(decayedPaths).toContain("wiki/concepts/alpha.md");
     expect(decayedPaths).toContain("wiki/concepts/beta.md");
+
+    // seedFloor sets a minimum hop=0 decay (effective decay = max(decay, floor)):
+    // floor=1 preserves the original seed score so the direct BM25 seed stays top.
+    const floored = await mgr.search("w", "Gamma HiddenBridge", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding: null,
+      graphMode: "entity-ppr",
+      entityPprSeedDecay: 0,
+      entityPprSeedFloor: 1,
+    });
+    expect(floored.results.map((r) => r.path)[0]).toBe("wiki/concepts/gamma.md");
+
+    // page/entity scale adjust the pre-fusion balance of page-PPR vs entity-PPR
+    // scores (defaults 1 keep parity).
+    const pageScaled = await mgr.search("w", "Gamma HiddenBridge", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding: null,
+      graphMode: "entity-ppr",
+      entityPprSeedDecay: 0,
+      entityPprSeedFloor: 0.1,
+      entityPprPageScale: 100,
+    });
+    expect(pageScaled.results.map((r) => r.path)[0]).toBe("wiki/concepts/gamma.md");
+    const entityScaled = await mgr.search("w", "Gamma HiddenBridge", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding: null,
+      graphMode: "entity-ppr",
+      entityPprSeedDecay: 0,
+      entityPprSeedFloor: 0.1,
+      entityPprPageScale: 0.1,
+      entityPprEntityScale: 100,
+    });
+    expect(entityScaled.results.map((r) => r.path)[0]).not.toBe("wiki/concepts/gamma.md");
+  });
+
+  it("defaults entity-ppr seed decay to 0.12, uses all BM25 seeds without seedLimit, and keeps other graph modes unchanged", async () => {
+    const root = mkdtempSync(join(tmpdir(), "wiki-decay-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "wiki-decay-data-"));
+    const concepts = join(root, "wiki", "concepts");
+    const sources = join(root, "raw", "sources");
+    mkdirSync(concepts, { recursive: true });
+    mkdirSync(sources, { recursive: true });
+    writeFileSync(join(sources, "corpus.md"), "# Corpus\n\nSeed material.\n");
+    writeFileSync(
+      join(concepts, "seed-a.md"),
+      buildPage(
+        { type: "concept", title: "Seed Alpha", sources: ["corpus.md"] },
+        "decaytoken decaytoken decaytoken alpha.",
+      ),
+    );
+    writeFileSync(
+      join(concepts, "seed-b.md"),
+      buildPage(
+        { type: "concept", title: "Seed Beta", sources: ["corpus.md"] },
+        "decaytoken decaytoken beta.",
+      ),
+    );
+    writeFileSync(
+      join(concepts, "seed-c.md"),
+      buildPage(
+        { type: "concept", title: "Seed Gamma", sources: ["corpus.md"] },
+        "decaytoken gamma.",
+      ),
+    );
+    writeFileSync(
+      join(concepts, "hidden.md"),
+      buildPage(
+        { type: "concept", title: "Hidden Target", sources: ["corpus.md"] },
+        "Reached through HiddenBridge.",
+      ),
+    );
+    const mgr = createWikiSourceManager(dataDir);
+    mgr.register({ name: "w", path: root });
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    await mgr.reindex("w");
+    withWriteDb(root, (db) =>
+      writeEntityEdges(db, [
+        {
+          source_id: "concepts/seed-c",
+          target_id: "entity:hiddenbridge",
+          label: "HiddenBridge",
+          kind: "mention",
+          source_file: "corpus.md",
+          source_chunk: "corpus.md#0",
+          weight: 1,
+        },
+        {
+          source_id: "concepts/hidden",
+          target_id: "entity:hiddenbridge",
+          label: "HiddenBridge",
+          kind: "mention",
+          source_file: "corpus.md",
+          source_chunk: "corpus.md#0",
+          weight: 1,
+        },
+      ]),
+    );
+
+    const baseOpts = {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0,
+      embedding: null,
+      graphMode: "entity-ppr" as const,
+    };
+    const defaults = await mgr.search("w", "decaytoken", 10, baseOpts);
+    const defaultPaths = defaults.results.map((r) => r.path);
+    // seedLimit omitted: all three BM25 seeds feed entity-ppr, so the third
+    // seed's bridge reaches hidden.md.
+    expect(defaultPaths).toContain("wiki/concepts/hidden.md");
+
+    const limited = await mgr.search("w", "decaytoken", 10, { ...baseOpts, seedLimit: 2 });
+    expect(limited.results.map((r) => r.path)).not.toContain("wiki/concepts/hidden.md");
+
+    const explicit012 = await mgr.search("w", "decaytoken", 10, {
+      ...baseOpts,
+      entityPprSeedDecay: 0.12,
+    });
+    const shape = (res: typeof defaults) =>
+      res.results.map((r) => ({ path: r.path, score: r.score, hop: r.hop }));
+    expect(shape(defaults)).toEqual(shape(explicit012));
+
+    const defaultMode = await mgr.search("w", "decaytoken", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0,
+      embedding: null,
+    });
+    expect(shape(defaultMode)).toEqual(shape(defaults));
+
+    const noDecay = await mgr.search("w", "decaytoken", 10, {
+      ...baseOpts,
+      entityPprSeedDecay: 1,
+    });
+    const seedScore = (res: typeof defaults) =>
+      res.results.find((r) => r.path === "wiki/concepts/seed-a.md")?.score ?? 0;
+    expect(seedScore(defaults)).toBeLessThan(seedScore(noDecay));
+
+    // Non-entity modes ignore entityPprSeedDecay entirely (35e parity).
+    for (const graphMode of ["ppr", "ppr-pure", "bfs"] as const) {
+      const opts = {
+        hop: 2,
+        decay: 0.8,
+        minScore: 0.01,
+        seedLimit: 1,
+        embedding: null,
+        graphMode,
+      };
+      const plain = await mgr.search("w", "decaytoken", 10, opts);
+      const withDecay = await mgr.search("w", "decaytoken", 10, {
+        ...opts,
+        entityPprSeedDecay: 0.12,
+      });
+      expect(shape(withDecay)).toEqual(shape(plain));
+    }
   });
 
   it("uses reranked seeds for entity-ppr expansion and rank order when hop > 0", async () => {
@@ -1303,6 +1561,127 @@ describe("search feature integration", () => {
     });
     expect(fetchImpl).toHaveBeenCalled();
     expect(reranked.results[0].path).toBe("wiki/concepts/alpha.md");
+  });
+
+  it("reranks the entity-ppr fused candidate pool when entityPprRerank is enabled and falls back on failure", async () => {
+    const { root, dataDir, mgr } = setup();
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    await mgr.reindex("w");
+    withWriteDb(root, (db) =>
+      writeEntityEdges(db, [
+        {
+          source_id: "concepts/alpha",
+          target_id: "entity:hiddenbridge",
+          label: "HiddenBridge",
+          kind: "mention",
+          source_file: "spec.md",
+          source_chunk: "spec.md#0",
+          weight: 1,
+        },
+        {
+          source_id: "concepts/beta",
+          target_id: "entity:hiddenbridge",
+          label: "HiddenBridge",
+          kind: "mention",
+          source_file: "spec.md",
+          source_chunk: "spec.md#0",
+          weight: 1,
+        },
+      ]),
+    );
+    const baseOpts = {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding: null,
+      graphMode: "entity-ppr" as const,
+    };
+    const query = "Gamma HiddenBridge";
+    const withoutRerank = await mgr.search("w", query, 10, baseOpts);
+    const basePaths = withoutRerank.results.map((r) => r.path);
+    expect(basePaths.length).toBeGreaterThan(1);
+    expect(basePaths).toContain("wiki/concepts/alpha.md");
+    expect(basePaths).toContain("wiki/concepts/beta.md");
+
+    const prompts: string[] = [];
+    const chat = vi.fn(async (params: { prompt?: string }) => {
+      const prompt = String(params.prompt ?? "");
+      prompts.push(prompt);
+      const ids = [...prompt.matchAll(/^<<<CANDIDATE id=(\d+)>>>/gm)].map((m) => Number(m[1]));
+      return JSON.stringify([...ids].reverse());
+    });
+    const listwise = (model: string, topN = 20) => ({
+      mode: "listwise" as const,
+      baseUrl: "https://chat.example/v1",
+      model,
+      apiKey: "k",
+      topN,
+      fusionMode: "full" as const,
+      client: { chat },
+    });
+
+    // Knob off: single seed skips the top-level rerank; entity fusion order kept.
+    const off = await mgr.search("w", query, 10, {
+      ...baseOpts,
+      rerank: listwise("entity-ppr-off", 1),
+    });
+    expect(chat).toHaveBeenCalledTimes(0);
+    expect(off.results.map((r) => r.path)).toEqual(basePaths);
+
+    // Knob on: reranks the fused entity-ppr candidate pool (reversed).
+    chat.mockClear();
+    prompts.length = 0;
+    const on = await mgr.search("w", query, 10, {
+      ...baseOpts,
+      rerank: listwise("entity-ppr-on", 1),
+      entityPprRerank: true,
+    });
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(prompts[0]).toContain("<<<CANDIDATE id=0>>>");
+    expect(prompts[0]).toContain("<<<CANDIDATE id=1>>>");
+    expect(on.results[0].path).not.toBe(basePaths[0]);
+
+    // Candidate pool cap: pool of one skips entity rerank.
+    chat.mockClear();
+    prompts.length = 0;
+    const capped = await mgr.search("w", query, 10, {
+      ...baseOpts,
+      rerank: listwise("entity-ppr-capped", 1),
+      entityPprRerank: true,
+      entityPprRerankCandidates: 1,
+    });
+    expect(chat).toHaveBeenCalledTimes(0);
+    expect(capped.results.map((r) => r.path)).toEqual(basePaths);
+
+    // Entity rerank failure falls back to the original fusion order.
+    const failChat = vi.fn(async () => {
+      throw new Error("timeout");
+    });
+    const failed = await mgr.search("w", query, 10, {
+      ...baseOpts,
+      rerank: {
+        mode: "listwise" as const,
+        baseUrl: "https://chat.example/v1",
+        model: "entity-ppr-fail",
+        apiKey: "k",
+        topN: 1,
+        fusionMode: "full" as const,
+        client: { chat: failChat },
+      },
+      entityPprRerank: true,
+    });
+    expect(failChat).toHaveBeenCalledTimes(1);
+    expect(failed.results.map((r) => r.path)).toEqual(
+      withoutRerank.results.map((r) => r.path),
+    );
+    expect(failed.results.map((r) => r.score)).toEqual(
+      withoutRerank.results.map((r) => r.score),
+    );
   });
 
   it("deterministic keyword expansion fuses BM25 under the gate and leaves hybrid ranking unchanged", async () => {
@@ -1433,12 +1812,155 @@ describe("search feature integration", () => {
       });
       const hybridDefault = await mgr.search("w", "缓存如何设计", 5, { embedding: embeddingCfg });
       expect(hybridBase.results.length).toBeGreaterThan(0);
-      expect(hybridDefault.results.map((r) => r.path)).toEqual(
+      // Hybrid keyword fusion is on by default (weight 0.5): it adds
+      // keyword-expanded BM25 lists as extra weighted RRF rankings.
+      expect(hybridDefault.results.map((r) => r.path)).not.toEqual(
         hybridBase.results.map((r) => r.path),
       );
-      expect(hybridDefault.results.map((r) => r.score)).toEqual(
+      expect(hybridDefault.results.map((r) => r.path)).toContain("wiki/concepts/hidden.md");
+      const hybridOff = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: embeddingCfg,
+        hybridKeywordsFusion: false,
+      });
+      expect(hybridOff.results.map((r) => r.path)).toEqual(
+        hybridBase.results.map((r) => r.path),
+      );
+      expect(hybridOff.results.map((r) => r.score)).toEqual(
         hybridBase.results.map((r) => r.score),
       );
+
+      // Explicit opt-in reproduces the default behavior.
+      const hybridOn = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: embeddingCfg,
+        rewrite: { mode: "keywords", keywordsSource: "deterministic" },
+        hybridKeywordsFusion: true,
+      });
+      expect(hybridOn.results.map((r) => r.path)).toEqual(
+        hybridDefault.results.map((r) => r.path),
+      );
+      expect(hybridOn.results.map((r) => r.score)).toEqual(
+        hybridDefault.results.map((r) => r.score),
+      );
+      expect(hybridOn.results.map((r) => r.path)).not.toEqual(
+        hybridBase.results.map((r) => r.path),
+      );
+      expect(hybridOn.results.map((r) => r.path)).toContain("wiki/concepts/hidden.md");
+      const hybridWeightZero = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: embeddingCfg,
+        rewrite: { mode: "keywords", keywordsSource: "deterministic" },
+        hybridKeywordsFusion: true,
+        hybridKeywordsWeight: 0,
+      });
+      expect(hybridWeightZero.results.map((r) => r.path)).toEqual(
+        hybridBase.results.map((r) => r.path),
+      );
+      const hybridLlmOn = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: embeddingCfg,
+        llm: {
+          ...llm,
+          rewriteEnabled: true,
+          rewriteKeywordsSource: "deterministic",
+          hybridKeywordsFusion: true,
+        },
+      });
+      expect(hybridLlmOn.results.map((r) => r.path)).toEqual(
+        hybridOn.results.map((r) => r.path),
+      );
+      // The hybrid env flag alone (without LLM rewriteEnabled) still enables
+      // deterministic keyword expansion for the hybrid list.
+      const hybridStandalone = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: embeddingCfg,
+        hybridKeywordsFusion: true,
+      });
+      expect(hybridStandalone.results.map((r) => r.path)).toEqual(
+        hybridOn.results.map((r) => r.path),
+      );
+      // ...while the pure BM25 path stays byte-identical to baseline.
+      const bm25HybridFlag = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: null,
+        hybridKeywordsFusion: true,
+      });
+      expect(bm25HybridFlag.results.map((r) => r.path)).toEqual(
+        baseline.results.map((r) => r.path),
+      );
+      expect(bm25HybridFlag.results.map((r) => r.score)).toEqual(
+        baseline.results.map((r) => r.score),
+      );
+
+      // LLM_HYBRID_KEYWORDS_CANDIDATES: without rerank the output is unchanged.
+      const candidatesNoRerank = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: embeddingCfg,
+        rewrite: { mode: "keywords", keywordsSource: "deterministic" },
+        hybridKeywordsFusion: false,
+        hybridKeywordsCandidates: true,
+      });
+      expect(candidatesNoRerank.results.map((r) => r.path)).toEqual(
+        hybridBase.results.map((r) => r.path),
+      );
+      expect(candidatesNoRerank.results.map((r) => r.score)).toEqual(
+        hybridBase.results.map((r) => r.score),
+      );
+      // Even with default hybrid keyword fusion on, the candidate knob alone
+      // does not change ordering while rerank is off.
+      const candidatesNoRerankDefault = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: embeddingCfg,
+        hybridKeywordsCandidates: true,
+      });
+      expect(candidatesNoRerankDefault.results.map((r) => r.path)).toEqual(
+        hybridDefault.results.map((r) => r.path),
+      );
+      expect(candidatesNoRerankDefault.results.map((r) => r.score)).toEqual(
+        hybridDefault.results.map((r) => r.score),
+      );
+
+      const rerankChat = vi.fn(async (params: { prompt?: string }) => {
+        const prompt = String(params.prompt ?? "");
+        const ids = [...prompt.matchAll(/^<<<CANDIDATE id=(\d+)>>>/gm)].map((m) => Number(m[1]));
+        const hiddenId = [...prompt.matchAll(/^\[(\d+)\] 隐藏目标/gm)].map((m) => Number(m[1]))[0];
+        const order =
+          hiddenId !== undefined ? [hiddenId, ...ids.filter((id) => id !== hiddenId)] : ids;
+        return JSON.stringify(order);
+      });
+      const listwiseRerank = (model: string) => ({
+        mode: "listwise" as const,
+        baseUrl: "https://chat.example/v1",
+        model,
+        apiKey: "k",
+        topN: 2,
+        fusionMode: "full" as const,
+        hybridSafe: false,
+        client: { chat: rerankChat },
+      });
+
+      // Without the knob the keyword-expanded hidden page is not a rerank candidate.
+      rerankChat.mockClear();
+      const rerankOnly = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: embeddingCfg,
+        rewrite: { mode: "keywords", keywordsSource: "deterministic" },
+        rerank: listwiseRerank("hybrid-cand-off"),
+        hybridKeywordsFusion: false,
+      });
+      const rerankOnlyPrompts = rerankChat.mock.calls
+        .map((c) => String((c[0] as { prompt?: string }).prompt ?? ""))
+        .join("\n");
+      expect(rerankOnlyPrompts).not.toContain("隐藏目标");
+      expect(rerankOnly.results[0].path).not.toBe("wiki/concepts/hidden.md");
+
+      // With the knob, the keyword-expanded hidden page joins the candidate pool
+      // (no RRF weight fusion) and wins the rerank.
+      rerankChat.mockClear();
+      const rerankWithCandidates = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: embeddingCfg,
+        rewrite: { mode: "keywords", keywordsSource: "deterministic" },
+        rerank: listwiseRerank("hybrid-cand-on"),
+        hybridKeywordsFusion: false,
+        hybridKeywordsCandidates: true,
+      });
+      const rerankWithPrompts = rerankChat.mock.calls
+        .map((c) => String((c[0] as { prompt?: string }).prompt ?? ""))
+        .join("\n");
+      expect(rerankWithPrompts).toContain("隐藏目标");
+      expect(rerankWithCandidates.results[0].path).toBe("wiki/concepts/hidden.md");
     } finally {
       server.close();
     }

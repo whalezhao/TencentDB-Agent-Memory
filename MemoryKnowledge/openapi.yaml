@@ -415,15 +415,18 @@ paths:
         carry `evidence` (original source file + 1-based line range + quote).
         With `hop > 0`, Personalized PageRank (damping 0.85) expands the
         typed/wiki graph after fusion; `decay`/`minScore` keep their previous
-        meaning. Default graph expansion is unchanged (`ppr`); entity-level PPR
-        (over `entity_edge` rows including synthetic `entity:` nodes) is used
-        only when `graphMode: "entity-ppr"` is explicitly requested, with BFS
-        as safety floor/fallback. `graphMode` may also force `ppr`,
-        `ppr-pure` or `bfs`. Optional cross-encoder rerank
-        (`LLM_RERANK_ENABLED`) and LLM query rewrite (`LLM_REWRITE_ENABLED`)
-        are default-off and silently fall back to the existing ordering/query
-        on timeout, failure or missing config. When embedding is not
-        configured, retrieval is pure BM25.
+        meaning. Default graph expansion for `hop > 0` is entity-level PPR
+        (over `entity_edge` rows including synthetic `entity:` nodes), with BFS
+        as safety floor/fallback. `graphMode` may force `entity-ppr`, `ppr`,
+        `ppr-pure` or `bfs` (explicit `ppr`/`bfs` preserve legacy behavior;
+        `hop=0` skips graph expansion). Rerank (`LLM_RERANK_ENABLED`, default
+        true; `LLM_RERANK_MODE` default listwise, `LLM_RERANK_FUSION` default
+        full; endpoint still selectable), query rewrite / keyword expansion
+        (`LLM_REWRITE_ENABLED`, default true, deterministic keywords), and
+        hybrid keyword fusion (`LLM_HYBRID_KEYWORDS_FUSION`, default true,
+        weight 0.5) are enabled by default and silently fall back to the
+        baseline ordering/query on timeout, failure or missing config. When
+        embedding is not configured, retrieval is pure BM25.
       operationId: searchWiki
       requestBody:
         required: true
@@ -1166,7 +1169,7 @@ components:
         graphMode:
           type: string
           enum: [entity-ppr, ppr, ppr-pure, bfs]
-          description: Graph expansion mode when hop > 0. Default remains ppr; entity-ppr is opt-in only when explicitly requested.
+          description: Graph expansion mode when hop > 0. Defaults to entity-ppr; explicit ppr/ppr-pure/bfs preserve legacy page-graph/BFS behavior. hop=0 skips graph expansion.
 
     WikiSearchEvidence:
       type: object
