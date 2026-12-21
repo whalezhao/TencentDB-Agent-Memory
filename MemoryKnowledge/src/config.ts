@@ -85,6 +85,8 @@ export interface LlmConfig {
   rewriteEnabled?: boolean;
   /** keyword (legacy, default) | hyde | multiquery. */
   rewriteMode?: "keywords" | "hyde" | "multiquery";
+  /** Keywords mode source: deterministic (default, no LLM call) or llm (legacy). */
+  rewriteKeywordsSource?: "llm" | "deterministic";
   rewriteTimeoutMs?: number;
   rewriteMaxKeywords?: number;
   /** HyDE/multiquery output token budget (env LLM_REWRITE_MAX_OUTPUT_TOKENS, default 4096). */
@@ -366,6 +368,10 @@ export function loadConfig(): ServiceConfig {
           : env("LLM_REWRITE_MODE", "keywords") === "multiquery"
             ? "multiquery"
             : "keywords",
+      rewriteKeywordsSource:
+        env("LLM_REWRITE_KEYWORDS_SOURCE", "deterministic").toLowerCase() === "llm"
+          ? "llm"
+          : "deterministic",
       rewriteTimeoutMs: envInt("LLM_REWRITE_TIMEOUT_MS", 1500),
       rewriteMaxKeywords: envInt("LLM_REWRITE_MAX_KEYWORDS", 5),
       rewriteMaxOutputTokens: envOptionalInt("LLM_REWRITE_MAX_OUTPUT_TOKENS"),

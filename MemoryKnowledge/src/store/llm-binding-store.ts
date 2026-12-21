@@ -498,6 +498,7 @@ export function resolveLlmConfig(
     LlmConfig,
     | "rewriteEnabled"
     | "rewriteMode"
+    | "rewriteKeywordsSource"
     | "rewriteTimeoutMs"
     | "rewriteMaxKeywords"
     | "rewriteMaxOutputTokens"
@@ -518,6 +519,7 @@ export function resolveLlmConfig(
   > => ({
     rewriteEnabled: fallback.rewriteEnabled,
     rewriteMode: fallback.rewriteMode,
+    rewriteKeywordsSource: fallback.rewriteKeywordsSource,
     rewriteTimeoutMs: fallback.rewriteTimeoutMs,
     rewriteMaxKeywords: fallback.rewriteMaxKeywords,
     rewriteMaxOutputTokens: fallback.rewriteMaxOutputTokens,

@@ -62,10 +62,13 @@ describe("search feature integration", () => {
       rmSync(dataDir, { recursive: true, force: true });
     };
     await mgr.reindex("w");
-    const baseline = await mgr.search("w", "Alpha SharedWidget", 10, { embedding: null });
+    const baseline = await mgr.search("w", "Alpha SharedWidget", 10, { embedding: null, rewrite: null });
     expect(baseline.results.length).toBeGreaterThan(1);
 
-    const rewrite = { client: { chat: vi.fn(async () => { throw new Error("timeout"); }) } };
+    const rewrite = {
+      client: { chat: vi.fn(async () => { throw new Error("timeout"); }) },
+      keywordsSource: "llm" as const,
+    };
     const rerank = {
       baseUrl: "https://rerank.example/v1",
       model: "m",
@@ -324,14 +327,14 @@ describe("search feature integration", () => {
     };
     await mgr.reindex("w");
 
-    const baseline = await mgr.search("w", "needle", 5, { embedding: null });
+    const baseline = await mgr.search("w", "needle", 5, { embedding: null, rewrite: null });
     expect(baseline.results.map((r) => r.path)).not.toContain("wiki/concepts/target.md");
     expect(baseline.results.length).toBe(5);
 
     const chat = vi.fn(async () => '["uniqueexpansionterm"]');
     const safe = await mgr.search("w", "needle", 5, {
       embedding: null,
-      rewrite: { client: { chat } },
+      rewrite: { client: { chat }, keywordsSource: "llm" },
       debugTimings: true,
     });
     expect(chat).toHaveBeenCalledTimes(1);
@@ -346,7 +349,7 @@ describe("search feature integration", () => {
     // Disabling top1 protection lets the keyword-promoted target take rank 0.
     const noProtect = await mgr.search("w", "needle", 5, {
       embedding: null,
-      rewrite: { client: { chat } },
+      rewrite: { client: { chat }, keywordsSource: "llm" },
       rewriteProtectTop1: false,
     });
     expect(noProtect.results[0].path).toBe("wiki/concepts/target.md");
@@ -354,7 +357,7 @@ describe("search feature integration", () => {
     // A heavy original weight keeps the baseline order/top5 even without protection.
     const heavyBase = await mgr.search("w", "needle", 5, {
       embedding: null,
-      rewrite: { client: { chat } },
+      rewrite: { client: { chat }, keywordsSource: "llm" },
       rewriteProtectTop1: false,
       rewriteBaseWeight: 1000,
     });
@@ -363,7 +366,7 @@ describe("search feature integration", () => {
     // Zero keyword weight removes keyword influence, leaving baseline order.
     const zeroKeyword = await mgr.search("w", "needle", 5, {
       embedding: null,
-      rewrite: { client: { chat } },
+      rewrite: { client: { chat }, keywordsSource: "llm" },
       rewriteKeywordWeight: 0,
     });
     expect(zeroKeyword.results.map((r) => r.path)).toEqual(baseline.results.map((r) => r.path));
@@ -371,7 +374,7 @@ describe("search feature integration", () => {
     // Gate disabled via threshold and tail replace explicitly enabled: tail replacement only.
     const tailOnly = await mgr.search("w", "needle", 5, {
       embedding: null,
-      rewrite: { client: { chat } },
+      rewrite: { client: { chat }, keywordsSource: "llm" },
       rewriteKeywordGateScore: 0,
       rewriteKeywordTailReplace: true,
     });
@@ -385,7 +388,7 @@ describe("search feature integration", () => {
     // when tail replacement is also off.
     const noTail = await mgr.search("w", "needle", 5, {
       embedding: null,
-      rewrite: { client: { chat } },
+      rewrite: { client: { chat }, keywordsSource: "llm" },
       rewriteKeywordFusion: false,
       rewriteKeywordTailReplace: false,
     });
@@ -398,7 +401,7 @@ describe("search feature integration", () => {
     const skipChat = vi.fn(async () => '["hit"]');
     const skipped = await mgr.search("w", "needle hit", 5, {
       embedding: null,
-      rewrite: { client: { chat: skipChat } },
+      rewrite: { client: { chat: skipChat }, keywordsSource: "llm" },
       rewriteKeywordGateScore: 0,
     });
     expect(skipChat).toHaveBeenCalledTimes(1);
@@ -408,7 +411,7 @@ describe("search feature integration", () => {
 
     const weighted = await mgr.search("w", "needle", 5, {
       embedding: null,
-      rewrite: { client: { chat } },
+      rewrite: { client: { chat }, keywordsSource: "llm" },
       rewriteWeightedFusion: true,
     });
     const weightedPaths = weighted.results.map((r) => r.path);
@@ -424,16 +427,16 @@ describe("search feature integration", () => {
       rmSync(dataDir, { recursive: true, force: true });
     };
     await mgr.reindex("w");
-    const baseline = await mgr.search("w", "Alpha SharedWidget", 10, { embedding: null });
+    const baseline = await mgr.search("w", "Alpha SharedWidget", 10, { embedding: null, rewrite: null });
     const empty = await mgr.search("w", "Alpha SharedWidget", 10, {
       embedding: null,
-      rewrite: { client: { chat: vi.fn(async () => '["   ", ""]') } },
+      rewrite: { client: { chat: vi.fn(async () => '["   ", ""]') }, keywordsSource: "llm" },
     });
     expect(empty.results.map((r) => r.path)).toEqual(baseline.results.map((r) => r.path));
     expect(empty.results.map((r) => r.score)).toEqual(baseline.results.map((r) => r.score));
     const noHits = await mgr.search("w", "Alpha SharedWidget", 10, {
       embedding: null,
-      rewrite: { client: { chat: vi.fn(async () => '["zzzznotfoundterm"]') } },
+      rewrite: { client: { chat: vi.fn(async () => '["zzzznotfoundterm"]') }, keywordsSource: "llm" },
     });
     expect(noHits.results.map((r) => r.path)).toEqual(baseline.results.map((r) => r.path));
     expect(noHits.results.map((r) => r.score)).toEqual(baseline.results.map((r) => r.score));
@@ -1152,6 +1155,97 @@ describe("search feature integration", () => {
     expect(decayedPaths[0]).not.toBe("wiki/concepts/gamma.md");
     expect(decayedPaths).toContain("wiki/concepts/alpha.md");
     expect(decayedPaths).toContain("wiki/concepts/beta.md");
+  });
+
+  it("deterministic keyword expansion fuses BM25 under the gate and leaves hybrid ranking unchanged", async () => {
+    const root = mkdtempSync(join(tmpdir(), "wiki-detkw-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "wiki-detkw-data-"));
+    const concepts = join(root, "wiki", "concepts");
+    const sources = join(root, "raw", "sources");
+    mkdirSync(concepts, { recursive: true });
+    mkdirSync(sources, { recursive: true });
+    writeFileSync(join(sources, "corpus.md"), "# Corpus\n\n缓存与隐藏扩展词材料。\n");
+    for (let i = 1; i <= 5; i++) {
+      writeFileSync(
+        join(concepts, `hit${i}.md`),
+        buildPage(
+          { type: "concept", title: `缓存命中 ${i}`, sources: ["corpus.md"] },
+          `缓存 缓存 缓存 命中页面 ${i}。`,
+        ),
+      );
+    }
+    writeFileSync(
+      join(concepts, "hidden.md"),
+      buildPage(
+        { type: "concept", title: "隐藏目标", sources: ["corpus.md"] },
+        "何设是隐藏扩展词，不含缓存。",
+      ),
+    );
+    const mgr = createWikiSourceManager(dataDir);
+    mgr.register({ name: "w", path: root });
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    await mgr.reindex("w");
+
+    const baseline = await mgr.search("w", "缓存如何设计", 5, { embedding: null, rewrite: null });
+    expect(baseline.results.map((r) => r.path)).not.toContain("wiki/concepts/hidden.md");
+    expect(baseline.results[0].score).toBeGreaterThan(0);
+
+    // Default source is deterministic: the "何设" 2-gram (crossing the jieba
+    // boundary in the original query) recalls the hidden target page.
+    const expanded = await mgr.search("w", "缓存如何设计", 5, { embedding: null });
+    expect(expanded.results[0].path).toBe(baseline.results[0].path);
+    expect(expanded.results.map((r) => r.path)).toContain("wiki/concepts/hidden.md");
+
+    // Gate above the baseline top1 score skips keyword fusion.
+    const gated = await mgr.search("w", "缓存如何设计", 5, {
+      embedding: null,
+      rewriteKeywordGateScore: baseline.results[0].score * 0.5,
+    });
+    expect(gated.results.map((r) => r.path)).not.toContain("wiki/concepts/hidden.md");
+
+    // Hybrid branch fuses the pre-expansion BM25 list, so deterministic
+    // keywords must not change the hybrid ranking or scores.
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { input?: string | string[] };
+        const input = Array.isArray(parsed.input) ? parsed.input : [parsed.input ?? ""];
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({
+          data: input.map((_, index) => ({ index, embedding: [1, 0] })),
+        }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    const embeddingCfg: EmbeddingConfig = {
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      model: "mock-embed",
+      dimensions: 2,
+    };
+    try {
+      await mgr.reindex("w", embeddingCfg);
+      const hybridBase = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: embeddingCfg,
+        rewrite: null,
+      });
+      const hybridDefault = await mgr.search("w", "缓存如何设计", 5, { embedding: embeddingCfg });
+      expect(hybridBase.results.length).toBeGreaterThan(0);
+      expect(hybridDefault.results.map((r) => r.path)).toEqual(
+        hybridBase.results.map((r) => r.path),
+      );
+      expect(hybridDefault.results.map((r) => r.score)).toEqual(
+        hybridBase.results.map((r) => r.score),
+      );
+    } finally {
+      server.close();
+    }
   });
 });
 

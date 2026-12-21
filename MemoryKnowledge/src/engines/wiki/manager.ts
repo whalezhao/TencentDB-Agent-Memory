@@ -56,9 +56,11 @@ import {
   DEFAULT_REWRITE_BASE_WEIGHT,
   DEFAULT_REWRITE_KEYWORD_GATE_SCORE,
   DEFAULT_REWRITE_KEYWORD_WEIGHT,
+  deterministicKeywords,
   expandQuery,
   rewriteFromLlmConfig,
   rewriteQuery,
+  type KeywordsSource,
   type QueryRewriteConfig,
 } from "./query-rewrite.js";
 import {
@@ -198,6 +200,8 @@ export interface SearchOptions {
   rewriteWeightedFusion?: boolean;
   /** Safe keyword gate (default true): first keyword top1 outside baseline top5 replaces rank 5. */
   rewriteKeywordTailReplace?: boolean;
+  /** Keyword expansion source: deterministic (default) or llm. */
+  keywordsSource?: "llm" | "deterministic";
   /** Query-level keyword fusion gate (default true): weighted RRF when baseline BM25 top1 score is low. */
   rewriteKeywordFusion?: boolean;
   /** Baseline BM25 top1 score threshold below which keyword fusion activates (default 11). */
@@ -1706,10 +1710,16 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const tokens = tokenize(query);
     let bm25Ranked = rerankBm25ByTitle(db, bm25, tokens);
 
-    // ── Optional LLM query rewrite / expansion ──
+    // ── Optional query rewrite / deterministic keyword expansion ──
+    const rewriteDisabled = options.rewrite === null;
     const rewriteCfg =
       options.rewrite !== undefined ? options.rewrite : rewriteFromLlmConfig(options.llm);
     const rewriteMode = rewriteCfg?.mode ?? "keywords";
+    const explicitKeywordsSource =
+      options.keywordsSource ??
+      rewriteCfg?.keywordsSource ??
+      options.llm?.rewriteKeywordsSource;
+    const keywordsSource: KeywordsSource = explicitKeywordsSource ?? "deterministic";
     const weightedRewriteFusion =
       options.rewriteWeightedFusion ?? rewriteCfg?.weightedFusion ?? false;
     const keywordTailReplace =
@@ -1741,14 +1751,21 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const expansionBm25Lists: Array<{ ids: string[]; weight: number }> = [];
     /** HyDE passage / multiquery variants embedded for extra vector recall. */
     const expansionEmbedTexts: Array<{ text: string; weight: number; tokens: string[] }> = [];
-    if (rewriteCfg) {
+    if (
+      !rewriteDisabled &&
+      (rewriteCfg || (rewriteMode === "keywords" && keywordsSource === "deterministic"))
+    ) {
       const rewriteStarted = performance.now();
       if (rewriteMode === "keywords") {
         let keywords: string[] = [];
-        try {
-          keywords = await rewriteQuery(query, rewriteCfg);
-        } catch {
-          keywords = [];
+        if (keywordsSource === "deterministic") {
+          keywords = deterministicKeywords(query);
+        } else if (rewriteCfg) {
+          try {
+            keywords = await rewriteQuery(query, rewriteCfg);
+          } catch {
+            keywords = [];
+          }
         }
         rewriteMs = performance.now() - rewriteStarted;
         if (keywords.length > 0) {
@@ -1780,11 +1797,13 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
             // threshold) fuses original w=2 with each keyword list w=1 via
             // RRF, then protects the baseline top1 at index 0.
             const keywordLists: Array<{ ids: string[]; weight: number }> = [];
+            const keywordListLimit =
+              keywordsSource === "deterministic" ? 10 : seedPoolSize;
             for (const cleaned of cleanedKeywords) {
               try {
                 const kwHits = rerankBm25ByTitle(
                   db,
-                  ftsSearch(db, cleaned, seedPoolSize),
+                  ftsSearch(db, cleaned, keywordListLimit),
                   tokenize(cleaned),
                 );
                 if (kwHits.length > 0) {
@@ -1827,9 +1846,8 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
                 ];
               }
               bm25Ranked = fusedHits;
-              bm25 = bm25Ranked;
             }
-          } else if (cleanedKeywords.length > 0) {
+          } else if (cleanedKeywords.length > 0 && keywordsSource === "llm") {
             // Safe fallback: keyword gate replaces only rank 5 when the first
             // keyword whose FTS top1 is outside the baseline top5 provides a
             // new candidate; remaining keyword hits still append after the
@@ -1882,7 +1900,6 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
                 const scale = maxExtra > 0 ? tail / maxExtra : 1;
                 const extraHits = extra.map(([id, score]) => ({ id, score: score * scale }));
                 bm25Ranked = [...bm25Ranked, ...extraHits];
-                bm25 = bm25Ranked;
               }
             }
           }

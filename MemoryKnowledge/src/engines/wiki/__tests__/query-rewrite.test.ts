@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { expandQuery, rewriteFromLlmConfig, rewriteQuery } from "../query-rewrite.js";
+import { deterministicKeywords, expandQuery, rewriteFromLlmConfig, rewriteQuery } from "../query-rewrite.js";
 import type { ChatParams } from "../ingest-v2/llm.js";
 
 const llm = {
@@ -254,5 +254,26 @@ describe("query rewrite", () => {
       rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k", rewriteWeightedFusion: true })
         ?.weightedFusion,
     ).toBe(true);
+    expect(
+      rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k", rewriteKeywordsSource: "llm" })
+        ?.keywordsSource,
+    ).toBe("llm");
+    expect(
+      rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k" })?.keywordsSource,
+    ).toBe("deterministic");
+  });
+
+  it("generates deterministic English tokens and CJK 2-4grams with stopword filtering", () => {
+    const tokens = deterministicKeywords("LRU 缓存如何设计");
+    expect(tokens.slice(0, 7)).toEqual(["lru", "缓存", "存如", "何设", "设计", "缓存如", "存如何"]);
+    expect(tokens).toContain("如何设计");
+    expect(tokens).not.toContain("缓存如何设计extra");
+    // Both endpoints are stopwords → every gram of this CJK run is skipped.
+    expect(deterministicKeywords("的了在 A_B-2 a_b-2")).toEqual(["a_b-2"]);
+    const many = deterministicKeywords(
+      "a1 b2 c3 d4 e5 f6 g7 h8 i9 j10 k11 l12 m13 n14",
+    );
+    expect(many).toHaveLength(12);
+    expect(new Set(many).size).toBe(many.length);
   });
 });

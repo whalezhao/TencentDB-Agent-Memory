@@ -11,6 +11,48 @@ import type { LlmConfig } from "../../config.js";
 import { createLlmClient, type LlmClient, type RawLlmConfig } from "./ingest-v2/llm.js";
 
 export type RewriteMode = "keywords" | "hyde" | "multiquery";
+export type KeywordsSource = "llm" | "deterministic";
+
+export const DETERMINISTIC_KEYWORDS_MAX = 12;
+export const DETERMINISTIC_STOP_WORDS = new Set(
+  "的了是在和与及或为用并等把被对在中上里到就都而还这那其之于以所如何哪些什么怎么为什么需要是否",
+);
+
+/**
+ * Deterministic keyword tokens for the BM25 keyword-expansion path:
+ * lowercase English/number/underscore tokens first, then CJK 2-4 gram
+ * sliding windows. Grams whose first and last chars are both stopwords are
+ * skipped; insertion order, deduped, capped at 12.
+ */
+export function deterministicKeywords(
+  query: string,
+  maxKeywords = DETERMINISTIC_KEYWORDS_MAX,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (token: string): void => {
+    if (out.length >= maxKeywords || seen.has(token)) return;
+    seen.add(token);
+    out.push(token);
+  };
+  const q = query.toLowerCase();
+  for (const match of q.matchAll(/[a-z0-9_-]{2,}/g)) add(match[0]);
+  for (const run of query.match(/[\u4e00-\u9fff]+/g) ?? []) {
+    for (let n = 2; n <= 4; n++) {
+      for (let i = 0; i + n <= run.length; i++) {
+        const gram = run.slice(i, i + n);
+        if (
+          DETERMINISTIC_STOP_WORDS.has(gram[0]!) &&
+          DETERMINISTIC_STOP_WORDS.has(gram[gram.length - 1]!)
+        ) {
+          continue;
+        }
+        add(gram);
+      }
+    }
+  }
+  return out;
+}
 
 export interface QueryRewriteConfig {
   llm?: LlmConfig;
@@ -22,6 +64,8 @@ export interface QueryRewriteConfig {
   maxOutputTokens?: number;
   /** keywords (default legacy) | hyde | multiquery. */
   mode?: RewriteMode;
+  /** Keyword expansion source: deterministic (default) or llm. */
+  keywordsSource?: KeywordsSource;
   /** Experimental weighted RRF over keyword expansion lists (default false: append-only safe behavior). */
   weightedFusion?: boolean;
   /** Safe keyword gate (default true): first keyword FTS top1 outside baseline top5 replaces rank 5. */
@@ -104,6 +148,7 @@ export function rewriteFromLlmConfig(llm: LlmConfig | null | undefined): QueryRe
       ? { maxOutputTokens: llm.rewriteMaxOutputTokens }
       : {}),
     mode,
+    keywordsSource: llm.rewriteKeywordsSource === "llm" ? "llm" : "deterministic",
     weightedFusion: llm.rewriteWeightedFusion === true,
     keywordTailReplace: llm.rewriteKeywordTailReplace === true,
     keywordFusion: llm.rewriteKeywordFusion !== false,
@@ -199,6 +244,7 @@ export async function rewriteQuery(
 ): Promise<string[]> {
   const q = query.trim();
   if (!cfg || !q) return [];
+  if (cfg.keywordsSource === "deterministic") return deterministicKeywords(q);
   const maxKeywords = Math.max(1, cfg.maxKeywords ?? DEFAULT_MAX_KEYWORDS);
   const timeoutMs = Math.max(100, cfg.timeoutMs ?? defaultTimeoutForMode(normalizeMode(cfg.mode)));
   const cacheKey = createHash("sha256")
