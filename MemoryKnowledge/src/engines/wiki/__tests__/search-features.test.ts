@@ -1242,6 +1242,69 @@ describe("search feature integration", () => {
     expect(decayedPaths).toContain("wiki/concepts/beta.md");
   });
 
+  it("uses reranked seeds for entity-ppr expansion and rank order when hop > 0", async () => {
+    const { root, dataDir, mgr } = setup();
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    await mgr.reindex("w");
+    withWriteDb(root, (db) =>
+      writeEntityEdges(db, [
+        {
+          source_id: "concepts/alpha",
+          target_id: "entity:bridge",
+          label: "Bridge",
+          kind: "mention",
+          source_file: "spec.md",
+          source_chunk: "spec.md#0",
+          weight: 1,
+        },
+        {
+          source_id: "concepts/beta",
+          target_id: "entity:bridge",
+          label: "Bridge",
+          kind: "mention",
+          source_file: "spec.md",
+          source_chunk: "spec.md#0",
+          weight: 1,
+        },
+      ]),
+    );
+    const baseOpts = {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 2,
+      embedding: null,
+      graphMode: "entity-ppr" as const,
+    };
+    const withoutRerank = await mgr.search("w", "SharedWidget rendering", 5, baseOpts);
+    expect(withoutRerank.results[0].path).toBe("wiki/concepts/beta.md");
+
+    const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)) as { documents: string[] };
+      const results = body.documents
+        .map((_, index) => ({ index, relevance_score: index }))
+        .reverse();
+      return new Response(JSON.stringify({ results }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const reranked = await mgr.search("w", "SharedWidget rendering", 5, {
+      ...baseOpts,
+      rerank: {
+        baseUrl: "https://rerank.example/v1",
+        model: "m-entity",
+        fetchImpl: fetchImpl as never,
+      },
+    });
+    expect(fetchImpl).toHaveBeenCalled();
+    expect(reranked.results[0].path).toBe("wiki/concepts/alpha.md");
+  });
+
   it("deterministic keyword expansion fuses BM25 under the gate and leaves hybrid ranking unchanged", async () => {
     const root = mkdtempSync(join(tmpdir(), "wiki-detkw-"));
     const dataDir = mkdtempSync(join(tmpdir(), "wiki-detkw-data-"));
@@ -1279,15 +1342,63 @@ describe("search feature integration", () => {
     expect(baseline.results.map((r) => r.path)).not.toContain("wiki/concepts/hidden.md");
     expect(baseline.results[0].score).toBeGreaterThan(0);
 
-    // Default source is deterministic: the "何设" 2-gram (crossing the jieba
-    // boundary in the original query) recalls the hidden target page.
-    const expanded = await mgr.search("w", "缓存如何设计", 5, { embedding: null });
+    // Default search has no rewrite opt-in: deterministic expansion must not
+    // change the baseline BM25 ranking (54a3068 parity).
+    const defaultRes = await mgr.search("w", "缓存如何设计", 5, { embedding: null });
+    expect(defaultRes.results.map((r) => r.path)).toEqual(
+      baseline.results.map((r) => r.path),
+    );
+    expect(defaultRes.results.map((r) => r.score)).toEqual(
+      baseline.results.map((r) => r.score),
+    );
+
+    // disabled LLM rewrite config must not activate deterministic expansion.
+    const disabledLlm = await mgr.search("w", "缓存如何设计", 5, {
+      embedding: null,
+      llm: { ...llm, rewriteEnabled: false, rewriteKeywordsSource: "deterministic" },
+    });
+    expect(disabledLlm.results.map((r) => r.path)).toEqual(
+      baseline.results.map((r) => r.path),
+    );
+
+    // Explicit opt-in: the "何设" 2-gram (crossing the jieba boundary in the
+    // original query) recalls the hidden target page.
+    const expanded = await mgr.search("w", "缓存如何设计", 5, {
+      embedding: null,
+      rewrite: { mode: "keywords", keywordsSource: "deterministic" },
+    });
     expect(expanded.results[0].path).toBe(baseline.results[0].path);
     expect(expanded.results.map((r) => r.path)).toContain("wiki/concepts/hidden.md");
+
+    // Keyword fusion can be disabled via options or llm config.
+    const noFusion = await mgr.search("w", "缓存如何设计", 5, {
+      embedding: null,
+      rewrite: { mode: "keywords", keywordsSource: "deterministic" },
+      rewriteKeywordFusion: false,
+    });
+    expect(noFusion.results.map((r) => r.path)).not.toContain("wiki/concepts/hidden.md");
+    const llmNoFusion = await mgr.search("w", "缓存如何设计", 5, {
+      embedding: null,
+      llm: {
+        ...llm,
+        rewriteEnabled: true,
+        rewriteKeywordsSource: "deterministic",
+        rewriteKeywordFusion: false,
+      },
+    });
+    expect(llmNoFusion.results.map((r) => r.path)).not.toContain("wiki/concepts/hidden.md");
+
+    // cfg.maxKeywords limits deterministic expansion.
+    const limited = await mgr.search("w", "缓存如何设计", 5, {
+      embedding: null,
+      rewrite: { mode: "keywords", keywordsSource: "deterministic", maxKeywords: 2 },
+    });
+    expect(limited.results.map((r) => r.path)).not.toContain("wiki/concepts/hidden.md");
 
     // Gate above the baseline top1 score skips keyword fusion.
     const gated = await mgr.search("w", "缓存如何设计", 5, {
       embedding: null,
+      rewrite: { mode: "keywords", keywordsSource: "deterministic" },
       rewriteKeywordGateScore: baseline.results[0].score * 0.5,
     });
     expect(gated.results.map((r) => r.path)).not.toContain("wiki/concepts/hidden.md");

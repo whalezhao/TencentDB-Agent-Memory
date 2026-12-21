@@ -488,6 +488,8 @@ export interface EntityPprRankOptions {
   depth1BoostIds?: Set<string>;
   /** Max additive depth-1 boost in score units; defaults to 10% of the strongest base score. */
   depth1BoostScale?: number;
+  /** Original BM25 seed order used as the tie-breaker for equal score/hop hits. */
+  seedOrder?: string[];
 }
 
 export function fuseEntityPprRanked(
@@ -506,9 +508,11 @@ export function fuseEntityPprRanked(
     return pagePprHits.slice(0, max);
   }
   const merged = new Map<string, GraphSearchHit>();
+  const insertionOrder = new Map<string, number>();
   const absorb = (hit: GraphSearchHit): void => {
     const prev = merged.get(hit.id);
     if (!prev) {
+      insertionOrder.set(hit.id, insertionOrder.size);
       merged.set(hit.id, hit);
       return;
     }
@@ -560,8 +564,22 @@ export function fuseEntityPprRanked(
       });
     }
   }
+  const seedRank = new Map<string, number>();
+  for (const [index, id] of (opts.seedOrder ?? []).entries()) {
+    if (!seedRank.has(id)) seedRank.set(id, index);
+  }
   return hits
-    .sort((a, b) => b.score - a.score || a.hop - b.hop || a.id.localeCompare(b.id))
+    .sort((a, b) => {
+      const primary = b.score - a.score || a.hop - b.hop;
+      if (primary !== 0) return primary;
+      const ra = seedRank.get(a.id);
+      const rb = seedRank.get(b.id);
+      if (ra !== undefined && rb !== undefined && ra !== rb) return ra - rb;
+      return (
+        (insertionOrder.get(a.id) ?? 0) - (insertionOrder.get(b.id) ?? 0) ||
+        a.id.localeCompare(b.id)
+      );
+    })
     .slice(0, max);
 }
 

@@ -394,4 +394,19 @@ describe("entity graph", () => {
     expect(out.map((h) => h.id)).toContain("c");
     expect(out[0].id).toBe("c");
   });
+
+  it("uses seed index as tie-breaker when all decayed candidates tie at score 0", () => {
+    const pagePpr = [
+      { id: "concepts/zeta", score: 0, hop: 0 },
+      { id: "concepts/alpha", score: 0, hop: 0 },
+    ];
+    const entityPpr = [
+      { id: "concepts/zeta", score: 0, hop: 0 },
+      { id: "concepts/alpha", score: 0, hop: 0 },
+    ];
+    const out = fuseEntityPprRanked(pagePpr, entityPpr, 5, {
+      seedOrder: ["concepts/zeta", "concepts/alpha"],
+    });
+    expect(out.map((h) => h.id)).toEqual(["concepts/zeta", "concepts/alpha"]);
+  });
 });

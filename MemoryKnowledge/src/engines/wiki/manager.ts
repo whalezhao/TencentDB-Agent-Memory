@@ -1716,16 +1716,55 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const rewriteDisabled = options.rewrite === null;
     const rewriteCfg =
       options.rewrite !== undefined ? options.rewrite : rewriteFromLlmConfig(options.llm);
+    // Deterministic keyword expansion still requires an explicit opt-in
+    // (rewriteEnabled/rewrite config or a caller-supplied keyword option);
+    // default search keeps the pre-rewrite BM25 results byte-identical.
+    const explicitRewriteOptIn =
+      (options.rewrite !== undefined && options.rewrite !== null) ||
+      options.keywordsSource !== undefined;
     const rewriteMode = rewriteCfg?.mode ?? "keywords";
     const explicitKeywordsSource =
       options.keywordsSource ??
       rewriteCfg?.keywordsSource ??
       options.llm?.rewriteKeywordsSource;
     const keywordsSource: KeywordsSource = explicitKeywordsSource ?? "deterministic";
+    const rewriteMaxKeywords =
+      options.rewrite?.maxKeywords ??
+      rewriteCfg?.maxKeywords ??
+      options.llm?.rewriteMaxKeywords;
     const weightedRewriteFusion =
-      options.rewriteWeightedFusion ?? rewriteCfg?.weightedFusion ?? false;
+      options.rewriteWeightedFusion ??
+      rewriteCfg?.weightedFusion ??
+      options.llm?.rewriteWeightedFusion === true;
     const keywordTailReplace =
-      options.rewriteKeywordTailReplace ?? rewriteCfg?.keywordTailReplace ?? false;
+      options.rewriteKeywordTailReplace ??
+      rewriteCfg?.keywordTailReplace ??
+      options.llm?.rewriteKeywordTailReplace === true;
+    const keywordFusionEnabled =
+      options.rewriteKeywordFusion ??
+      rewriteCfg?.keywordFusion ??
+      options.llm?.rewriteKeywordFusion ??
+      true;
+    const keywordGateScore =
+      options.rewriteKeywordGateScore ??
+      rewriteCfg?.keywordGateScore ??
+      options.llm?.rewriteKeywordGateScore ??
+      DEFAULT_REWRITE_KEYWORD_GATE_SCORE;
+    const rewriteBaseWeight =
+      options.rewriteBaseWeight ??
+      rewriteCfg?.baseWeight ??
+      options.llm?.rewriteBaseWeight ??
+      DEFAULT_REWRITE_BASE_WEIGHT;
+    const rewriteKeywordWeight =
+      options.rewriteKeywordWeight ??
+      rewriteCfg?.keywordWeight ??
+      options.llm?.rewriteKeywordWeight ??
+      DEFAULT_REWRITE_KEYWORD_WEIGHT;
+    const rewriteProtectTop1 =
+      options.rewriteProtectTop1 ??
+      rewriteCfg?.protectTop1 ??
+      options.llm?.rewriteProtectTop1 ??
+      true;
     const rerankCfg =
       options.rerank !== undefined ? options.rerank : rerankFromLlmConfig(options.llm);
     const entityPprSeedWeight =
@@ -1757,13 +1796,16 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const expansionEmbedTexts: Array<{ text: string; weight: number; tokens: string[] }> = [];
     if (
       !rewriteDisabled &&
-      (rewriteCfg || (rewriteMode === "keywords" && keywordsSource === "deterministic"))
+      (rewriteCfg ||
+        (explicitRewriteOptIn &&
+          rewriteMode === "keywords" &&
+          keywordsSource === "deterministic"))
     ) {
       const rewriteStarted = performance.now();
       if (rewriteMode === "keywords") {
         let keywords: string[] = [];
         if (keywordsSource === "deterministic") {
-          keywords = deterministicKeywords(query);
+          keywords = deterministicKeywords(query, rewriteMaxKeywords);
         } else if (rewriteCfg) {
           try {
             keywords = await rewriteQuery(query, rewriteCfg);
@@ -1774,22 +1816,6 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         rewriteMs = performance.now() - rewriteStarted;
         if (keywords.length > 0) {
           const cleanedKeywords = keywords.map((kw) => kw.trim()).filter(Boolean);
-          const keywordFusionEnabled =
-            options.rewriteKeywordFusion ?? rewriteCfg?.keywordFusion ?? true;
-          const keywordGateScore =
-            options.rewriteKeywordGateScore ??
-            rewriteCfg?.keywordGateScore ??
-            DEFAULT_REWRITE_KEYWORD_GATE_SCORE;
-          const rewriteBaseWeight =
-            options.rewriteBaseWeight ??
-            rewriteCfg?.baseWeight ??
-            DEFAULT_REWRITE_BASE_WEIGHT;
-          const rewriteKeywordWeight =
-            options.rewriteKeywordWeight ??
-            rewriteCfg?.keywordWeight ??
-            DEFAULT_REWRITE_KEYWORD_WEIGHT;
-          const rewriteProtectTop1 =
-            options.rewriteProtectTop1 ?? rewriteCfg?.protectTop1 ?? true;
           const baselineTop1 = bm25Ranked[0];
           const baselineTop1Score = baselineTop1?.score ?? 0;
           const useKeywordFusion =
@@ -2311,7 +2337,10 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         if (options.graphMode === "bfs") {
           hits = bfsHits;
         } else if (useEntityPpr) {
-          const graphSeeds = entityPprBm25Seeds ? entityPprBaselineSeeds : seeds;
+          // When rerank succeeded, entity-ppr must expand/rank from the
+          // reranked seeds rather than the pre-rerank baseline BM25 list.
+          const graphSeeds =
+            entityPprBm25Seeds && !rerankSucceeded ? entityPprBaselineSeeds : seeds;
           const entityBfsHits =
             graphSeeds === seeds
               ? bfsHits
@@ -2429,12 +2458,10 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
             entityPprSeedDecay === 1 ? pagePprHits : pagePprHits.map(decaySeedHit);
           const entityHitsForFusion =
             entityPprSeedDecay === 1 ? entityHits : entityHits.map(decaySeedHit);
-          hits = fuseEntityPprRanked(
-            pagePprForFusion,
-            entityHitsForFusion,
-            finalLimit,
-            depth1BoostIds ? { depth1BoostIds } : undefined,
-          );
+          hits = fuseEntityPprRanked(pagePprForFusion, entityHitsForFusion, finalLimit, {
+            seedOrder: graphSeeds.map((s) => s.id),
+            ...(depth1BoostIds ? { depth1BoostIds } : {}),
+          });
           entityPprRankOrder = [
             ...entityHitsForFusion.map((h) => h.id),
             ...hits.map((h) => h.id),
