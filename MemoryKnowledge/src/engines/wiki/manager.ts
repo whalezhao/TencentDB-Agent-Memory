@@ -184,6 +184,8 @@ export interface SearchOptions {
   graphMode?: "ppr" | "ppr-pure" | "bfs" | "entity-ppr";
   /** Experimental weighted RRF fusion for keyword/expansion lists (default false: safe append-only). */
   rewriteWeightedFusion?: boolean;
+  /** Safe keyword gate (default true): first keyword top1 outside baseline top5 replaces rank 5. */
+  rewriteKeywordTailReplace?: boolean;
   /** Resolved LLM profile (answer/rewrite chat + rerank binding overrides). */
   llm?: LlmConfig | null;
   /** Optional test/eval injection overrides (take precedence over llm). */
@@ -1660,6 +1662,8 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const rewriteMode = rewriteCfg?.mode ?? "keywords";
     const weightedRewriteFusion =
       options.rewriteWeightedFusion ?? rewriteCfg?.weightedFusion ?? false;
+    const keywordTailReplace =
+      options.rewriteKeywordTailReplace ?? rewriteCfg?.keywordTailReplace ?? true;
     const rerankCfg =
       options.rerank !== undefined ? options.rerank : rerankFromLlmConfig(options.llm);
     /** Multiquery variant BM25 rankings, fused with a lower weight than original. */
@@ -1698,12 +1702,31 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
               }
             }
           } else {
-            // Safe default: expansions only append unseen hits after the
-            // original ranking, preserving original order/scores.
+            // Safe default: keyword gate replaces only rank 5 when the first
+            // keyword whose FTS top1 is outside the baseline top5 provides a
+            // new candidate; remaining keyword hits still append after the
+            // original ranking and never affect the top5.
+            const cleanedKeywords = keywords.map((kw) => kw.trim()).filter(Boolean);
+            if (keywordTailReplace && bm25Ranked.length >= 5 && cleanedKeywords.length > 0) {
+              const baselineTop5 = new Set(bm25Ranked.slice(0, 5).map((h) => h.id));
+              for (const cleaned of cleanedKeywords) {
+                try {
+                  const topHits = ftsSearch(db, cleaned, 10);
+                  const top1 = topHits[0];
+                  if (!top1 || baselineTop5.has(top1.id)) continue;
+                  bm25Ranked = [
+                    ...bm25Ranked.slice(0, 4),
+                    { id: top1.id, score: top1.score },
+                    ...bm25Ranked.slice(4),
+                  ];
+                  break;
+                } catch {
+                  /* a single failed expansion must not break search */
+                }
+              }
+            }
             const expandedLists: string[][] = [];
-            for (const kw of keywords) {
-              const cleaned = kw.trim();
-              if (!cleaned) continue;
+            for (const cleaned of cleanedKeywords) {
               try {
                 const kwHits = rerankBm25ByTitle(
                   db,

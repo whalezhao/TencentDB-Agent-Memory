@@ -24,6 +24,8 @@ export interface QueryRewriteConfig {
   mode?: RewriteMode;
   /** Experimental weighted RRF over keyword expansion lists (default false: append-only safe behavior). */
   weightedFusion?: boolean;
+  /** Safe keyword gate (default true): first keyword FTS top1 outside baseline top5 replaces rank 5. */
+  keywordTailReplace?: boolean;
 }
 
 export interface QueryExpansion {
@@ -78,6 +80,7 @@ export function rewriteFromLlmConfig(llm: LlmConfig | null | undefined): QueryRe
       : {}),
     mode,
     weightedFusion: llm.rewriteWeightedFusion === true,
+    keywordTailReplace: llm.rewriteKeywordTailReplace !== false,
   };
 }
 

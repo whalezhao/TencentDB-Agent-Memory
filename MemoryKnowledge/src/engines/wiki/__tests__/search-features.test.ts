@@ -201,7 +201,7 @@ describe("search feature integration", () => {
     expect(res.timings?.rerankMs).toBeGreaterThanOrEqual(0);
   });
 
-  it("appends keyword expansion hits without demoting original topK; weighted fusion is opt-in", async () => {
+  it("keyword tail gate replaces only rank 5; weighted fusion is opt-in", async () => {
     const root = mkdtempSync(join(tmpdir(), "wiki-keywords-"));
     const dataDir = mkdtempSync(join(tmpdir(), "wiki-keywords-data-"));
     const concepts = join(root, "wiki", "concepts");
@@ -245,9 +245,34 @@ describe("search feature integration", () => {
       debugTimings: true,
     });
     expect(chat).toHaveBeenCalledTimes(1);
-    expect(safe.results.map((r) => r.path)).toEqual(baseline.results.map((r) => r.path));
-    expect(safe.results.map((r) => r.score)).toEqual(baseline.results.map((r) => r.score));
+    const safePaths = safe.results.map((r) => r.path);
+    expect(safePaths.slice(0, 4)).toEqual(
+      baseline.results.slice(0, 4).map((r) => r.path),
+    );
+    expect(safePaths[4]).toBe("wiki/concepts/target.md");
+    expect(safePaths.length).toBe(5);
     expect(safe.timings?.rewriteMs).toBeGreaterThanOrEqual(0);
+
+    // Gate disabled: tail replacement and append leave top5 unchanged.
+    const noTail = await mgr.search("w", "needle", 5, {
+      embedding: null,
+      rewrite: { client: { chat } },
+      rewriteKeywordTailReplace: false,
+    });
+    expect(noTail.results.map((r) => r.path)).toEqual(baseline.results.map((r) => r.path));
+    expect(noTail.results.map((r) => r.score)).toEqual(baseline.results.map((r) => r.score));
+
+    // Keyword top1 already in baseline top5 is skipped; top5 stays unchanged.
+    const skipBaseline = await mgr.search("w", "needle hit", 5, { embedding: null });
+    const skipChat = vi.fn(async () => '["hit"]');
+    const skipped = await mgr.search("w", "needle hit", 5, {
+      embedding: null,
+      rewrite: { client: { chat: skipChat } },
+    });
+    expect(skipChat).toHaveBeenCalledTimes(1);
+    expect(skipped.results.map((r) => r.path)).toEqual(
+      skipBaseline.results.map((r) => r.path),
+    );
 
     const weighted = await mgr.search("w", "needle", 5, {
       embedding: null,

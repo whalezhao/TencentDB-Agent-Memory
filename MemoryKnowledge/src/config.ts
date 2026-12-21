@@ -89,6 +89,8 @@ export interface LlmConfig {
   rewriteMaxOutputTokens?: number;
   /** Experimental weighted RRF over keyword expansion lists (env LLM_REWRITE_WEIGHTED_FUSION, default false). */
   rewriteWeightedFusion?: boolean;
+  /** Safe keyword gate: first keyword top1 outside baseline top5 replaces rank 5 (env LLM_REWRITE_KEYWORD_TAIL, default true). */
+  rewriteKeywordTailReplace?: boolean;
   /** Optional answer endpoint budget / evidence cap. */
   answerEnabled?: boolean;
   answerTimeoutMs?: number;
@@ -339,6 +341,7 @@ export function loadConfig(): ServiceConfig {
       rewriteMaxKeywords: envInt("LLM_REWRITE_MAX_KEYWORDS", 5),
       rewriteMaxOutputTokens: envOptionalInt("LLM_REWRITE_MAX_OUTPUT_TOKENS"),
       rewriteWeightedFusion: envBool("LLM_REWRITE_WEIGHTED_FUSION", false),
+      rewriteKeywordTailReplace: envBool("LLM_REWRITE_KEYWORD_TAIL", true),
       answerEnabled: envBool("LLM_ANSWER_ENABLED", true),
       answerTimeoutMs: envInt("LLM_ANSWER_TIMEOUT_MS", 30000),
       answerMaxEvidence: envInt("LLM_ANSWER_MAX_EVIDENCE", 8),
