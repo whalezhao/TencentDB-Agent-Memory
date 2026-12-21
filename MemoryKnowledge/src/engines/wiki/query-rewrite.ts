@@ -22,6 +22,8 @@ export interface QueryRewriteConfig {
   maxOutputTokens?: number;
   /** keywords (default legacy) | hyde | multiquery. */
   mode?: RewriteMode;
+  /** Experimental weighted RRF over keyword expansion lists (default false: append-only safe behavior). */
+  weightedFusion?: boolean;
 }
 
 export interface QueryExpansion {
@@ -75,6 +77,7 @@ export function rewriteFromLlmConfig(llm: LlmConfig | null | undefined): QueryRe
       ? { maxOutputTokens: llm.rewriteMaxOutputTokens }
       : {}),
     mode,
+    weightedFusion: llm.rewriteWeightedFusion === true,
   };
 }
 

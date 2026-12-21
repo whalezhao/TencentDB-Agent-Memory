@@ -407,12 +407,14 @@ export function resolveLlmConfig(
     | "rewriteTimeoutMs"
     | "rewriteMaxKeywords"
     | "rewriteMaxOutputTokens"
+    | "rewriteWeightedFusion"
   > => ({
     rewriteEnabled: fallback.rewriteEnabled,
     rewriteMode: fallback.rewriteMode,
     rewriteTimeoutMs: fallback.rewriteTimeoutMs,
     rewriteMaxKeywords: fallback.rewriteMaxKeywords,
     rewriteMaxOutputTokens: fallback.rewriteMaxOutputTokens,
+    rewriteWeightedFusion: fallback.rewriteWeightedFusion,
   });
 
   // Global default when no per-instance binding is usable.

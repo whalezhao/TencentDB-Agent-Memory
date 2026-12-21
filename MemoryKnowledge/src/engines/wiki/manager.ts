@@ -37,7 +37,7 @@ import {
   ensureEntityNode,
   isEntityNodeId,
   entityPprSearch,
-  fuseEntityPprRanked,
+  fuseEntityPprWithPagePpr,
   fuseEntityVectorSeeds,
   matchEntityNodesByQuery,
   type EntityVectorSeedHit,
@@ -182,8 +182,8 @@ export interface SearchOptions {
    * fuses query-matched entity/triple vector seeds + ranked top-K merging.
    */
   graphMode?: "ppr" | "ppr-pure" | "bfs" | "entity-ppr";
-  /** entity-ppr relevance boost as a multiple of max candidate PPR score (defaults to decay). */
-  entityPprRelevanceBoost?: number;
+  /** Experimental weighted RRF fusion for keyword/expansion lists (default false: safe append-only). */
+  rewriteWeightedFusion?: boolean;
   /** Resolved LLM profile (answer/rewrite chat + rerank binding overrides). */
   llm?: LlmConfig | null;
   /** Optional test/eval injection overrides (take precedence over llm). */
@@ -1658,6 +1658,8 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const rewriteCfg =
       options.rewrite !== undefined ? options.rewrite : rewriteFromLlmConfig(options.llm);
     const rewriteMode = rewriteCfg?.mode ?? "keywords";
+    const weightedRewriteFusion =
+      options.rewriteWeightedFusion ?? rewriteCfg?.weightedFusion ?? false;
     const rerankCfg =
       options.rerank !== undefined ? options.rerank : rerankFromLlmConfig(options.llm);
     /** Multiquery variant BM25 rankings, fused with a lower weight than original. */
@@ -1675,25 +1677,63 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         }
         rewriteMs = performance.now() - rewriteStarted;
         if (keywords.length > 0) {
-          // Expanded keyword rankings join the same weighted RRF as the
-          // original query list (original weight 2, each keyword list weight 1,
-          // k=60); full re-rank lets a keyword rescue a lower-ranked original
-          // hit into top-K. Failed/empty/no-hit expansions leave bm25Ranked
-          // untouched (original order/scores fallback).
-          for (const kw of keywords) {
-            const cleaned = kw.trim();
-            if (!cleaned) continue;
-            try {
-              const kwHits = rerankBm25ByTitle(
-                db,
-                ftsSearch(db, cleaned, seedPoolSize),
-                tokenize(cleaned),
-              );
-              if (kwHits.length > 0) {
-                expansionBm25Lists.push({ ids: kwHits.map((h) => h.id), weight: 1 });
+          if (weightedRewriteFusion) {
+            // Opt-in experimental weighted RRF: expanded keyword rankings join
+            // the original with weight 2 vs 1, allowing rescues but risking
+            // generic-page promotion. Default OFF (see safe path below).
+            for (const kw of keywords) {
+              const cleaned = kw.trim();
+              if (!cleaned) continue;
+              try {
+                const kwHits = rerankBm25ByTitle(
+                  db,
+                  ftsSearch(db, cleaned, seedPoolSize),
+                  tokenize(cleaned),
+                );
+                if (kwHits.length > 0) {
+                  expansionBm25Lists.push({ ids: kwHits.map((h) => h.id), weight: 1 });
+                }
+              } catch {
+                /* a single failed expansion must not break search */
               }
-            } catch {
-              /* a single failed expansion must not break search */
+            }
+          } else {
+            // Safe default: expansions only append unseen hits after the
+            // original ranking, preserving original order/scores.
+            const expandedLists: string[][] = [];
+            for (const kw of keywords) {
+              const cleaned = kw.trim();
+              if (!cleaned) continue;
+              try {
+                const kwHits = rerankBm25ByTitle(
+                  db,
+                  ftsSearch(db, cleaned, seedPoolSize),
+                  tokenize(cleaned),
+                );
+                if (kwHits.length > 0) expandedLists.push(kwHits.map((h) => h.id));
+              } catch {
+                /* a single failed expansion must not break search */
+              }
+            }
+            if (expandedLists.length > 0) {
+              const originalIds = bm25Ranked.map((h) => h.id);
+              const originalSet = new Set(originalIds);
+              const expandedFused = rrfFuseWeighted(
+                expandedLists.map((ids) => ({ ids, weight: 1 })),
+              );
+              const extra = [...expandedFused.entries()]
+                .filter(([id]) => !originalSet.has(id))
+                .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+              if (extra.length > 0) {
+                const positiveScores = bm25Ranked.map((h) => h.score).filter((s) => s > 0);
+                const tail =
+                  positiveScores.length > 0 ? Math.min(...positiveScores) * 0.5 : 1;
+                const maxExtra = Math.max(0, ...extra.map(([, score]) => score));
+                const scale = maxExtra > 0 ? tail / maxExtra : 1;
+                const extraHits = extra.map(([id, score]) => ({ id, score: score * scale }));
+                bm25Ranked = [...bm25Ranked, ...extraHits];
+                bm25 = bm25Ranked;
+              }
             }
           }
         }
@@ -1709,7 +1749,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
           if (expansion?.hyde) {
             expansionEmbedTexts.push({
               text: expansion.hyde,
-              weight: 1,
+              weight: weightedRewriteFusion ? 1 : 0.5,
               tokens: tokenize(expansion.hyde),
             });
           }
@@ -1725,7 +1765,11 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
               if (variantHits.length > 0) {
                 expansionBm25Lists.push({ ids: variantHits.map((h) => h.id), weight: 1 });
               }
-              expansionEmbedTexts.push({ text: variant, weight: 1, tokens: variantTokens });
+              expansionEmbedTexts.push({
+                text: variant,
+                weight: weightedRewriteFusion ? 1 : 0.5,
+                tokens: variantTokens,
+              });
             } catch {
               /* a single failed variant must not break search */
             }
@@ -2114,28 +2158,10 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
             pageIds: visiblePageIds,
             noFallback: true,
           });
-          // Query-aware rerank over the page-PPR + entity-PPR candidates:
-          // relevant low-PPR two-hop targets rise, but bounded below the top
-          // page-PPR scores so a clearly high-PPR page is never overtaken.
-          const relevance = new Map<string, number>();
-          for (const hit of [...pagePprHits, ...entityHits]) {
-            if (relevance.has(hit.id)) continue;
-            const meta = metaById.get(hit.id);
-            if (!meta) continue;
-            relevance.set(hit.id, lexicalChunkScore(`${meta.title} ${meta.snippet}`, tokens));
-          }
-          const maxPpr = [...pagePprHits, ...entityHits].reduce(
-            (m, h) => Math.max(m, h.score),
-            0,
-          );
-          const boostMultiplier =
-            options.entityPprRelevanceBoost !== undefined
-              ? options.entityPprRelevanceBoost
-              : decay;
-          hits = fuseEntityPprRanked(pagePprHits, entityHits, finalLimit, {
-            relevance,
-            relevanceScale: maxPpr * Math.max(0, boostMultiplier),
-          });
+          // PPR floor: keep page-PPR order/candidates verbatim and append
+          // entity-PPR discoveries only into unused result slots. Lexical/vector
+          // entity seeds can add recall but never displace a page-PPR hit.
+          hits = fuseEntityPprWithPagePpr(pagePprHits, entityHits, finalLimit);
           if (hits.length === 0) hits = bfsHits;
         } else {
           hits = pagePprForQuery(options.graphMode === "ppr-pure");

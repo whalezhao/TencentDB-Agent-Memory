@@ -156,5 +156,12 @@ describe("query rewrite", () => {
       rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k", rewriteMode: "hyde", rewriteMaxOutputTokens: 8192 })
         ?.maxOutputTokens,
     ).toBe(8192);
+    expect(
+      rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k" })?.weightedFusion,
+    ).toBe(false);
+    expect(
+      rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k", rewriteWeightedFusion: true })
+        ?.weightedFusion,
+    ).toBe(true);
   });
 });

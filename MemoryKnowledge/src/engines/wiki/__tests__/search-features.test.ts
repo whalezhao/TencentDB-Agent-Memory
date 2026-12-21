@@ -201,7 +201,7 @@ describe("search feature integration", () => {
     expect(res.timings?.rerankMs).toBeGreaterThanOrEqual(0);
   });
 
-  it("keywords expansion rescues a lower-ranked original hit into top5 via weighted RRF", async () => {
+  it("appends keyword expansion hits without demoting original topK; weighted fusion is opt-in", async () => {
     const root = mkdtempSync(join(tmpdir(), "wiki-keywords-"));
     const dataDir = mkdtempSync(join(tmpdir(), "wiki-keywords-data-"));
     const concepts = join(root, "wiki", "concepts");
@@ -239,16 +239,24 @@ describe("search feature integration", () => {
     expect(baseline.results.length).toBe(5);
 
     const chat = vi.fn(async () => '["uniqueexpansionterm"]');
-    const res = await mgr.search("w", "needle", 5, {
+    const safe = await mgr.search("w", "needle", 5, {
       embedding: null,
       rewrite: { client: { chat } },
       debugTimings: true,
     });
     expect(chat).toHaveBeenCalledTimes(1);
-    const paths = res.results.map((r) => r.path);
-    expect(paths).toContain("wiki/concepts/target.md");
-    expect(paths.length).toBe(5);
-    expect(res.timings?.rewriteMs).toBeGreaterThanOrEqual(0);
+    expect(safe.results.map((r) => r.path)).toEqual(baseline.results.map((r) => r.path));
+    expect(safe.results.map((r) => r.score)).toEqual(baseline.results.map((r) => r.score));
+    expect(safe.timings?.rewriteMs).toBeGreaterThanOrEqual(0);
+
+    const weighted = await mgr.search("w", "needle", 5, {
+      embedding: null,
+      rewrite: { client: { chat } },
+      rewriteWeightedFusion: true,
+    });
+    const weightedPaths = weighted.results.map((r) => r.path);
+    expect(weightedPaths).toContain("wiki/concepts/target.md");
+    expect(weightedPaths.length).toBe(5);
   });
 
   it("empty or no-hit keyword expansions keep the original order and scores", async () => {

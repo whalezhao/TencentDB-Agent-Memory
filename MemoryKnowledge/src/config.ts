@@ -87,6 +87,8 @@ export interface LlmConfig {
   rewriteMaxKeywords?: number;
   /** HyDE/multiquery output token budget (env LLM_REWRITE_MAX_OUTPUT_TOKENS, default 4096). */
   rewriteMaxOutputTokens?: number;
+  /** Experimental weighted RRF over keyword expansion lists (env LLM_REWRITE_WEIGHTED_FUSION, default false). */
+  rewriteWeightedFusion?: boolean;
   /** Optional answer endpoint budget / evidence cap. */
   answerEnabled?: boolean;
   answerTimeoutMs?: number;
@@ -336,6 +338,7 @@ export function loadConfig(): ServiceConfig {
       rewriteTimeoutMs: envInt("LLM_REWRITE_TIMEOUT_MS", 1500),
       rewriteMaxKeywords: envInt("LLM_REWRITE_MAX_KEYWORDS", 5),
       rewriteMaxOutputTokens: envOptionalInt("LLM_REWRITE_MAX_OUTPUT_TOKENS"),
+      rewriteWeightedFusion: envBool("LLM_REWRITE_WEIGHTED_FUSION", false),
       answerEnabled: envBool("LLM_ANSWER_ENABLED", true),
       answerTimeoutMs: envInt("LLM_ANSWER_TIMEOUT_MS", 30000),
       answerMaxEvidence: envInt("LLM_ANSWER_MAX_EVIDENCE", 8),
