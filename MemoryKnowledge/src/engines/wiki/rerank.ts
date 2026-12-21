@@ -12,6 +12,7 @@ import type { LlmConfig } from "../../config.js";
 import { createLlmClient, type LlmClient, type RawLlmConfig } from "./ingest-v2/llm.js";
 
 export type RerankMode = "endpoint" | "listwise";
+export type RerankFusionMode = "rrf" | "full";
 
 export interface RerankFusionInput {
   /** Candidate indices (0..topN-1) ordered by listwise relevance. */
@@ -32,6 +33,83 @@ export type RerankFusion = (input: RerankFusionInput) => number[];
 
 export const rerankFusionFull: RerankFusion = ({ listwiseOrder }) => listwiseOrder;
 
+export const DEFAULT_RERANK_RRF_K = 60;
+export const DEFAULT_RERANK_BASE_WEIGHT = 1;
+export const DEFAULT_RERANK_LLM_WEIGHT = 1;
+
+export interface RerankRrfOptions {
+  baseWeight?: number;
+  llmWeight?: number;
+  k?: number;
+}
+
+/**
+ * Reciprocal-rank fusion of the original retrieval order and the listwise LLM
+ * order: score = baseWeight / (k + rank_base) + llmWeight / (k + rank_llm),
+ * with 1-based ranks over the full top-N candidate set. Ties keep the original
+ * (base) order. Default weights 1:1 and k=60.
+ */
+export function rerankFusionRrf(opts: RerankRrfOptions = {}): RerankFusion {
+  const baseWeight =
+    Number.isFinite(opts.baseWeight) && (opts.baseWeight as number) >= 0
+      ? (opts.baseWeight as number)
+      : DEFAULT_RERANK_BASE_WEIGHT;
+  const llmWeight =
+    Number.isFinite(opts.llmWeight) && (opts.llmWeight as number) >= 0
+      ? (opts.llmWeight as number)
+      : DEFAULT_RERANK_LLM_WEIGHT;
+  const k =
+    Number.isFinite(opts.k) && (opts.k as number) > 0
+      ? (opts.k as number)
+      : DEFAULT_RERANK_RRF_K;
+  return ({ listwiseOrder, originalOrder, topN }) => {
+    const candidates: number[] = [];
+    const seen = new Set<number>();
+    const count = originalOrder.length > 0 ? originalOrder.length : Math.max(0, topN);
+    for (const idx of originalOrder) {
+      if (Number.isInteger(idx) && idx >= 0 && !seen.has(idx)) {
+        seen.add(idx);
+        candidates.push(idx);
+      }
+    }
+    if (candidates.length === 0) {
+      for (let i = 0; i < count; i++) {
+        seen.add(i);
+        candidates.push(i);
+      }
+    }
+    // Ignore indices outside the candidate set; fill missing LLM ranks at the end.
+    for (const idx of listwiseOrder) {
+      if (Number.isInteger(idx) && idx >= 0 && !seen.has(idx) && candidates.length < count) {
+        seen.add(idx);
+        candidates.push(idx);
+      }
+    }
+    const baseRank = new Map<number, number>();
+    candidates.forEach((idx, pos) => baseRank.set(idx, pos + 1));
+    const llmRank = new Map<number, number>();
+    let llmPos = 0;
+    for (const idx of listwiseOrder) {
+      if (!baseRank.has(idx) || llmRank.has(idx)) continue;
+      llmPos += 1;
+      llmRank.set(idx, llmPos);
+    }
+    const missingLlmRank = candidates.length + 1;
+    return candidates
+      .map((idx) => {
+        const b = baseRank.get(idx)!;
+        const l = llmRank.get(idx) ?? missingLlmRank;
+        return {
+          idx,
+          baseRank: b,
+          score: baseWeight / (k + b) + llmWeight / (k + l),
+        };
+      })
+      .sort((a, b) => b.score - a.score || a.baseRank - b.baseRank || a.idx - b.idx)
+      .map((x) => x.idx);
+  };
+}
+
 export interface RerankConfig {
   baseUrl: string;
   apiKey?: string;
@@ -47,8 +125,16 @@ export interface RerankConfig {
   llm?: LlmConfig;
   /** Test-only chat client override for listwise mode. */
   client?: Pick<LlmClient, "chat">;
-  /** Optional fusion strategy for listwise ordering; defaults to full replacement. */
+  /** Optional custom fusion strategy for listwise ordering (overrides fusionMode). */
   fusion?: RerankFusion;
+  /** Listwise fusion mode: rrf (default, weighted RRF) | full (legacy listwise order). */
+  fusionMode?: RerankFusionMode;
+  /** RRF weight for original retrieval rank (default 1). */
+  baseWeight?: number;
+  /** RRF weight for LLM rank (default 1). */
+  llmWeight?: number;
+  /** RRF denominator constant (default 60). */
+  rrfK?: number;
   /** Test-only fetch override (endpoint mode). */
   fetchImpl?: typeof fetch;
 }
@@ -136,6 +222,10 @@ export function rerankFromLlmConfig(llm: LlmConfig | null | undefined): RerankCo
       timeoutMs: llm.rerankTimeoutMs ?? DEFAULT_LISTWISE_TIMEOUT_MS,
       topN: llm.rerankTopN,
       maxOutputTokens: llm.rerankMaxOutputTokens,
+      fusionMode: llm.rerankFusion === "full" ? "full" : "rrf",
+      baseWeight: llm.rerankBaseWeight ?? DEFAULT_RERANK_BASE_WEIGHT,
+      llmWeight: llm.rerankLlmWeight ?? DEFAULT_RERANK_LLM_WEIGHT,
+      rrfK: DEFAULT_RERANK_RRF_K,
     };
   }
   const baseUrl = llm.rerankBaseUrl?.trim();
@@ -380,10 +470,28 @@ export async function rerankHits<T extends RerankHit>(
     if (!listwiseOrder) return { hits, reranked: false };
     const originalOrder = top.map((_, index) => index);
     const originalScores = top.map((h) => h.score).sort((a, b) => b - a);
+    const fusionInput: RerankFusionInput = {
+      listwiseOrder,
+      originalOrder,
+      originalScores,
+      topN: top.length,
+    };
     let fusedOrder = listwiseOrder;
     if (cfg.fusion) {
       try {
-        fusedOrder = cfg.fusion({ listwiseOrder, originalOrder, originalScores, topN: top.length });
+        fusedOrder = cfg.fusion(fusionInput);
+      } catch {
+        return { hits, reranked: false };
+      }
+    } else if ((cfg.fusionMode ?? "rrf") === "full") {
+      fusedOrder = listwiseOrder;
+    } else {
+      try {
+        fusedOrder = rerankFusionRrf({
+          baseWeight: cfg.baseWeight,
+          llmWeight: cfg.llmWeight,
+          k: cfg.rrfK,
+        })(fusionInput);
       } catch {
         return { hits, reranked: false };
       }

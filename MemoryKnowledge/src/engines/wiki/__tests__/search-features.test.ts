@@ -187,6 +187,7 @@ describe("search feature integration", () => {
         baseUrl: "https://chat.example/v1",
         model: "listwise-model",
         topN: 10,
+        fusionMode: "full",
         client: { chat },
       },
       debugTimings: true,

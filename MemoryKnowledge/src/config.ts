@@ -73,6 +73,12 @@ export interface LlmConfig {
   rerankTopN?: number;
   /** Listwise rerank max output tokens (env LLM_RERANK_MAX_OUTPUT_TOKENS, default 4096). */
   rerankMaxOutputTokens?: number;
+  /** Listwise fusion mode: rrf (default, weighted RRF) | full (legacy listwise order). */
+  rerankFusion?: "rrf" | "full";
+  /** RRF weight for original retrieval rank (default 1). */
+  rerankBaseWeight?: number;
+  /** RRF weight for LLM rank (default 1). */
+  rerankLlmWeight?: number;
   /** Optional LLM query rewrite / keyword expansion (uses the chat LLM). */
   rewriteEnabled?: boolean;
   /** keyword (legacy, default) | hyde | multiquery. */
@@ -149,6 +155,13 @@ function envOptionalInt(key: string): number | undefined {
   if (val === undefined || val === "") return undefined;
   const n = parseInt(val, 10);
   return Number.isInteger(n) && n > 0 ? n : undefined;
+}
+
+function envNumber(key: string, fallback: number): number {
+  const val = process.env[key];
+  if (val === undefined || val.trim() === "") return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
 function clamp(n: number, min: number, max: number): number {
@@ -308,6 +321,9 @@ export function loadConfig(): ServiceConfig {
       rerankTimeoutMs: envOptionalInt("LLM_RERANK_TIMEOUT_MS"),
       rerankTopN: envInt("LLM_RERANK_TOP_N", 20),
       rerankMaxOutputTokens: envOptionalInt("LLM_RERANK_MAX_OUTPUT_TOKENS"),
+      rerankFusion: env("LLM_RERANK_FUSION", "rrf").toLowerCase() === "full" ? "full" : "rrf",
+      rerankBaseWeight: envNumber("LLM_RERANK_BASE_WEIGHT", 1),
+      rerankLlmWeight: envNumber("LLM_RERANK_LLM_WEIGHT", 1),
       rewriteEnabled: envBool("LLM_REWRITE_ENABLED", false),
       rewriteMode:
         env("LLM_REWRITE_MODE", "keywords") === "hyde"

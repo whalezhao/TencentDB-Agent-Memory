@@ -363,6 +363,10 @@ export function resolveLlmConfig(
     | "rerankModel"
     | "rerankTimeoutMs"
     | "rerankTopN"
+    | "rerankMaxOutputTokens"
+    | "rerankFusion"
+    | "rerankBaseWeight"
+    | "rerankLlmWeight"
   > => {
     if (b?.rerank_base_url) {
       return {
@@ -373,6 +377,10 @@ export function resolveLlmConfig(
         rerankModel: b.rerank_model ?? "",
         rerankTimeoutMs: fallback.rerankTimeoutMs,
         rerankTopN: fallback.rerankTopN,
+        rerankMaxOutputTokens: fallback.rerankMaxOutputTokens,
+        rerankFusion: fallback.rerankFusion,
+        rerankBaseWeight: fallback.rerankBaseWeight,
+        rerankLlmWeight: fallback.rerankLlmWeight,
       };
     }
     return {
@@ -383,6 +391,10 @@ export function resolveLlmConfig(
       rerankModel: fallback.rerankModel,
       rerankTimeoutMs: fallback.rerankTimeoutMs,
       rerankTopN: fallback.rerankTopN,
+      rerankMaxOutputTokens: fallback.rerankMaxOutputTokens,
+      rerankFusion: fallback.rerankFusion,
+      rerankBaseWeight: fallback.rerankBaseWeight,
+      rerankLlmWeight: fallback.rerankLlmWeight,
     };
   };
 

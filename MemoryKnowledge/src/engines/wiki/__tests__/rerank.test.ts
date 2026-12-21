@@ -145,7 +145,8 @@ describe("rerank", () => {
     const docs = (h: { id: string }) => `title-${h.id}\nsnippet-${h.id}`;
     const out = await rerankHits(cfg, "listwise query", hits, docs);
     expect(out.reranked).toBe(true);
-    expect(out.hits.map((h) => h.id)).toEqual(["c", "a", "b", "d"]);
+    // Default listwise fusion is RRF 1:1 with k=60: ranks a(1,2)>c(3,1)>b(2,3)>d(4,4).
+    expect(out.hits.map((h) => h.id)).toEqual(["a", "c", "b", "d"]);
     expect(out.hits.map((h) => h.score)).toEqual([10, 8, 6, 4]);
     expect(chat).toHaveBeenCalledTimes(1);
     const params = chat.mock.calls[0]?.[0] as Record<string, unknown>;
@@ -158,7 +159,7 @@ describe("rerank", () => {
     expect(params.abortSignal).toBeInstanceOf(AbortSignal);
 
     const cached = await rerankHits(cfg, "listwise query", hits, docs);
-    expect(cached.hits.map((h) => h.id)).toEqual(["c", "a", "b", "d"]);
+    expect(cached.hits.map((h) => h.id)).toEqual(["a", "c", "b", "d"]);
     expect(chat).toHaveBeenCalledTimes(1);
 
     const failing = await rerankHits(
@@ -211,6 +212,7 @@ describe("rerank", () => {
         baseUrl: "https://chat.example/v1",
         model: "listwise-override-model",
         maxOutputTokens: 8192,
+        fusionMode: "full",
         client: { chat },
       },
       "listwise override query",
@@ -220,6 +222,159 @@ describe("rerank", () => {
     expect(out.reranked).toBe(true);
     expect(out.hits.map((h) => h.id)).toEqual(["b", "a"]);
     expect((chat.mock.calls[0]?.[0] as Record<string, unknown>).maxOutputTokens).toBe(8192);
+  });
+
+  it("fuses full top-N listwise order with original order using RRF 1:1 (k=60)", async () => {
+    const hits = [
+      { id: "a", score: 9 },
+      { id: "b", score: 7 },
+      { id: "c", score: 5 },
+      { id: "d", score: 4 },
+      { id: "e", score: 2 },
+    ];
+    const chat = vi.fn(async () => "[4, 0, 3, 1, 2]");
+    const out = await rerankHits(
+      {
+        mode: "listwise",
+        baseUrl: "https://chat.example/v1",
+        model: "rrf-default-model",
+        topN: 5,
+        client: { chat },
+      },
+      "rrf default query",
+      hits,
+      (h) => h.id,
+    );
+    expect(out.reranked).toBe(true);
+    expect(out.hits.map((h) => h.id)).toEqual(["a", "e", "b", "d", "c"]);
+    expect(out.hits.map((h) => h.score)).toEqual([9, 7, 5, 4, 2]);
+    expect(chat).toHaveBeenCalledTimes(1);
+    const prompt = String((chat.mock.calls[0]?.[0] as Record<string, unknown>).prompt);
+    expect((prompt.match(/^\[\d+\]/gm) ?? []).length).toBe(5);
+  });
+
+  it("changes the fused order when base/LLM RRF weights change", async () => {
+    const hits = [
+      { id: "a", score: 10 },
+      { id: "b", score: 8 },
+      { id: "c", score: 6 },
+      { id: "d", score: 4 },
+    ];
+    const chat = vi.fn(async () => "[3, 2, 1, 0]");
+    const baseHeavy = await rerankHits(
+      {
+        mode: "listwise",
+        baseUrl: "https://chat.example/v1",
+        model: "rrf-weights-base-model",
+        topN: 4,
+        baseWeight: 100,
+        llmWeight: 1,
+        client: { chat },
+      },
+      "rrf weights base query",
+      hits,
+      (h) => h.id,
+    );
+    expect(baseHeavy.hits.map((h) => h.id)).toEqual(["a", "b", "c", "d"]);
+
+    const llmHeavy = await rerankHits(
+      {
+        mode: "listwise",
+        baseUrl: "https://chat.example/v1",
+        model: "rrf-weights-llm-model",
+        topN: 4,
+        baseWeight: 1,
+        llmWeight: 100,
+        client: { chat },
+      },
+      "rrf weights llm query",
+      hits,
+      (h) => h.id,
+    );
+    expect(llmHeavy.hits.map((h) => h.id)).toEqual(["d", "c", "b", "a"]);
+  });
+
+  it("keeps legacy listwise full-ordering behavior when fusion mode is full", async () => {
+    const hits = [
+      { id: "a", score: 10 },
+      { id: "b", score: 8 },
+      { id: "c", score: 6 },
+      { id: "d", score: 4 },
+    ];
+    const chat = vi.fn(async () => "[2, 0, 1]");
+    const out = await rerankHits(
+      {
+        mode: "listwise",
+        baseUrl: "https://chat.example/v1",
+        model: "full-mode-model",
+        topN: 3,
+        fusionMode: "full",
+        client: { chat },
+      },
+      "full mode query",
+      hits,
+      (h) => h.id,
+    );
+    expect(out.reranked).toBe(true);
+    expect(out.hits.map((h) => h.id)).toEqual(["c", "a", "b", "d"]);
+    expect(out.hits.map((h) => h.score)).toEqual([10, 8, 6, 4]);
+  });
+
+  it("maps fusion env vars and defaults into listwise rerank config", () => {
+    const keys = [
+      "LLM_RERANK_FUSION",
+      "LLM_RERANK_BASE_WEIGHT",
+      "LLM_RERANK_LLM_WEIGHT",
+    ] as const;
+    const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    try {
+      for (const k of keys) delete process.env[k];
+      const defaults = loadConfig().llm;
+      expect(defaults.rerankFusion).toBe("rrf");
+      expect(defaults.rerankBaseWeight).toBe(1);
+      expect(defaults.rerankLlmWeight).toBe(1);
+      expect(
+        rerankFromLlmConfig({
+          ...baseLlm,
+          rerankEnabled: true,
+          rerankMode: "listwise",
+        }),
+      ).toMatchObject({
+        mode: "listwise",
+        fusionMode: "rrf",
+        baseWeight: 1,
+        llmWeight: 1,
+        rrfK: 60,
+      });
+
+      process.env.LLM_RERANK_FUSION = "full";
+      process.env.LLM_RERANK_BASE_WEIGHT = "2";
+      process.env.LLM_RERANK_LLM_WEIGHT = "0.5";
+      const env = loadConfig().llm;
+      expect(env.rerankFusion).toBe("full");
+      expect(env.rerankBaseWeight).toBe(2);
+      expect(env.rerankLlmWeight).toBe(0.5);
+      expect(
+        rerankFromLlmConfig({
+          ...baseLlm,
+          rerankEnabled: true,
+          rerankMode: "listwise",
+          rerankFusion: env.rerankFusion,
+          rerankBaseWeight: env.rerankBaseWeight,
+          rerankLlmWeight: env.rerankLlmWeight,
+        }),
+      ).toMatchObject({
+        mode: "listwise",
+        fusionMode: "full",
+        baseWeight: 2,
+        llmWeight: 0.5,
+      });
+    } finally {
+      for (const k of keys) {
+        if (prev[k] === undefined) delete process.env[k];
+        else process.env[k] = prev[k]!;
+      }
+    }
   });
 
   it("supports a pluggable listwise fusion hook and repairs its index order", async () => {
