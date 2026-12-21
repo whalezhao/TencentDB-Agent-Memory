@@ -1284,6 +1284,124 @@ describe("search feature integration", () => {
     expect(entityScaled.results.map((r) => r.path)[0]).not.toBe("wiki/concepts/gamma.md");
   });
 
+  it("defaults entity-ppr seed decay to 0.12, uses all BM25 seeds without seedLimit, and keeps other graph modes unchanged", async () => {
+    const root = mkdtempSync(join(tmpdir(), "wiki-decay-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "wiki-decay-data-"));
+    const concepts = join(root, "wiki", "concepts");
+    const sources = join(root, "raw", "sources");
+    mkdirSync(concepts, { recursive: true });
+    mkdirSync(sources, { recursive: true });
+    writeFileSync(join(sources, "corpus.md"), "# Corpus\n\nSeed material.\n");
+    writeFileSync(
+      join(concepts, "seed-a.md"),
+      buildPage(
+        { type: "concept", title: "Seed Alpha", sources: ["corpus.md"] },
+        "decaytoken decaytoken decaytoken alpha.",
+      ),
+    );
+    writeFileSync(
+      join(concepts, "seed-b.md"),
+      buildPage(
+        { type: "concept", title: "Seed Beta", sources: ["corpus.md"] },
+        "decaytoken decaytoken beta.",
+      ),
+    );
+    writeFileSync(
+      join(concepts, "seed-c.md"),
+      buildPage(
+        { type: "concept", title: "Seed Gamma", sources: ["corpus.md"] },
+        "decaytoken gamma.",
+      ),
+    );
+    writeFileSync(
+      join(concepts, "hidden.md"),
+      buildPage(
+        { type: "concept", title: "Hidden Target", sources: ["corpus.md"] },
+        "Reached through HiddenBridge.",
+      ),
+    );
+    const mgr = createWikiSourceManager(dataDir);
+    mgr.register({ name: "w", path: root });
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    await mgr.reindex("w");
+    withWriteDb(root, (db) =>
+      writeEntityEdges(db, [
+        {
+          source_id: "concepts/seed-c",
+          target_id: "entity:hiddenbridge",
+          label: "HiddenBridge",
+          kind: "mention",
+          source_file: "corpus.md",
+          source_chunk: "corpus.md#0",
+          weight: 1,
+        },
+        {
+          source_id: "concepts/hidden",
+          target_id: "entity:hiddenbridge",
+          label: "HiddenBridge",
+          kind: "mention",
+          source_file: "corpus.md",
+          source_chunk: "corpus.md#0",
+          weight: 1,
+        },
+      ]),
+    );
+
+    const baseOpts = {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0,
+      embedding: null,
+      graphMode: "entity-ppr" as const,
+    };
+    const defaults = await mgr.search("w", "decaytoken", 10, baseOpts);
+    const defaultPaths = defaults.results.map((r) => r.path);
+    // seedLimit omitted: all three BM25 seeds feed entity-ppr, so the third
+    // seed's bridge reaches hidden.md.
+    expect(defaultPaths).toContain("wiki/concepts/hidden.md");
+
+    const limited = await mgr.search("w", "decaytoken", 10, { ...baseOpts, seedLimit: 2 });
+    expect(limited.results.map((r) => r.path)).not.toContain("wiki/concepts/hidden.md");
+
+    const explicit012 = await mgr.search("w", "decaytoken", 10, {
+      ...baseOpts,
+      entityPprSeedDecay: 0.12,
+    });
+    const shape = (res: typeof defaults) =>
+      res.results.map((r) => ({ path: r.path, score: r.score, hop: r.hop }));
+    expect(shape(defaults)).toEqual(shape(explicit012));
+
+    const noDecay = await mgr.search("w", "decaytoken", 10, {
+      ...baseOpts,
+      entityPprSeedDecay: 1,
+    });
+    const seedScore = (res: typeof defaults) =>
+      res.results.find((r) => r.path === "wiki/concepts/seed-a.md")?.score ?? 0;
+    expect(seedScore(defaults)).toBeLessThan(seedScore(noDecay));
+
+    // Non-entity modes ignore entityPprSeedDecay entirely (35e parity).
+    for (const graphMode of [undefined, "ppr", "ppr-pure", "bfs"] as const) {
+      const opts = {
+        hop: 2,
+        decay: 0.8,
+        minScore: 0.01,
+        seedLimit: 1,
+        embedding: null,
+        ...(graphMode ? { graphMode } : {}),
+      };
+      const plain = await mgr.search("w", "decaytoken", 10, opts);
+      const withDecay = await mgr.search("w", "decaytoken", 10, {
+        ...opts,
+        entityPprSeedDecay: 0.12,
+      });
+      expect(shape(withDecay)).toEqual(shape(plain));
+    }
+  });
+
   it("uses reranked seeds for entity-ppr expansion and rank order when hop > 0", async () => {
     const { root, dataDir, mgr } = setup();
     cleanup = () => {

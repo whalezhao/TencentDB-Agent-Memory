@@ -223,11 +223,11 @@ export interface SearchOptions {
   hybridKeywordsWeight?: number;
   /** Merge keyword-expanded BM25 top10 candidates into the hybrid rerank pool (default false). */
   hybridKeywordsCandidates?: boolean;
-  /** entity-ppr tuning overrides (default: seedWeight .8, seedTopK 8, structuralFilter false, depth1Boost false, pageSeedWeight 1.0). */
+  /** entity-ppr tuning overrides (default: seedWeight .8, seedDecay .12, seedTopK 8, structuralFilter false, depth1Boost false, pageSeedWeight 1.0). */
   entityPprSeedWeight?: number;
   /** Weight of embedding-based entity/triple seeds (default 0 = off). */
   entityPprVectorSeedWeight?: number;
-  /** Multiplier for hop=0 page seed scores before entity-ppr output fusion (default 0). */
+  /** Multiplier for hop=0 page seed scores before entity-ppr output fusion (default 0.12). */
   entityPprSeedDecay?: number;
   /** Minimum hop=0 decay for entity-ppr seed scores; effective decay = max(SEED_DECAY, SEED_FLOOR) (default 0). */
   entityPprSeedFloor?: number;
@@ -1810,7 +1810,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       options.entityPprVectorSeedWeight ?? options.llm?.entityPprVectorSeedWeight ?? 0,
     );
     const entityPprSeedDecayRaw =
-      options.entityPprSeedDecay ?? options.llm?.entityPprSeedDecay ?? 0;
+      options.entityPprSeedDecay ?? options.llm?.entityPprSeedDecay ?? 0.12;
     const entityPprSeedDecay = Number.isFinite(entityPprSeedDecayRaw)
       ? Math.max(0, entityPprSeedDecayRaw)
       : 1;
