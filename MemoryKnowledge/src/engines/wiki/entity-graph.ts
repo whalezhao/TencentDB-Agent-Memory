@@ -479,10 +479,18 @@ export function fuseEntityPprWithPagePpr(
  * therefore enter the top-K (not only unused slots), while page-PPR remains
  * the fallback baseline whenever entity-PPR has no signal.
  */
+export interface EntityPprRankOptions {
+  /** Query relevance per candidate page id (e.g. lexical title/snippet overlap). */
+  relevance?: Map<string, number>;
+  /** Max additive boost in score units; defaults to half the strongest base score. */
+  relevanceScale?: number;
+}
+
 export function fuseEntityPprRanked(
   pagePprHits: GraphSearchHit[],
   entityPprHits: GraphSearchHit[],
   limit: number,
+  opts: EntityPprRankOptions = {},
 ): GraphSearchHit[] {
   const max = Math.max(0, limit);
   if (max === 0) return [];
@@ -510,7 +518,25 @@ export function fuseEntityPprRanked(
   };
   for (const hit of pagePprHits) absorb(hit);
   for (const hit of entityPprHits) absorb(hit);
-  return [...merged.values()]
+  let hits = [...merged.values()];
+  // Query-aware rerank: promote query-relevant low-PPR two-hop targets, but
+  // scale the boost by the remaining headroom below the strongest PPR page so
+  // a clearly high-PPR page is never overtaken (and default callers unchanged).
+  if (opts.relevance && opts.relevance.size > 0) {
+    const maxBase = hits.reduce((m, h) => Math.max(m, h.score), 0);
+    const maxRel = hits.reduce((m, h) => Math.max(m, opts.relevance!.get(h.id) ?? 0), 0);
+    if (maxBase > 0 && maxRel > 0) {
+      const rawScale = opts.relevanceScale ?? maxBase * 0.5;
+      const scale = Math.min(Math.max(0, rawScale), maxBase);
+      hits = hits.map((h) => {
+        const relNorm = (opts.relevance!.get(h.id) ?? 0) / maxRel;
+        if (relNorm <= 0) return h;
+        const headroom = Math.max(0, 1 - h.score / maxBase);
+        return { ...h, score: Math.min(maxBase, h.score + scale * relNorm * headroom) };
+      });
+    }
+  }
+  return hits
     .sort((a, b) => b.score - a.score || a.hop - b.hop || a.id.localeCompare(b.id))
     .slice(0, max);
 }
@@ -604,6 +630,87 @@ export function rankEntityPprWithBfs(
   }
   out.sort((a, b) => b.score - a.score || a.hop - b.hop || a.id.localeCompare(b.id));
   return out;
+}
+
+export interface EntityLexicalMatch {
+  kind: "entity";
+  nodeId: string;
+  score: number;
+}
+
+export interface EntityLexicalMatchOptions {
+  /** Optional caller tokens (e.g. manager.tokenize(query)) to improve CJK/latin matching. */
+  tokens?: string[];
+  topK?: number;
+}
+
+function compactMatchText(text: string): string {
+  return text.toLowerCase().replace(/[\s\p{P}\p{S}_-]+/gu, "");
+}
+
+/**
+ * Match query text against entity-node display names (CJK phrase containment or
+ * latin token-boundary phrase/all-token match). Returns vector-seed-compatible
+ * hits so entity-ppr can run without embedding configuration; scores are
+ * normalized to <= 1 and scaled by fuseEntityVectorSeeds relative to page seeds.
+ */
+export function matchEntityNodesByQuery(
+  graph: Graph,
+  query: string,
+  opts: EntityLexicalMatchOptions = {},
+): EntityLexicalMatch[] {
+  const rawQuery = (query ?? "").trim();
+  const topK = Math.max(0, opts.topK ?? 8);
+  if (!rawQuery || topK === 0) return [];
+  const queryLower = rawQuery.toLowerCase();
+  const queryCompact = compactMatchText(rawQuery);
+  if (!queryCompact) return [];
+  const queryTokens = new Set<string>();
+  for (const t of opts.tokens ?? []) {
+    const n = t.toLowerCase().trim();
+    if (n) queryTokens.add(n);
+  }
+  for (const t of queryLower.split(/[^\p{L}\p{N}]+/u)) {
+    if (t) queryTokens.add(t);
+  }
+
+  const candidates: Array<{ nodeId: string; score: number }> = [];
+  graph.forEachNode((node, attrs) => {
+    if (!isEntityNodeId(node)) return;
+    const labels: string[] = [];
+    const attrLabel = typeof attrs.label === "string" ? attrs.label : "";
+    if (attrLabel) labels.push(attrLabel);
+    const derived = entityDisplayNameFromId(node);
+    if (derived && !labels.includes(derived)) labels.push(derived);
+    let best = 0;
+    for (const label of labels) {
+      const lower = label.trim().toLowerCase();
+      const compact = compactMatchText(label);
+      if (!lower || compact.length < 2) continue;
+      const hasCjk = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(label);
+      let matched = false;
+      if (hasCjk) {
+        matched = queryCompact.includes(compact);
+      } else {
+        const escaped = lower
+          .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+          .replace(/\s+/g, "\\s+");
+        matched = new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`).test(queryLower);
+        if (!matched) {
+          const nameTokens = lower.split(/[^a-z0-9]+/).filter(Boolean);
+          matched = nameTokens.length > 0 && nameTokens.every((t) => queryTokens.has(t));
+        }
+      }
+      if (!matched) continue;
+      const specificity = compact.length / Math.max(compact.length, queryCompact.length);
+      best = Math.max(best, 0.7 + 0.3 * specificity);
+    }
+    if (best > 0) candidates.push({ nodeId: node, score: best });
+  });
+  return candidates
+    .sort((a, b) => b.score - a.score || a.nodeId.localeCompare(b.nodeId))
+    .slice(0, topK)
+    .map((c) => ({ kind: "entity" as const, nodeId: c.nodeId, score: c.score }));
 }
 
 export { entityDisplayNameFromId };

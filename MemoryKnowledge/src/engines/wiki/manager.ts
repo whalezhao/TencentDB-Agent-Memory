@@ -39,6 +39,8 @@ import {
   entityPprSearch,
   fuseEntityPprRanked,
   fuseEntityVectorSeeds,
+  matchEntityNodesByQuery,
+  type EntityVectorSeedHit,
 } from "./entity-graph.js";
 import {
   generateEntityVectors,
@@ -180,6 +182,8 @@ export interface SearchOptions {
    * fuses query-matched entity/triple vector seeds + ranked top-K merging.
    */
   graphMode?: "ppr" | "ppr-pure" | "bfs" | "entity-ppr";
+  /** entity-ppr relevance boost as a multiple of max candidate PPR score (defaults to decay). */
+  entityPprRelevanceBoost?: number;
   /** Resolved LLM profile (answer/rewrite chat + rerank binding overrides). */
   llm?: LlmConfig | null;
   /** Optional test/eval injection overrides (take precedence over llm). */
@@ -2073,12 +2077,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
           const pagePprHits = pagePprForQuery(false);
           const visiblePageIds = new Set<string>();
           for (const m of metaById.values()) if (!HIDDEN_TYPES.has(m.type)) visiblePageIds.add(m.id);
-          const vectorSeedHits: Array<{
-            kind: "entity" | "triple";
-            nodeId: string;
-            relatedNodeId?: string;
-            score: number;
-          }> = [];
+          const vectorSeedHits: EntityVectorSeedHit[] = [];
           if (embeddingCfg && queryVec && queryVec.length > 0) {
             const sidecar = readEntityVectors(state.path);
             if (
@@ -2096,10 +2095,18 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
               }
             }
           }
-          const entityPprSeeds = fuseEntityVectorSeeds(seeds, vectorSeedHits, {
+          // Lexical entity-name hits keep entity-ppr functional without any
+          // embedding config/sidecar; fuse them with vector seeds, which stay
+          // the primary ranking signal when available.
+          const lexicalSeedHits = matchEntityNodesByQuery(pg.entityDigraph, query, {
+            tokens,
             topK: 8,
-            weight: 0.8,
           });
+          const entityPprSeeds = fuseEntityVectorSeeds(
+            seeds,
+            [...vectorSeedHits, ...lexicalSeedHits],
+            { topK: 8, weight: 0.8 },
+          );
           const entityHits = entityPprSearch(pg.entityDigraph, entityPprSeeds, {
             ...bfsOpts,
             damping: 0.85,
@@ -2107,10 +2114,28 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
             pageIds: visiblePageIds,
             noFallback: true,
           });
-          // Rank entity-PPR discoveries into top-K so two-hop pages reached via
-          // query-matched entities are no longer append-only. Page-PPR remains
-          // the fallback whenever the entity graph yields nothing.
-          hits = fuseEntityPprRanked(pagePprHits, entityHits, finalLimit);
+          // Query-aware rerank over the page-PPR + entity-PPR candidates:
+          // relevant low-PPR two-hop targets rise, but bounded below the top
+          // page-PPR scores so a clearly high-PPR page is never overtaken.
+          const relevance = new Map<string, number>();
+          for (const hit of [...pagePprHits, ...entityHits]) {
+            if (relevance.has(hit.id)) continue;
+            const meta = metaById.get(hit.id);
+            if (!meta) continue;
+            relevance.set(hit.id, lexicalChunkScore(`${meta.title} ${meta.snippet}`, tokens));
+          }
+          const maxPpr = [...pagePprHits, ...entityHits].reduce(
+            (m, h) => Math.max(m, h.score),
+            0,
+          );
+          const boostMultiplier =
+            options.entityPprRelevanceBoost !== undefined
+              ? options.entityPprRelevanceBoost
+              : decay;
+          hits = fuseEntityPprRanked(pagePprHits, entityHits, finalLimit, {
+            relevance,
+            relevanceScale: maxPpr * Math.max(0, boostMultiplier),
+          });
           if (hits.length === 0) hits = bfsHits;
         } else {
           hits = pagePprForQuery(options.graphMode === "ppr-pure");

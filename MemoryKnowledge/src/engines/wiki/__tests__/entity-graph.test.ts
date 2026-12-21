@@ -6,6 +6,8 @@ import {
   entityPprSearch,
   fuseEntityPprRanked,
   fuseEntityPprWithPagePpr,
+  fuseEntityVectorSeeds,
+  matchEntityNodesByQuery,
   rankEntityPprWithBfs,
 } from "../entity-graph.js";
 import type { WikiPage } from "../types.js";
@@ -204,6 +206,83 @@ describe("entity graph", () => {
     // Full page-PPR top-K (>= limit) ignores entity-PPR entirely.
     expect(fuseEntityPprWithPagePpr(pagePpr, entityPpr, 2)).toEqual(pagePpr.slice(0, 2));
     expect(fuseEntityPprWithPagePpr(pagePpr, entityPpr, 0)).toEqual([]);
+  });
+
+  it("matches entity nodes lexically for CJK and latin query keywords without embeddings", () => {
+    const g = new Graph({ multi: false, type: "directed" });
+    g.addNode("concepts/alpha", { label: "Alpha" });
+    g.addNode("entity:redis-cluster", { label: "Redis Cluster", entity: true });
+    g.addNode("entity:主从复制", { label: "主从复制", entity: true });
+    g.addNode("entity:kafka", { label: "Kafka", entity: true });
+
+    const latin = matchEntityNodesByQuery(g, "how does Redis Cluster failover work");
+    expect(latin).toHaveLength(1);
+    expect(latin[0].nodeId).toBe("entity:redis-cluster");
+
+    const cjk = matchEntityNodesByQuery(g, "Redis Cluster 主从复制怎么配置");
+    expect(cjk.map((h) => h.nodeId)).toContain("entity:主从复制");
+    expect(cjk.map((h) => h.nodeId)).toContain("entity:redis-cluster");
+    // Partial entity name overlap is not an exact lexical match.
+    const partial = matchEntityNodesByQuery(g, "Redis 主从复制怎么配置");
+    expect(partial.map((h) => h.nodeId)).toEqual(["entity:主从复制"]);
+
+    const misses = matchEntityNodesByQuery(g, "completely unrelated question");
+    expect(misses).toEqual([]);
+    expect(matchEntityNodesByQuery(g, "")).toEqual([]);
+  });
+
+  it("scales lexical entity seeds with page seeds and preserves page seeds", () => {
+    const g = new Graph({ multi: false, type: "directed" });
+    g.addNode("concepts/alpha", { label: "Alpha" });
+    g.addNode("entity:sharedwidget", { label: "SharedWidget", entity: true });
+    const matches = matchEntityNodesByQuery(g, "SharedWidget configuration");
+    expect(matches).toHaveLength(1);
+    const fused = fuseEntityVectorSeeds(
+      [
+        { id: "concepts/alpha", score: 10 },
+        { id: "concepts/beta", score: 5 },
+      ],
+      matches,
+      { topK: 8, weight: 0.8 },
+    );
+    expect(fused.find((s) => s.id === "concepts/alpha")?.score).toBe(10);
+    expect(fused.find((s) => s.id === "concepts/beta")?.score).toBe(5);
+    const entitySeed = fused.find((s) => s.id === "entity:sharedwidget");
+    expect(entitySeed).toBeDefined();
+    expect(entitySeed!.score).toBeLessThanOrEqual(8);
+    expect(entitySeed!.score).toBeGreaterThan(0);
+    // No matches returns page seeds unchanged.
+    const plain = fuseEntityVectorSeeds([{ id: "concepts/alpha", score: 10 }], [], { topK: 8, weight: 0.8 });
+    expect(plain).toEqual([{ id: "concepts/alpha", score: 10 }]);
+  });
+
+  it("boosts query-relevant low-PPR entity candidates without overtaking high-PPR pages", () => {
+    const pagePpr = [
+      { id: "a", score: 10, hop: 0 },
+      { id: "b", score: 5, hop: 1 },
+    ];
+    const entityPpr = [
+      { id: "a", score: 10, hop: 0 },
+      { id: "c", score: 4, hop: 2 },
+    ];
+    const relevance = new Map([
+      ["a", 0],
+      ["b", 0],
+      ["c", 2],
+    ]);
+    const boosted = fuseEntityPprRanked(pagePpr, entityPpr, 3, {
+      relevance,
+      relevanceScale: 10,
+    });
+    expect(boosted[0].id).toBe("a");
+    expect(boosted.find((h) => h.id === "c")!.score).toBeLessThanOrEqual(10);
+    expect(boosted.find((h) => h.id === "c")!.score).toBeGreaterThan(4);
+    // Without relevance options the legacy merge order/scores are unchanged.
+    expect(fuseEntityPprRanked(pagePpr, entityPpr, 3)).toEqual([
+      { id: "a", score: 10, hop: 0 },
+      { id: "b", score: 5, hop: 1 },
+      { id: "c", score: 4, hop: 2 },
+    ]);
   });
 
   it("keeps BFS candidates in the union and boosts query-relevant pages", () => {

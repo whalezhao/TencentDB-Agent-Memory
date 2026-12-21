@@ -839,6 +839,51 @@ describe("search feature integration", () => {
     expect(res.results[0].path).toBe("wiki/concepts/alpha.md");
     expect(res.results.some((r) => r.path === "wiki/concepts/beta.md")).toBe(true);
   });
+
+  it("seeds entity-ppr lexically without embeddings when query names an entity node", async () => {
+    const { root, dataDir, mgr } = setup();
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    await mgr.reindex("w");
+    withWriteDb(root, (db) =>
+      writeEntityEdges(db, [
+        {
+          source_id: "concepts/alpha",
+          target_id: "entity:hiddenbridge",
+          label: "HiddenBridge",
+          kind: "mention",
+          source_file: "spec.md",
+          source_chunk: "spec.md#0",
+          weight: 1,
+        },
+        {
+          source_id: "concepts/beta",
+          target_id: "entity:hiddenbridge",
+          label: "HiddenBridge",
+          kind: "mention",
+          source_file: "spec.md",
+          source_chunk: "spec.md#0",
+          weight: 1,
+        },
+      ]),
+    );
+    // Pages do not contain HiddenBridge, so BM25 seeds only Gamma; entity-ppr
+    // still reaches Alpha/Beta via the lexical entity seed (no embedding).
+    const res = await mgr.search("w", "Gamma HiddenBridge", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding: null,
+      graphMode: "entity-ppr",
+    });
+    const paths = res.results.map((r) => r.path);
+    expect(paths).toContain("wiki/concepts/alpha.md");
+    expect(paths).toContain("wiki/concepts/beta.md");
+  });
 });
 
 function n0(n: number): number {
