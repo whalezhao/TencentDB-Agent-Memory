@@ -23,7 +23,7 @@ import {
 } from "./store/llm-binding-store.js";
 import { createWikiSourceManager, type WikiSourceManager } from "./engines/wiki/index.js";
 import { embeddingFromLlmConfig } from "./engines/wiki/embedding.js";
-import { indexProject, openIndex, syncIndex, getStats, closeIndex, type CodeGraphInstance } from "./engines/code/index.js";
+import { indexProject, openIndex, syncIndex, getStats, closeIndex, checkIndexHealth, type CodeGraphInstance } from "./engines/code/index.js";
 import { SourceFetcherRegistry } from "./source-fetcher/index.js";
 import { createLogger } from "./logger.js";
 import type { LlmConfig } from "./config.js";
@@ -38,12 +38,15 @@ import {
 import { createCredentialStore } from "./source-auth/credential-store.js";
 import type { ICredentialStore } from "./source-auth/types.js";
 import type { ISshKeyStore } from "./ssh-key/types.js";
-import { isSshUrl } from "./source-fetcher/ssh-options.js";
-import { buildCloneUrl, stripCredentials } from "./code-source/clone-url.js";
+import { isSshUrl, type SshFetchOptions } from "./source-fetcher/ssh-options.js";
+import type { GitFetchOptions } from "./source-fetcher/types.js";
+import { buildHttpAuth, stripCredentials } from "./code-source/clone-url.js";
+import type { GitHttpAuth } from "./code-source/auth-methods/types.js";
 import { CodeSourceRegistry } from "./code-source/registry.js";
 import { WikiSourceRegistry } from "./wiki-source/registry.js";
 import { createWikiImporter } from "./wiki-source/wiki-importer.js";
 import { isGitAuthError, explainGitAuthError, isRemoteBranchMissingError } from "./source-fetcher/git-fetcher.js";
+import type { CodeGraphRow } from "./store/types.js";
 
 const log = createLogger("knowledge-module");
 
@@ -185,40 +188,107 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
   // ── wiki 来源 provider 注册中心（内置 + 部署启用列表） ──
   const wikiSourceRegistry = new WikiSourceRegistry();
 
-  /**
-   * 需要凭据的仓库：clone/sync 前把令牌临时注入 URL。
-   *
-   * 凭据行是否存在**即**决定该仓是否外部来源（§4.2）：
-   *   有 → 走 provider.applyToCloneUrl 或默认 basic-auth 注入
-   *   无 → 公开仓，返回干净地址（行为与改造前一致）
-   *
-   * 落库的是干净地址，此处拼出来的带凭据 URL 只活在本次调用栈里
-   * （不写盘、不进日志、不进响应体）。
-   */
-  const cloneUrlFor = (
-    serviceId: string,
-    codeGraphId: string,
-    repoUrl: string,
-  ): string => {
-    const ref = { type: "code-graph" as const, serviceId, resourceId: codeGraphId };
-    const cred = credentialStore.get(ref);
-    if (!cred) return repoUrl; // 无凭据 = 公开仓
-    const status = credentialStore.status(ref);
-    if (!status) throw new Error(`no credential row for code-graph ${codeGraphId}`);
-    const provider = codeSourceRegistry.get(status.provider_id);
-    if (!provider) {
-      throw new Error(
-        `code source provider '${status.provider_id}' is not registered (check CODE_SOURCE_ENABLED)`,
-      );
+  /** 释放并移除 instancePool 中该 code-graph 的句柄（重建/清理目录前调用）。 */
+  const releaseCodeGraphInstance = (codeGraphId: string): void => {
+    const existing = instancePool.get(codeGraphId);
+    if (existing) {
+      try { closeIndex(existing); } catch { /* ignore */ }
     }
-    return buildCloneUrl(provider, repoUrl, { secret: cred.secret, username: cred.username });
+    instancePool.delete(codeGraphId);
   };
 
   /**
-   * 把 clone 后 .git/config 里 origin 的带凭据 URL 改回干净地址。
+   * 解析一次拉取/探测所需的 Git 访问上下文：
+   *   - cleanUrl：始终剥离 URL 内嵌凭据后的干净地址（origin 永不落 token）
+   *   - httpAuth：HTTPS basic/bearer 的 per-command 凭据（由 authMethod 约定生成）
+   *   - ssh：SSH 私钥路径（GIT_SSH_COMMAND）
+   *   - needsCredential：仅用于 explainGitAuthError 的提示分支
    *
-   * 失败不阻断建图，但要告警 —— 明文令牌留在磁盘是安全问题，
-   * 而建图结果本身仍然有效。
+   * 明文 secret 只活在本函数返回值与子进程 env 中，不写盘、不进日志/响应。
+   */
+  const resolveGitAccess = (params: {
+    serviceId: string;
+    codeGraphId: string;
+    repoUrl: string;
+    ownerUserId?: string;
+  }): {
+    cleanUrl: string;
+    httpAuth?: GitHttpAuth;
+    ssh?: SshFetchOptions;
+    needsCredential: boolean;
+  } => {
+    const cleanUrl = stripCredentials(params.repoUrl);
+    const ref = { type: "code-graph" as const, serviceId: params.serviceId, resourceId: params.codeGraphId };
+    let httpAuth: GitHttpAuth | undefined;
+    let needsCredential = false;
+
+    const cred = credentialStore.get(ref);
+    if (cred) {
+      const status = credentialStore.status(ref);
+      if (!status) throw new Error(`no credential row for code-graph ${params.codeGraphId}`);
+      const provider = codeSourceRegistry.get(status.provider_id);
+      if (!provider) {
+        throw new Error(
+          `code source provider '${status.provider_id}' is not registered (check CODE_SOURCE_ENABLED)`,
+        );
+      }
+      // HTTPS basic/bearer：转成 per-command http.extraHeader 凭据。
+      // SSH 地址忽略 HTTP 凭据（私钥走 GIT_SSH_COMMAND）。
+      if (!isSshUrl(cleanUrl)) {
+        const auth = buildHttpAuth(provider, cleanUrl, {
+          secret: cred.secret,
+          username: cred.username,
+        });
+        if (auth) {
+          httpAuth = auth;
+          needsCredential = true;
+        }
+      }
+    }
+
+    const sshOpts = sshFetchOptionsFor({
+      serviceId: params.serviceId,
+      ownerUserId: params.ownerUserId,
+      repoUrl: cleanUrl,
+    });
+    return { cleanUrl, httpAuth, ssh: sshOpts?.ssh, needsCredential };
+  };
+
+  const gitFetchOptionsFor = (
+    access: { httpAuth?: GitHttpAuth; ssh?: SshFetchOptions },
+  ): GitFetchOptions | undefined => {
+    if (!access.httpAuth && !access.ssh) return undefined;
+    const opts: GitFetchOptions = {};
+    if (access.ssh) opts.ssh = access.ssh;
+    if (access.httpAuth) opts.httpAuth = access.httpAuth;
+    return opts;
+  };
+
+  /** 把可能混入错误的明文令牌/Authorization 头替换掉，保证日志与 sync_error 不泄漏。 */
+  const redactGitError = (
+    msg: string,
+    access: { httpAuth?: GitHttpAuth },
+  ): string => {
+    let out = msg;
+    const auth = access.httpAuth;
+    if (!auth) return out;
+    const header = `Basic ${Buffer.from(`${auth.username}:${auth.password}`, "utf8").toString("base64")}`;
+    out = out.split(header).join("Basic ***");
+    out = out.split(auth.password).join("***");
+    try {
+      const encoded = encodeURIComponent(auth.password);
+      if (encoded && encoded !== auth.password) out = out.split(encoded).join("***");
+    } catch {
+      // ignore
+    }
+    return out;
+  };
+
+  /**
+   * 把 clone 后 .git/config 里 origin 的 URL 确保为干净地址。
+   *
+   * 新路径从 clone 起就只传 cleanUrl（凭据走 per-command env），这里保留
+   * 脱敏步骤用于清理历史遗留/外部写入的带凭据 origin。
    */
   const sanitizeCloneRemote = async (
     dir: string,
@@ -228,7 +298,6 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
   ): Promise<void> => {
     try {
       await simpleGit(dir).remote(["set-url", "origin", cleanUrl]);
-      log.info("[code-graph] sanitized clone remote (credentials stripped)", { codeGraphId });
     } catch (err) {
       log.warn("[code-graph] failed to sanitize clone remote", {
         codeGraphId,
@@ -270,68 +339,127 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
     return { ssh: { keyPath: key.keyPath, knownHostsPath: key.knownHostsPath } };
   };
 
+  /**
+   * auto-sync 远端变更探测：`git ls-remote` 目标分支 HEAD（前 12 位）。
+   * 公开仓 / SSH 私仓 / HTTPS 私仓分别复用 GIT_SSH_COMMAND / http.extraHeader。
+   */
+  const resolveRemoteHead = async (row: CodeGraphRow): Promise<string | null> => {
+    let access: { cleanUrl: string; httpAuth?: GitHttpAuth; ssh?: SshFetchOptions } | undefined;
+    try {
+      access = resolveGitAccess({
+        serviceId: row.service_id,
+        codeGraphId: row.code_graph_id,
+        repoUrl: row.repo_url,
+        ownerUserId: row.owner_user_id ?? row.user_id ?? undefined,
+      });
+      const fetcher = fetcherRegistry.resolve(access.cleanUrl);
+      if (typeof fetcher.remoteHead !== "function") {
+        throw new Error(`source fetcher for ${access.cleanUrl} does not support remoteHead`);
+      }
+      return await fetcher.remoteHead(access.cleanUrl, row.branch, gitFetchOptionsFor(access));
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      const safe = redactGitError(raw, access ?? {});
+      throw new Error(safe);
+    }
+  };
+
   // ── Real code-graph worker: fetch/sync via SourceFetcher + index ──
   const realCodeWorker: CodeGraphWorker = async (ctx) => {
     const { dir, repoUrl, branch, codeGraphId, serviceId, setInternalStatus } = ctx;
 
-    // 外部来源（工蜂等）→ 注入令牌；无凭据行 → 公开仓。
-    const cleanUrl = stripCredentials(repoUrl);
-    const effectiveUrl = cloneUrlFor(serviceId, codeGraphId, cleanUrl);
-    // 判定「是否私有仓」用 URL 是否被改写（等价于凭据行是否存在，且无需再查一次库）。
-    const needsCredential = effectiveUrl !== cleanUrl;
-
-    // Resolve protocol-specific fetcher (validates url: https/ssh whitelist + SSRF blocklist).
-    const fetcher = fetcherRegistry.resolve(effectiveUrl);
-
-    // SSH 仓库 → 每用户私钥（HTTPS 下恒为 undefined，行为与改造前完全一致）。
-    const sshOpts = sshFetchOptionsFor({
+    const access = resolveGitAccess({
       serviceId,
+      codeGraphId,
+      repoUrl,
       ownerUserId: ctx.ownerUserId,
-      repoUrl: effectiveUrl,
     });
 
+    // Resolve protocol-specific fetcher (validates url: https/ssh whitelist + SSRF blocklist).
+    const fetcher = fetcherRegistry.resolve(access.cleanUrl);
+    const fetchOpts = gitFetchOptionsFor(access);
+
     const isExistingRepo = existsSync(join(dir, ".git"));
-    // ★ 私有仓不做增量 sync：GitSourceFetcher.sync() 内部是 `git fetch origin`，
-    //   用的是 .git/config 里的 URL —— 而那已被 sanitize 成干净地址，必然 401。
-    //   因此外部来源一律全量 clone（每次都带令牌），代价是慢，行为正确。
-    const canIncremental = isExistingRepo && !needsCredential;
     let didIncrementalSync = false;
     let version: string | null = null;
 
-    if (canIncremental) {
+    // 增量路径：保留已存在的仓库目录（HTTPS 私仓同样如此，凭据走 per-command
+    // env 而非 .git/config）；git sync 失败才回退全量 clone。
+    if (isExistingRepo) {
+      let gitSynced = false;
       try {
         setInternalStatus("fetching");
-        const res = await fetcher.sync(effectiveUrl, branch, dir, sshOpts);
+        const res = await fetcher.sync(access.cleanUrl, branch, dir, fetchOpts);
         version = res.version;
-
-        setInternalStatus("indexing");
-        let instance = instancePool.get(codeGraphId);
-        if (!instance) {
-          instance = await openIndex(dir);
-        }
-        await syncIndex(instance);
-        instancePool.set(codeGraphId, instance);
-        didIncrementalSync = true;
+        gitSynced = true;
       } catch (err) {
+        const msg = redactGitError(err instanceof Error ? err.message : String(err), access);
         log.warn(
-          `[code-graph] incremental sync failed for ${codeGraphId}, falling back to fresh clone: ${err instanceof Error ? err.message : String(err)}`,
+          `[code-graph] incremental git sync failed for ${codeGraphId}, falling back to fresh clone: ${msg}`,
         );
+        releaseCodeGraphInstance(codeGraphId);
         try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+
+      if (gitSynced) {
+        try {
+          setInternalStatus("indexing");
+          const health = await checkIndexHealth(dir);
+          if (health.state === "ready") {
+            let instance = instancePool.get(codeGraphId);
+            if (!instance) instance = await openIndex(dir);
+            try {
+              await syncIndex(instance);
+              instancePool.set(codeGraphId, instance);
+            } catch (indexErr) {
+              const msg = redactGitError(
+                indexErr instanceof Error ? indexErr.message : String(indexErr),
+                access,
+              );
+              log.warn(
+                `[code-graph] incremental index sync failed for ${codeGraphId}, rebuilding full index: ${msg}`,
+              );
+              releaseCodeGraphInstance(codeGraphId);
+              const fresh = await indexProject(dir, { forceFull: true });
+              instancePool.set(codeGraphId, fresh);
+            }
+          } else {
+            log.warn(
+              `[code-graph] index not reusable for ${codeGraphId} (${health.state}${
+                "reason" in health ? `: ${health.reason}` : ""
+              }), rebuilding full index`,
+            );
+            releaseCodeGraphInstance(codeGraphId);
+            const fresh = await indexProject(dir);
+            instancePool.set(codeGraphId, fresh);
+          }
+          didIncrementalSync = true;
+        } catch (indexErr) {
+          const msg = redactGitError(
+            indexErr instanceof Error ? indexErr.message : String(indexErr),
+            access,
+          );
+          log.warn(
+            `[code-graph] incremental index build failed for ${codeGraphId}, falling back to fresh clone: ${msg}`,
+          );
+          releaseCodeGraphInstance(codeGraphId);
+        }
       }
     }
 
     if (!didIncrementalSync) {
-      // 私有仓重跑：旧目录还在（增量被跳过）→ 先清掉，否则 clone 到非空目录会失败。
-      if (isExistingRepo) {
+      // 旧目录还在 → 先清掉，否则 clone 到非空目录会失败；同时释放旧索引句柄。
+      if (existsSync(dir)) {
+        releaseCodeGraphInstance(codeGraphId);
         try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
       }
       mkdirSync(dir, { recursive: true });
       setInternalStatus("cloning");
       let res;
       try {
-        res = await fetcher.fetch(effectiveUrl, branch, dir, sshOpts);
+        res = await fetcher.fetch(access.cleanUrl, branch, dir, fetchOpts);
       } catch (err) {
-        const raw = err instanceof Error ? err.message : String(err);
+        const raw = redactGitError(err instanceof Error ? err.message : String(err), access);
         // ★ 顺序要紧：先判「分支不存在」，再判认证。
         //
         // 原因：git 在分支找不到时也会输出 `Could not read from remote repository`，
@@ -339,21 +467,22 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
         // 让用户去查公钥 —— 而真正要做的只是改个分支名。
         // （fetcher 层的 explainBranchError 已把分支错误转成带远端分支列表的可行动消息。）
         if (isRemoteBranchMissingError(raw)) {
-          throw err; // 已由 fetcher 包装好，原样透出
+          throw new Error(raw);
         }
         // git 认证/权限错误措辞误导（`could not read Username` = 仓库需要认证），
         // 转成面向用户的提示后再抛，写入 sync_error 供前端展示。
         if (isGitAuthError(raw)) {
-          throw new Error(explainGitAuthError(raw, needsCredential));
+          throw new Error(redactGitError(explainGitAuthError(raw, access.needsCredential), access));
         }
-        throw err;
+        throw new Error(raw);
       }
       version = res.version;
-      // ★ 凭据落地清理：clone 会把带令牌的 URL 写进 .git/config 的 origin。
-      //   不清理等于把用户 PAT 明文留在磁盘上（后续 git fetch 也一直用它）。
-      await sanitizeCloneRemote(dir, stripCredentials(repoUrl), serviceId, codeGraphId);
+      // 防御式脱敏：新路径 clone 传的是 cleanUrl，origin 本就不含凭据；
+      // 仍确保 .git/config 落到干净地址，避免任何遗留令牌驻留磁盘。
+      await sanitizeCloneRemote(dir, access.cleanUrl, serviceId, codeGraphId);
 
       setInternalStatus("indexing");
+      releaseCodeGraphInstance(codeGraphId);
       const instance = await indexProject(dir);
       instancePool.set(codeGraphId, instance);
     }
@@ -373,7 +502,8 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
    * 本地目录构建 worker —— **只建索引，不做任何网络拉取**。
    *
    * 供 `POST /code-graph/build` 使用（设计文档 2026-10-12）：目录内容已就位时
-   * 直接 `indexProject`，也可把 failed 的资源修复为 ready。
+   * 默认增量更新索引（已有有效索引走 cg.sync()），显式 forceFull 才全量重建；
+   * 也可把 failed 的资源修复为 ready。
    *
    * 与 realCodeWorker 的关键差异：没有 clone / fetch / 凭据 / SSRF 任何环节，
    * 因此不会因网络、分支、令牌问题失败 —— 失败只可能是目录本身有问题。
@@ -387,7 +517,9 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
     }
 
     setInternalStatus("indexing");
-    const instance = await indexProject(dir);
+    // 先释放主线程旧的索引句柄，避免 worker 线程写入时与旧连接冲突/指向被替换的 db。
+    releaseCodeGraphInstance(codeGraphId);
+    const instance = await indexProject(dir, { forceFull: ctx.forceFull === true });
     instancePool.set(codeGraphId, instance);
 
     const rawStats = getStats(instance);
@@ -549,6 +681,7 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
         store,
       }),
     credentialStore,
+    resolveRemoteHead,
   });
   autoSyncScheduler.start();
 

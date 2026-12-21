@@ -298,7 +298,10 @@ export function createCodeGraphRoutes(deps: CodeGraphRouteDeps): Hono {
   });
 
   /**
-   * POST /build —— 本地目录构建：**不拉取**，用该资源已有目录的内容重建索引。
+   * POST /build —— 本地目录构建：**不拉取**，用该资源已有目录的内容更新索引。
+   *
+   * 默认增量：索引已初始化且有效时走 CodeGraph.open + cg.sync()；
+   * 仅缺失/损坏/schema 版本不符或显式传 `force_full: true` 时全量重建。
    *
    * 与 /sync 的区别：不 clone/fetch、不需要凭据、不走 SSRF 与协议白名单。
    * 典型用途：目录内容已就位只想重建索引；或把 failed 的资源修复为 ready
@@ -318,7 +321,9 @@ export function createCodeGraphRoutes(deps: CodeGraphRouteDeps): Hono {
     const row = cgService.getById(serviceId, cgId);
     if (!row) return c.json(wrapError(404, "code graph not found"), 404);
 
-    const result = cgService.build(serviceId, row.team_id, cgId, requesterUserId);
+    // 可选 force_full=true（兼容 forceFull）显式强制全量重建索引；默认增量。
+    const forceFull = body.force_full === true || body.forceFull === true;
+    const result = cgService.build(serviceId, row.team_id, cgId, requesterUserId, { forceFull });
     if (result.kind === "not_found") return c.json(wrapError(404, "code graph not found"), 404);
     if (result.kind === "busy") {
       // 并发拒绝：与 /sync 同口径的 409（调用方用 code 判断，不 parse message）。

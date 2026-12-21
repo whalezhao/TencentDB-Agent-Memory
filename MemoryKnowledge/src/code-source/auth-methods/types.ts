@@ -24,6 +24,18 @@ import type { CredentialPayload } from "../types.js";
  */
 export type AuthMethodKind = "bearer" | "basic" | "ssh-key";
 
+/**
+ * HTTPS Git 传输所需的 basic-auth 凭据。
+ *
+ * 用于 `git -c http.extraHeader=Authorization: Basic ...`（实际通过
+ * `GIT_CONFIG_COUNT/KEY_0/VALUE_0` 子进程 env 注入，不落盘）。
+ * `ssh-key` 方式返回 null（私钥走 GIT_SSH_COMMAND）。
+ */
+export interface GitHttpAuth {
+  username: string;
+  password: string;
+}
+
 /** 前端凭据表单里一个字段的描述（i18n key 由前端根据 name 拼）。 */
 export interface CredentialFormField {
   /** 字段名，作为 payload key（见 `AuthMethod.buildCredential` 消费）。 */
@@ -67,4 +79,12 @@ export interface AuthMethod {
    * basic 忽略它，一律用 cred.username。
    */
   buildCloneUrl(repoUrl: string, cred: CredentialPayload, cloneUsername?: string): string;
+
+  /**
+   * 把凭据转成 HTTPS per-command 认证所需的 basic-auth 凭据。
+   *
+   * 返回 null = 该方式不使用 HTTP 头（如 ssh-key）。调用方只在 HTTPS 传输时
+   * 用它构造子进程级 `Authorization` 头，绝不写入 .git/config / URL / 日志。
+   */
+  buildHttpAuth(repoUrl: string, cred: CredentialPayload, cloneUsername?: string): GitHttpAuth | null;
 }

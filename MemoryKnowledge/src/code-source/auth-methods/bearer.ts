@@ -28,4 +28,11 @@ export const bearerAuthMethod: AuthMethod = {
     }
     return injectBasicAuth(repoUrl, { user: cloneUsername, pass: cred.secret });
   },
+
+  buildHttpAuth(_repoUrl, cred, cloneUsername) {
+    if (!cloneUsername) {
+      throw new Error("bearer auth requires provider.cloneUsername (e.g. 'private' / 'x-access-token')");
+    }
+    return { username: cloneUsername, password: cred.secret };
+  },
 };

@@ -15,6 +15,7 @@
 
 import simpleGit, { CleanOptions, ResetMode, type SimpleGit } from "simple-git";
 import type { ISourceFetcher, FetchResult, SourceType, GitFetchOptions } from "./types.js";
+import type { GitHttpAuth } from "../code-source/auth-methods/types.js";
 import { isSshUrl, parseSshHost, buildSshCommand } from "./ssh-options.js";
 import { allowInsecureGitHttp } from "../code-source/clone-url.js";
 
@@ -25,6 +26,70 @@ import { allowInsecureGitHttp } from "../code-source/clone-url.js";
  * 单独抽成常量是为了让「这里开了 unsafe 开关」在代码里只有一处、易于审计。
  */
 const UNSAFE_SSH_COMMAND = { allowUnsafeSshCommand: true } as const;
+
+/**
+ * 放行子进程级 `GIT_CONFIG_COUNT/KEY_0/VALUE_0`（simple-git 的 CVE 防护要求）。
+ *
+ * 只在「HTTPS + 有 per-command httpAuth」分支开启。key 固定为
+ * `http.extraHeader`，value 由 base64(受控 username:secret) 拼成的
+ * `Authorization: Basic ...`，不存在任意 config key/value 注入面。
+ */
+const UNSAFE_HTTP_CONFIG_ENV = { allowUnsafeConfigEnvCount: true } as const;
+
+/**
+ * 构造单次 git 命令的 HTTPS 认证 env（per-command、仅子进程可见）。
+ *
+ * 使用 git 2.31+ 的 `GIT_CONFIG_COUNT/KEY_0/VALUE_0` 等价于在命令行传
+ * `-c http.extraHeader=Authorization: Basic ...`，但不进入 argv、不落盘。
+ * 导出以便测试断言其内容与「不污染 .git/config」。
+ */
+export function buildHttpAuthConfigEnv(auth: GitHttpAuth): Record<string, string> {
+  const basic = Buffer.from(`${auth.username}:${auth.password}`, "utf8").toString("base64");
+  return {
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "http.extraHeader",
+    GIT_CONFIG_VALUE_0: `Authorization: Basic ${basic}`,
+    GIT_TERMINAL_PROMPT: "0",
+  };
+}
+
+/**
+ * simple-git 的 CVE 防护会拦截这些环境变量（除非显式开对应的 unsafe 开关）。
+ * 继承宿主 env 时先剔除，避免宿主里的 GIT_EDITOR 等让正常 clone/fetch 直接被拒；
+ * 本次命令需要的覆盖项随后由受控 overrides 注入。
+ */
+const FILTERED_INHERITED_ENV = new Set([
+  "editor",
+  "git_askpass",
+  "git_config",
+  "git_config_global",
+  "git_config_system",
+  "git_config_count",
+  "git_editor",
+  "git_exec_path",
+  "git_external_diff",
+  "git_pager",
+  "git_proxy_command",
+  "git_template_dir",
+  "git_sequence_editor",
+  "git_ssh",
+  "git_ssh_command",
+  "pager",
+  "prefix",
+  "ssh_askpass",
+]);
+
+/** 合并当前进程 env 与本次 git 命令的受控覆盖项（simple-git 的 env() 是整体替换）。 */
+function childEnv(overrides: Record<string, string>): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (typeof v !== "string") continue;
+    if (FILTERED_INHERITED_ENV.has(k.toLowerCase())) continue;
+    env[k] = v;
+  }
+  Object.assign(env, overrides);
+  return env;
+}
 
 /**
  * 识别 git 认证 / 权限类错误（simple-git 无 TTY，git 交互式询问 Username/Password
@@ -244,8 +309,8 @@ export class GitSourceFetcher implements ISourceFetcher {
 
   async sync(sourceUrl: string, branch: string, localPath: string, opts?: GitFetchOptions): Promise<FetchResult> {
     this.validate(sourceUrl);
-    // ★ 增量同步同样要带 SSH 私钥：`git fetch origin` 走的还是 ssh 传输，
-    //   缺 GIT_SSH_COMMAND 会因为拿不到 key 而认证失败。
+    // ★ 增量同步同样要带认证：`git fetch origin` 走 SSH 时需要 GIT_SSH_COMMAND；
+    //   HTTPS 私仓通过子进程级 http.extraHeader 注入令牌（origin 仍是干净 URL）。
     const git = this.gitFor(sourceUrl, localPath, opts); // baseDir = 已存在的仓库目录
     await git.fetch("origin", branch, { "--depth": 1 });
     await git.reset(ResetMode.HARD, [`origin/${branch}`]);
@@ -254,6 +319,31 @@ export class GitSourceFetcher implements ISourceFetcher {
     await git.clean(CleanOptions.FORCE + CleanOptions.RECURSIVE, ["-e", ".codegraph"]);
     const version = await this.headCommit(localPath);
     return { localPath, version, sourceType: "git" };
+  }
+
+  /**
+   * 探测远端目标分支的 HEAD commit（前 12 位）。用于 auto-sync 跳过无变更仓库。
+   *
+   * 仅执行只读的 `git ls-remote --heads <cleanUrl> refs/heads/<branch>`；
+   * 公开仓 / SSH（GIT_SSH_COMMAND）/ HTTPS 私仓（per-command http.extraHeader）
+   * 统一走 `gitFor()` 的认证路径。分支不存在返回 null。
+   */
+  async remoteHead(sourceUrl: string, branch: string, opts?: GitFetchOptions): Promise<string | null> {
+    this.validate(sourceUrl);
+    const git = this.gitFor(sourceUrl, undefined, opts);
+    const ref = `refs/heads/${branch}`;
+    const out = await git.listRemote(["--heads", sourceUrl, ref]);
+    const lines = (out ?? "")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+    for (const line of lines) {
+      const [sha, refName] = line.split(/\s+/);
+      if (refName === ref && sha && /^[0-9a-f]{7,40}$/i.test(sha)) {
+        return sha.toLowerCase().slice(0, 12);
+      }
+    }
+    return null;
   }
 
   // ── 内部 helper ──
@@ -281,15 +371,22 @@ export class GitSourceFetcher implements ISourceFetcher {
    *                  sync / 读版本时传实际目录作 baseDir。
    */
   private gitFor(sourceUrl: string, localPath?: string, opts?: GitFetchOptions): SimpleGit {
-    if (!isSshUrl(sourceUrl) || !opts?.ssh) {
+    const useSsh = isSshUrl(sourceUrl) && !!opts?.ssh;
+    const useHttp = !isSshUrl(sourceUrl) && !!opts?.httpAuth;
+    if (!useSsh && !useHttp) {
       return localPath ? simpleGit(localPath) : simpleGit();
     }
-    // 放行开关只在这一个分支里开，作用域最小。
+    // 放行开关只在对应认证分支里开，作用域最小；HTTPS 与 SSH 互斥。
+    const unsafe = useSsh ? UNSAFE_SSH_COMMAND : UNSAFE_HTTP_CONFIG_ENV;
     const git = localPath
-      ? simpleGit(localPath, { unsafe: UNSAFE_SSH_COMMAND })
-      : simpleGit({ unsafe: UNSAFE_SSH_COMMAND });
-    // simple-git 无 options.env：用链式 env() 注入，语义等价且是官方支持写法。
-    return git.env({ GIT_SSH_COMMAND: buildSshCommand(opts.ssh) });
+      ? simpleGit(localPath, { unsafe })
+      : simpleGit({ unsafe });
+    const overrides = useSsh
+      ? { GIT_SSH_COMMAND: buildSshCommand(opts!.ssh!) }
+      : buildHttpAuthConfigEnv(opts!.httpAuth!);
+    // simple-git 的 env(obj) 会整体替换子进程环境，这里显式合并 process.env，
+    // 保证 PATH/HOME 等基础环境不丢失。
+    return git.env(childEnv(overrides));
   }
 
   /** 协议白名单：https / ssh（scp 写法与 ssh:// 标准写法）；http 仅在显式开关下放行。 */

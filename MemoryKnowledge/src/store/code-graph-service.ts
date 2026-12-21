@@ -48,6 +48,8 @@ export interface CodeGraphBuildContext {
    * 取 `owner_user_id ?? user_id`；两者都缺时为空串（worker 据此报「未配置 SSH 公钥」）。
    */
   ownerUserId?: string;
+  /** 显式强制全量重建索引（本地构建可选参数；默认 false=增量优先）。 */
+  forceFull?: boolean;
 }
 
 export interface CodeGraphBuildResult {
@@ -79,6 +81,20 @@ export interface BuildOptions {
    * 不接受任何外部传入路径（无路径穿越面，见设计文档 §4）。
    */
   fromLocalDir?: boolean;
+  /** 显式强制全量重建索引（仅本地 build 入口暴露；默认增量）。 */
+  forceFull?: boolean;
+}
+
+/**
+ * sync 触发来源：自动同步（auto-sync 调度器，已做过远端 commit 变更检测）
+ * 与手动 sync（管控显式触发，即使远端 commit 相同也强制重建）。
+ * 用于审计 detail 区分，不改变 busy/not_found 等返回语义。
+ */
+export type SyncTrigger = "manual" | "auto";
+
+export interface SyncOptions {
+  /** 默认 "manual"。 */
+  trigger?: SyncTrigger;
 }
 
 /**
@@ -240,14 +256,26 @@ export class CodeGraphService {
     return this.store.updateCodeGraphMeta(serviceId, codeGraphId, patch);
   }
 
-  /** 重新拉取 + 重建（管控显式触发）。memory/team 不匹配返回 not_found；pending/processing 返回 busy。 */
-  sync(serviceId: string, teamId: string, codeGraphId: string, requesterUserId?: string): SyncResult {
+  /**
+   * 重新拉取 + 重建。memory/team 不匹配返回 not_found；pending/processing 返回 busy。
+   *
+   * 手动触发（默认 trigger="manual"）**始终强制入队**，不比较远端 commit；
+   * auto-sync 调度器在调用前已做远端变更检测，并传 trigger="auto" 以区分审计。
+   */
+  sync(
+    serviceId: string,
+    teamId: string,
+    codeGraphId: string,
+    requesterUserId?: string,
+    opts?: SyncOptions,
+  ): SyncResult {
     const row = this.store.getCodeGraph(serviceId, teamId, codeGraphId);
     if (!row) return { kind: "not_found" };
     // 并发拒绝：正在排队/执行中直接拒绝，不覆盖状态、不重复入队、不写 audit。
     if (row.status === "pending" || row.status === "processing") {
       return { kind: "busy", status: row.status, step: row.internal_status };
     }
+    const trigger: SyncTrigger = opts?.trigger ?? "manual";
     const nextVersion = row.version + 1;
     this.store.updateCodeGraphStatus(serviceId, codeGraphId, {
       status: "pending",
@@ -255,7 +283,12 @@ export class CodeGraphService {
       sync_error: null,
       version: nextVersion,
     });
-    this.audit({ ...row, version: nextVersion }, "ingest", "manual sync", requesterUserId);
+    this.audit(
+      { ...row, version: nextVersion },
+      "ingest",
+      trigger === "auto" ? "auto sync" : "manual sync",
+      requesterUserId,
+    );
     const fresh = this.store.getCodeGraph(serviceId, teamId, codeGraphId);
     if (fresh) this.enqueueBuild(fresh);
     return fresh ? { kind: "ok", row: fresh } : { kind: "not_found" };
@@ -271,7 +304,13 @@ export class CodeGraphService {
    * 用途：① 目录内容已就位、只想重建索引；② 把 failed 的资源修复为 ready
    * （成功分支无条件写 ready + 清 sync_error，对原状态无要求，见设计文档 §3.3）。
    */
-  build(serviceId: string, teamId: string, codeGraphId: string, requesterUserId?: string): BuildResult {
+  build(
+    serviceId: string,
+    teamId: string,
+    codeGraphId: string,
+    requesterUserId?: string,
+    opts?: { forceFull?: boolean },
+  ): BuildResult {
     const row = this.store.getCodeGraph(serviceId, teamId, codeGraphId);
     if (!row) return { kind: "not_found" };
     // 并发拒绝：与 sync 同口径。
@@ -282,6 +321,7 @@ export class CodeGraphService {
     if (!this.isNonEmptyDir(this.dirFor(serviceId, teamId, codeGraphId))) {
       return { kind: "empty_dir" };
     }
+    const forceFull = opts?.forceFull === true;
     const nextVersion = row.version + 1;
     this.store.updateCodeGraphStatus(serviceId, codeGraphId, {
       status: "pending",
@@ -289,9 +329,14 @@ export class CodeGraphService {
       sync_error: null,
       version: nextVersion,
     });
-    this.audit({ ...row, version: nextVersion }, "ingest", "build from local dir", requesterUserId);
+    this.audit(
+      { ...row, version: nextVersion },
+      "ingest",
+      forceFull ? "full rebuild from local dir" : "build from local dir",
+      requesterUserId,
+    );
     const fresh = this.store.getCodeGraph(serviceId, teamId, codeGraphId);
-    if (fresh) this.enqueueBuild(fresh, { fromLocalDir: true });
+    if (fresh) this.enqueueBuild(fresh, { fromLocalDir: true, forceFull });
     return fresh ? { kind: "ok", row: fresh } : { kind: "not_found" };
   }
 
@@ -449,6 +494,7 @@ export class CodeGraphService {
         setInternalStatus: (s) =>
           this.store.updateCodeGraphStatus(serviceId, codeGraphId, { status: "processing", internal_status: s }),
         ownerUserId,
+        forceFull: opts?.forceFull === true,
       });
       // 结束前检查点：processing 期间被删 → 跳过 ready/audit/回调，做幂等收尾清理。
       if (this.isDeleted(serviceId, codeGraphId)) {
