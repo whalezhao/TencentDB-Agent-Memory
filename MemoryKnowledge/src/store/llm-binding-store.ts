@@ -17,12 +17,75 @@
  * env (single source of truth, see resolveLlmConfig).
  */
 
-import { readFileSync, writeFileSync, mkdirSync, renameSync, chmodSync, unlinkSync } from "node:fs";
+import {
+  readFileSync,
+  writeFileSync,
+  mkdirSync,
+  renameSync,
+  chmodSync,
+  unlinkSync,
+  openSync,
+  closeSync,
+  statSync,
+} from "node:fs";
 import { dirname } from "node:path";
 import { eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { llmBinding } from "../db/schema.js";
 import type { LlmConfig } from "../config.js";
+import { createLogger } from "../logger.js";
+
+const log = createLogger("llm-binding-store");
+const SIDECAR_WRITE_RETRIES = 3;
+const SIDECAR_LOCK_TIMEOUT_MS = 2_000;
+const SIDECAR_LOCK_STALE_MS = 10_000;
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** Serialize sidecar read-modify-write across processes via an exclusive lock file. */
+function withSidecarLock(path: string, fn: () => void): void {
+  const lockPath = `${path}.lock`;
+  mkdirSync(dirname(path), { recursive: true });
+  const startedAt = Date.now();
+  let acquired = false;
+  while (!acquired) {
+    try {
+      const fd = openSync(lockPath, "wx", 0o600);
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+      acquired = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > SIDECAR_LOCK_STALE_MS) {
+          unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        /* lock vanished or unreadable */
+      }
+      if (Date.now() - startedAt >= SIDECAR_LOCK_TIMEOUT_MS) {
+        throw new Error(`timed out waiting for llm binding sidecar lock: ${lockPath}`);
+      }
+      sleepSync(10);
+    }
+  }
+  try {
+    fn();
+  } finally {
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      /* lock already gone */
+    }
+  }
+}
 
 export type LlmBindingMode = "proxy" | "byo";
 
@@ -120,24 +183,38 @@ export function createLlmBindingStore(db: Db, opts?: LlmBindingStoreOptions): IL
   const writeSidecar = (all: Record<string, RerankSidecarEntry>): void => {
     memorySidecar = all;
     if (!sidecarPath) return;
-    const tmp = `${sidecarPath}.${process.pid}.${Date.now()}.${Math.floor(Math.random() * 1e9)}.tmp`;
-    try {
-      mkdirSync(dirname(sidecarPath), { recursive: true });
-      // 0600 + temp-file rename: secrets stay private and concurrent readers
-      // never observe a partially written JSON file.
-      writeFileSync(tmp, JSON.stringify(all, null, 2), { encoding: "utf-8", mode: 0o600 });
-      chmodSync(tmp, 0o600);
-      renameSync(tmp, sidecarPath);
-      sidecarDirty = false;
-    } catch {
-      /* best-effort persistence; keep in-memory fallback readable */
-      sidecarDirty = true;
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= SIDECAR_WRITE_RETRIES; attempt++) {
+      const tmp = `${sidecarPath}.${process.pid}.${Date.now()}.${Math.floor(Math.random() * 1e9)}.tmp`;
       try {
-        unlinkSync(tmp);
-      } catch {
-        /* temp file may not exist */
+        mkdirSync(dirname(sidecarPath), { recursive: true });
+        // 0600 + temp-file rename: secrets stay private and concurrent readers
+        // never observe a partially written JSON file.
+        writeFileSync(tmp, JSON.stringify(all, null, 2), { encoding: "utf-8", mode: 0o600 });
+        chmodSync(tmp, 0o600);
+        renameSync(tmp, sidecarPath);
+        sidecarDirty = false;
+        return;
+      } catch (err) {
+        lastError = err;
+        try {
+          unlinkSync(tmp);
+        } catch {
+          /* temp file may not exist */
+        }
+        if (attempt < SIDECAR_WRITE_RETRIES) sleepSync(5 * attempt);
       }
     }
+    // Keep the in-memory copy readable, but report the failure instead of
+    // pretending persistence succeeded.
+    sidecarDirty = true;
+    log.error("llm binding rerank sidecar write failed", {
+      path: sidecarPath,
+      error: String(lastError),
+    });
+    throw new Error(`failed to persist llm binding sidecar ${sidecarPath}: ${String(lastError)}`, {
+      cause: lastError,
+    });
   };
   const mergeSidecar = (row: LlmBindingRow, all: Record<string, RerankSidecarEntry>): LlmBindingRow => {
     const sc = all[row.service_id];
@@ -199,65 +276,74 @@ export function createLlmBindingStore(db: Db, opts?: LlmBindingStoreOptions): IL
         enabled: input.enabled === false ? 0 : 1,
         updatedAt: now,
       };
-      const scExisting = readSidecar()[serviceId] ?? {};
       const hasRerankInput =
         input.rerank_base_url !== undefined ||
         input.rerank_api_key !== undefined ||
         input.rerank_model !== undefined ||
         input.rerank_enabled !== undefined;
-      let pendingSidecar: { all: Record<string, RerankSidecarEntry>; entry: RerankSidecarEntry } | null = null;
-      if (hasRerankInput) {
-        const all = readSidecar();
-        const normStr = (v: string | null | undefined): string | null =>
-          v === undefined || v === null || v.trim() === "" ? null : v;
-        const prevBaseUrl = normStr(scExisting.rerank_base_url);
-        const nextBaseUrl =
-          input.rerank_base_url !== undefined ? normStr(input.rerank_base_url) : prevBaseUrl;
-        const baseUrlChanged = nextBaseUrl !== prevBaseUrl;
-        let nextKey: string | null;
-        if (input.rerank_api_key !== undefined) {
-          // Explicit null/empty clears the key.
-          nextKey = normStr(input.rerank_api_key);
-        } else if (baseUrlChanged || nextBaseUrl === null) {
-          // Never reuse the old endpoint's key for a different endpoint; the
-          // caller must explicitly provide a key when changing base_url.
-          nextKey = null;
-        } else {
-          nextKey = normStr(scExisting.rerank_api_key);
+      const applyUpsert = (): void => {
+        let pendingSidecar: { all: Record<string, RerankSidecarEntry>; entry: RerankSidecarEntry } | null = null;
+        if (hasRerankInput) {
+          // Re-read inside the lock so concurrent writers' entries for other
+          // services are preserved and merge semantics use the latest sidecar.
+          const all = readSidecar();
+          const current = all[serviceId] ?? {};
+          const normStr = (v: string | null | undefined): string | null =>
+            v === undefined || v === null || v.trim() === "" ? null : v;
+          const prevBaseUrl = normStr(current.rerank_base_url);
+          const nextBaseUrl =
+            input.rerank_base_url !== undefined ? normStr(input.rerank_base_url) : prevBaseUrl;
+          const baseUrlChanged = nextBaseUrl !== prevBaseUrl;
+          let nextKey: string | null;
+          if (input.rerank_api_key !== undefined) {
+            // Explicit null/empty clears the key.
+            nextKey = normStr(input.rerank_api_key);
+          } else if (baseUrlChanged || nextBaseUrl === null) {
+            // Never reuse the old endpoint's key for a different endpoint; the
+            // caller must explicitly provide a key when changing base_url.
+            nextKey = null;
+          } else {
+            nextKey = normStr(current.rerank_api_key);
+          }
+          const sc: RerankSidecarEntry = {
+            rerank_base_url: nextBaseUrl,
+            rerank_api_key: nextKey,
+            rerank_model:
+              input.rerank_model !== undefined
+                ? normStr(input.rerank_model)
+                : normStr(current.rerank_model),
+            rerank_enabled: input.rerank_enabled !== undefined ? input.rerank_enabled : current.rerank_enabled,
+          };
+          all[serviceId] = sc;
+          pendingSidecar = { all, entry: sc };
         }
-        const sc: RerankSidecarEntry = {
-          rerank_base_url: nextBaseUrl,
-          rerank_api_key: nextKey,
-          rerank_model:
-            input.rerank_model !== undefined
-              ? normStr(input.rerank_model)
-              : normStr(scExisting.rerank_model),
-          rerank_enabled: input.rerank_enabled !== undefined ? input.rerank_enabled : scExisting.rerank_enabled,
-        };
-        all[serviceId] = sc;
-        pendingSidecar = { all, entry: sc };
+        db.insert(llmBinding)
+          .values(values)
+          .onConflictDoUpdate({
+            target: llmBinding.serviceId,
+            set: {
+              mode: values.mode,
+              proxyBaseUrl: values.proxyBaseUrl,
+              apiKey: values.apiKey,
+              baseUrl: values.baseUrl,
+              embeddingBaseUrl: values.embeddingBaseUrl,
+              embeddingApiKey: values.embeddingApiKey,
+              embeddingModel: values.embeddingModel,
+              embeddingDimensions: values.embeddingDimensions,
+              enabled: values.enabled,
+              updatedAt: values.updatedAt,
+            },
+          })
+          .run();
+        // Write sidecar only after the DB row commits so a DB failure leaves no
+        // orphan sidecar entry.
+        if (pendingSidecar) writeSidecar(pendingSidecar.all);
+      };
+      if (sidecarPath && hasRerankInput) {
+        withSidecarLock(sidecarPath, applyUpsert);
+      } else {
+        applyUpsert();
       }
-      db.insert(llmBinding)
-        .values(values)
-        .onConflictDoUpdate({
-          target: llmBinding.serviceId,
-          set: {
-            mode: values.mode,
-            proxyBaseUrl: values.proxyBaseUrl,
-            apiKey: values.apiKey,
-            baseUrl: values.baseUrl,
-            embeddingBaseUrl: values.embeddingBaseUrl,
-            embeddingApiKey: values.embeddingApiKey,
-            embeddingModel: values.embeddingModel,
-            embeddingDimensions: values.embeddingDimensions,
-            enabled: values.enabled,
-            updatedAt: values.updatedAt,
-          },
-        })
-        .run();
-      // Write sidecar only after the DB row commits so a DB failure leaves no
-      // orphan sidecar entry.
-      if (pendingSidecar) writeSidecar(pendingSidecar.all);
       return this.get(serviceId)!;
     },
 
@@ -367,6 +453,8 @@ export function resolveLlmConfig(
     | "rerankFusion"
     | "rerankBaseWeight"
     | "rerankLlmWeight"
+    | "rerankHybridSafe"
+    | "rerankHybridGateScore"
   > => {
     if (b?.rerank_base_url) {
       return {
@@ -381,6 +469,8 @@ export function resolveLlmConfig(
         rerankFusion: fallback.rerankFusion,
         rerankBaseWeight: fallback.rerankBaseWeight,
         rerankLlmWeight: fallback.rerankLlmWeight,
+        rerankHybridSafe: fallback.rerankHybridSafe,
+        rerankHybridGateScore: fallback.rerankHybridGateScore,
       };
     }
     return {
@@ -395,6 +485,8 @@ export function resolveLlmConfig(
       rerankFusion: fallback.rerankFusion,
       rerankBaseWeight: fallback.rerankBaseWeight,
       rerankLlmWeight: fallback.rerankLlmWeight,
+      rerankHybridSafe: fallback.rerankHybridSafe,
+      rerankHybridGateScore: fallback.rerankHybridGateScore,
     };
   };
 
@@ -411,6 +503,11 @@ export function resolveLlmConfig(
     | "rewriteKeywordTailReplace"
     | "rewriteKeywordFusion"
     | "rewriteKeywordGateScore"
+    | "entityPprSeedWeight"
+    | "entityPprSeedTopK"
+    | "entityPprStructuralFilter"
+    | "entityPprDepth1Boost"
+    | "entityPprPageSeedWeight"
   > => ({
     rewriteEnabled: fallback.rewriteEnabled,
     rewriteMode: fallback.rewriteMode,
@@ -421,6 +518,11 @@ export function resolveLlmConfig(
     rewriteKeywordTailReplace: fallback.rewriteKeywordTailReplace,
     rewriteKeywordFusion: fallback.rewriteKeywordFusion,
     rewriteKeywordGateScore: fallback.rewriteKeywordGateScore,
+    entityPprSeedWeight: fallback.entityPprSeedWeight,
+    entityPprSeedTopK: fallback.entityPprSeedTopK,
+    entityPprStructuralFilter: fallback.entityPprStructuralFilter,
+    entityPprDepth1Boost: fallback.entityPprDepth1Boost,
+    entityPprPageSeedWeight: fallback.entityPprPageSeedWeight,
   });
 
   // Global default when no per-instance binding is usable.

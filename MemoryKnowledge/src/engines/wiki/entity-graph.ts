@@ -585,11 +585,20 @@ export interface EntityVectorSeedHit {
 export function fuseEntityVectorSeeds(
   pageSeeds: GraphSearchSeed[],
   hits: EntityVectorSeedHit[],
-  opts: { topK?: number; weight?: number } = {},
+  opts: { topK?: number; weight?: number; pageWeight?: number } = {},
 ): GraphSearchSeed[] {
-  const byId = new Map<string, number>();
+  const pageWeight =
+    Number.isFinite(opts.pageWeight) && (opts.pageWeight as number) >= 0
+      ? (opts.pageWeight as number)
+      : 1;
+  const rawPage = new Map<string, number>();
   for (const seed of pageSeeds) {
-    byId.set(seed.id, Math.max(byId.get(seed.id) ?? Number.NEGATIVE_INFINITY, seed.score));
+    rawPage.set(seed.id, Math.max(rawPage.get(seed.id) ?? Number.NEGATIVE_INFINITY, seed.score));
+  }
+  // pageWeight=0 → entity/triple seeds only (page seeds excluded entirely).
+  const byId = new Map<string, number>();
+  if (pageWeight > 0) {
+    for (const [id, score] of rawPage) byId.set(id, score * pageWeight);
   }
   const topK = Math.max(0, opts.topK ?? 8);
   const weight = Math.max(0, opts.weight ?? 0.8);
@@ -597,7 +606,10 @@ export function fuseEntityVectorSeeds(
     .filter((h) => Number.isFinite(h.score) && h.score > 0 && !!h.nodeId)
     .sort((a, b) => b.score - a.score || a.nodeId.localeCompare(b.nodeId))
     .slice(0, topK);
-  const maxPage = Math.max(0.000001, ...pageSeeds.map((s) => s.score));
+  let maxPage = 0.000001;
+  for (const seed of rawPage.values()) {
+    if (Number.isFinite(seed) && seed > maxPage) maxPage = seed;
+  }
   const maxHit = selected[0]?.score ?? 0;
   if (maxHit <= 0) return [...byId.entries()].map(([id, score]) => ({ id, score }));
   const base = maxPage * weight;

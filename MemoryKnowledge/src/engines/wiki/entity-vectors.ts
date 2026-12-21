@@ -8,7 +8,7 @@
  * search reads it lazily and ignores it on model/dimension mismatch.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { LRUCache } from "lru-cache";
 import type { EntityEdgeRow } from "./index-db.js";
@@ -79,6 +79,7 @@ interface CachedSidecar {
   size: number;
   model: string;
   dimensions: number;
+  signature: string;
   entries: EntityVectorLoaded[];
 }
 
@@ -107,7 +108,7 @@ export function entityVectorsPath(projectPath: string): string {
  * - triple: one entry per non-mention relation edge source-label-target
  */
 export function collectEntityVectorInputs(
-  pages: WikiPage[],
+  pages: Array<Pick<WikiPage, "id" | "title">>,
   edges: EntityEdgeRow[],
 ): EntityVectorInput[] {
   const pageTitles = new Map<string, string>();
@@ -197,7 +198,7 @@ export function writeEntityVectors(
  */
 export async function generateEntityVectors(
   projectPath: string,
-  pages: WikiPage[],
+  pages: Array<Pick<WikiPage, "id" | "title">>,
   edges: EntityEdgeRow[],
   embedding: EmbeddingConfig | null | undefined,
   opts?: { force?: boolean },
@@ -205,15 +206,20 @@ export async function generateEntityVectors(
   if (!embedding) return { entries: 0, skipped: false, reason: "no-embedding" };
   const inputs = collectEntityVectorInputs(pages, edges);
   const signature = entityVectorSignature(inputs);
-  if (!opts?.force) {
-    const meta = readEntityVectorMeta(projectPath);
-    const modelMatch = meta?.model === embedding.model;
-    const dimsMatch =
-      !(typeof embedding.dimensions === "number" && embedding.dimensions > 0) ||
-      meta?.dimensions === embedding.dimensions;
-    if (meta && modelMatch && dimsMatch && meta.signature === signature) {
-      return { entries: meta.entriesCount, skipped: true, reason: "signature-match" };
-    }
+  const meta = readEntityVectorMeta(projectPath);
+  const modelMatch = meta?.model === embedding.model;
+  const dimsMatch =
+    !(typeof embedding.dimensions === "number" && embedding.dimensions > 0) ||
+    meta?.dimensions === embedding.dimensions;
+  const signatureMatch = !!meta && modelMatch && dimsMatch && meta.signature === signature;
+  if (!opts?.force && signatureMatch) {
+    return { entries: meta.entriesCount, skipped: true, reason: "signature-match" };
+  }
+  // A sidecar with an older signature/model/dimensions is stale. Remove it
+  // before regenerating so a failure or timeout cannot leave old-signature
+  // vectors behind to be used as seeds.
+  if (meta && !signatureMatch) {
+    removeEntityVectors(projectPath);
   }
   if (inputs.length === 0) {
     writeEntityVectors(projectPath, embedding.model, 0, []);
@@ -286,6 +292,42 @@ function decodeBase64Vector(b64: string, dimensions: number): Float32Array | nul
   }
 }
 
+/** Delete the sidecar (used when its signature/model/dimensions are stale). */
+export function removeEntityVectors(projectPath: string): void {
+  const path = entityVectorsPath(projectPath);
+  try {
+    unlinkSync(path);
+  } catch {
+    /* missing file is fine */
+  }
+  cache.delete(path);
+  metaCache.delete(path);
+}
+
+function sidecarSignatureInputs(raw: RawSidecar): EntityVectorInput[] {
+  const entries = Array.isArray(raw.entries) ? raw.entries : [];
+  return entries
+    .filter(
+      (item): item is RawEntry =>
+        !!item &&
+        typeof item.text === "string" &&
+        typeof item.nodeId === "string" &&
+        (item.kind === "entity" || item.kind === "triple"),
+    )
+    .map((e) => ({
+      id: e.id,
+      kind: e.kind,
+      nodeId: e.nodeId,
+      ...(e.relatedNodeId ? { relatedNodeId: e.relatedNodeId } : {}),
+      text: e.text,
+    }));
+}
+
+function sidecarSignature(raw: RawSidecar): string {
+  if (typeof raw.signature === "string" && raw.signature) return raw.signature;
+  return entityVectorSignature(sidecarSignatureInputs(raw));
+}
+
 /** Read only the sidecar metadata/signature without decoding vectors. */
 export function readEntityVectorMeta(projectPath: string): EntityVectorMeta | null {
   const path = entityVectorsPath(projectPath);
@@ -296,26 +338,12 @@ export function readEntityVectorMeta(projectPath: string): EntityVectorMeta | nu
     if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.meta;
     const raw = JSON.parse(readFileSync(path, "utf-8")) as RawSidecar;
     if (raw.version !== SIDECAR_VERSION || !raw.model || !Array.isArray(raw.entries)) return null;
-    const entries = raw.entries.filter(
-      (item): item is RawEntry =>
-        !!item && typeof item.text === "string" && typeof item.nodeId === "string" &&
-        (item.kind === "entity" || item.kind === "triple"),
-    );
-    const signature =
-      typeof raw.signature === "string" && raw.signature
-        ? raw.signature
-        : entityVectorSignature(entries.map((e) => ({
-            id: e.id,
-            kind: e.kind,
-            nodeId: e.nodeId,
-            ...(e.relatedNodeId ? { relatedNodeId: e.relatedNodeId } : {}),
-            text: e.text,
-          })));
+    const signature = sidecarSignature(raw);
     const meta: EntityVectorMeta = {
       model: raw.model,
       dimensions: Number(raw.dimensions) || 0,
       signature,
-      entriesCount: entries.length,
+      entriesCount: sidecarSignatureInputs(raw).length,
     };
     metaCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, meta });
     return meta;
@@ -324,10 +352,32 @@ export function readEntityVectorMeta(projectPath: string): EntityVectorMeta | nu
   }
 }
 
-/** Read and decode the sidecar; missing/corrupt returns null. */
-export function readEntityVectors(projectPath: string): {
+export interface EntityVectorReadExpectation {
+  model?: string;
+  dimensions?: number;
+  /** SHA-256 of the current collectEntityVectorInputs(pages, edges). */
+  signature?: string;
+}
+
+function matchesExpectation(
+  data: { model: string; dimensions: number; signature: string },
+  expected?: EntityVectorReadExpectation,
+): boolean {
+  if (!expected) return true;
+  if (expected.model !== undefined && data.model !== expected.model) return false;
+  if (expected.dimensions !== undefined && data.dimensions !== expected.dimensions) return false;
+  if (expected.signature !== undefined && data.signature !== expected.signature) return false;
+  return true;
+}
+
+/** Read and decode the sidecar; missing/corrupt/mismatched returns null. */
+export function readEntityVectors(
+  projectPath: string,
+  expected?: EntityVectorReadExpectation,
+): {
   model: string;
   dimensions: number;
+  signature: string;
   entries: EntityVectorLoaded[];
 } | null {
   const path = entityVectorsPath(projectPath);
@@ -336,11 +386,19 @@ export function readEntityVectors(projectPath: string): {
     const st = statSync(path);
     const cached = cache.get(path);
     if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-      return { model: cached.model, dimensions: cached.dimensions, entries: cached.entries };
+      if (!matchesExpectation(cached, expected)) return null;
+      return {
+        model: cached.model,
+        dimensions: cached.dimensions,
+        signature: cached.signature,
+        entries: cached.entries,
+      };
     }
     const raw = JSON.parse(readFileSync(path, "utf-8")) as RawSidecar;
     if (raw.version !== SIDECAR_VERSION || !raw.model || !Array.isArray(raw.entries)) return null;
     const dimensions = Number(raw.dimensions) || 0;
+    const signature = sidecarSignature(raw);
+    if (!matchesExpectation({ model: raw.model, dimensions, signature }, expected)) return null;
     const entries: EntityVectorLoaded[] = [];
     for (const item of raw.entries) {
       if (!item || typeof item.text !== "string" || typeof item.nodeId !== "string") continue;
@@ -361,9 +419,10 @@ export function readEntityVectors(projectPath: string): {
       size: st.size,
       model: raw.model,
       dimensions,
+      signature,
       entries,
     });
-    return { model: raw.model, dimensions, entries };
+    return { model: raw.model, dimensions, signature, entries };
   } catch {
     return null;
   }

@@ -89,12 +89,25 @@ export interface LlmConfig {
   rewriteMaxOutputTokens?: number;
   /** Experimental weighted RRF over keyword expansion lists (env LLM_REWRITE_WEIGHTED_FUSION, default false). */
   rewriteWeightedFusion?: boolean;
-  /** Safe keyword gate: first keyword top1 outside baseline top5 replaces rank 5 (env LLM_REWRITE_KEYWORD_TAIL, default true). */
+  /** Safe keyword gate: first keyword top1 outside baseline top5 replaces rank 5 (env LLM_REWRITE_KEYWORD_TAIL, default false). */
   rewriteKeywordTailReplace?: boolean;
   /** Query-level keyword fusion gate (env LLM_REWRITE_KEYWORD_FUSION, default true). */
   rewriteKeywordFusion?: boolean;
   /** Baseline BM25 top1 score below which keyword fusion activates (env LLM_REWRITE_KEYWORD_GATE_SCORE, default 11). */
   rewriteKeywordGateScore?: number;
+  /**
+   * Hybrid rerank safety: when hybrid fusion + rerank succeed, keep baseline
+   * top-5 and only reorder them unless baseline top1 score is below the gate
+   * (env LLM_RERANK_HYBRID_SAFE, default true; LLM_RERANK_HYBRID_GATE_SCORE, default 12).
+   */
+  rerankHybridSafe?: boolean;
+  rerankHybridGateScore?: number;
+  /** entity-ppr seed/filter tuning (defaults preserve 2b85a9b parity). */
+  entityPprSeedWeight?: number;
+  entityPprSeedTopK?: number;
+  entityPprStructuralFilter?: boolean;
+  entityPprDepth1Boost?: boolean;
+  entityPprPageSeedWeight?: number;
   /** Optional answer endpoint budget / evidence cap. */
   answerEnabled?: boolean;
   answerTimeoutMs?: number;
@@ -345,9 +358,17 @@ export function loadConfig(): ServiceConfig {
       rewriteMaxKeywords: envInt("LLM_REWRITE_MAX_KEYWORDS", 5),
       rewriteMaxOutputTokens: envOptionalInt("LLM_REWRITE_MAX_OUTPUT_TOKENS"),
       rewriteWeightedFusion: envBool("LLM_REWRITE_WEIGHTED_FUSION", false),
-      rewriteKeywordTailReplace: envBool("LLM_REWRITE_KEYWORD_TAIL", true),
+      rewriteKeywordTailReplace: envBool("LLM_REWRITE_KEYWORD_TAIL", false),
       rewriteKeywordFusion: envBool("LLM_REWRITE_KEYWORD_FUSION", true),
       rewriteKeywordGateScore: envNumber("LLM_REWRITE_KEYWORD_GATE_SCORE", 11),
+      rerankHybridSafe: envBool("LLM_RERANK_HYBRID_SAFE", true),
+      rerankHybridGateScore: envNumber("LLM_RERANK_HYBRID_GATE_SCORE", 12),
+      entityPprSeedWeight: envNumber("LLM_ENTITY_PPR_SEED_WEIGHT", 0.8),
+      entityPprSeedTopK:
+        envOptionalInt("LLM_ENTITY_PPR_SEED_TOP_K") ?? envInt("LLM_ENTITY_PPR_SEED_TOPK", 8),
+      entityPprStructuralFilter: envBool("LLM_ENTITY_PPR_STRUCTURAL_FILTER", false),
+      entityPprDepth1Boost: envBool("LLM_ENTITY_PPR_DEPTH1_BOOST", false),
+      entityPprPageSeedWeight: envNumber("LLM_ENTITY_PPR_PAGE_SEED_WEIGHT", 1),
       answerEnabled: envBool("LLM_ANSWER_ENABLED", true),
       answerTimeoutMs: envInt("LLM_ANSWER_TIMEOUT_MS", 30000),
       answerMaxEvidence: envInt("LLM_ANSWER_MAX_EVIDENCE", 8),

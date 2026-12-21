@@ -62,6 +62,18 @@ function defaultTimeoutForMode(mode: RewriteMode): number {
   return mode === "keywords" ? DEFAULT_TIMEOUT_MS : DEFAULT_GENERATIVE_TIMEOUT_MS;
 }
 
+/** One shared abort signal for all retry attempts, so total time stays bounded. */
+function createDeadline(timeoutMs: number): { signal: AbortSignal; dispose: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    const err = new Error(`query rewrite deadline exceeded after ${timeoutMs}ms`);
+    err.name = "TimeoutError";
+    controller.abort(err);
+  }, timeoutMs);
+  timer.unref?.();
+  return { signal: controller.signal, dispose: () => clearTimeout(timer) };
+}
+
 function maxOutputTokensForMode(mode: RewriteMode, cfg: QueryRewriteConfig): number {
   if (mode === "keywords") return KEYWORDS_MAX_OUTPUT_TOKENS;
   const override = cfg.maxOutputTokens;
@@ -85,7 +97,7 @@ export function rewriteFromLlmConfig(llm: LlmConfig | null | undefined): QueryRe
       : {}),
     mode,
     weightedFusion: llm.rewriteWeightedFusion === true,
-    keywordTailReplace: llm.rewriteKeywordTailReplace !== false,
+    keywordTailReplace: llm.rewriteKeywordTailReplace === true,
     keywordFusion: llm.rewriteKeywordFusion !== false,
     keywordGateScore: llm.rewriteKeywordGateScore ?? DEFAULT_REWRITE_KEYWORD_GATE_SCORE,
   };
@@ -192,6 +204,7 @@ export async function rewriteQuery(
   const cached = cache.get(cacheKey);
   if (cached) return [...cached];
 
+  const deadline = createDeadline(timeoutMs);
   try {
     const client = cfg.client ?? (cfg.llm ? createLlmClient(toRawLlmConfig(cfg.llm)) : null);
     if (!client) return [];
@@ -205,19 +218,21 @@ export async function rewriteQuery(
         prompt: `用户问题：${q}\n请输出 JSON 字符串数组。`,
         maxOutputTokens: KEYWORDS_MAX_OUTPUT_TOKENS,
         temperature: 0,
-        abortSignal: AbortSignal.timeout(timeoutMs),
+        abortSignal: deadline.signal,
         label: "wiki-rewrite",
       });
       return parseKeywords(raw, maxKeywords).filter((k) => k.toLowerCase() !== q.toLowerCase());
     };
     // Reasoning models occasionally finish with finish=stop but no visible
-    // keywords; retry once with the same budget before returning empty.
+    // keywords; retry once under the same deadline signal before returning empty.
     let kws = await callOnce();
-    if (kws.length === 0) kws = await callOnce();
+    if (kws.length === 0 && !deadline.signal.aborted) kws = await callOnce();
     if (kws.length > 0) cache.set(cacheKey, [...kws]);
     return kws;
   } catch {
     return [];
+  } finally {
+    deadline.dispose();
   }
 }
 
@@ -285,6 +300,7 @@ export async function expandQuery(
       variants: [...cached.variants],
     };
   }
+  const deadline = createDeadline(timeoutMs);
   try {
     const client = cfg.client ?? (cfg.llm ? createLlmClient(toRawLlmConfig(cfg.llm)) : null);
     if (!client) return { mode, variants: [] };
@@ -297,13 +313,13 @@ export async function expandQuery(
           prompt: `用户问题：${q}\n请写出假设性检索段落。`,
           maxOutputTokens,
           temperature: 0,
-          abortSignal: AbortSignal.timeout(timeoutMs),
+          abortSignal: deadline.signal,
           label: "wiki-rewrite-hyde",
         });
         return parseHydeText(raw);
       };
       let hyde = await callOnce();
-      if (!hyde) hyde = await callOnce();
+      if (!hyde && !deadline.signal.aborted) hyde = await callOnce();
       const result: QueryExpansion = hyde ? { mode, hyde, variants: [] } : { mode, variants: [] };
       if (hyde) expansionCache.set(cacheKey, result);
       return result;
@@ -316,17 +332,19 @@ export async function expandQuery(
         prompt: `用户问题：${q}\n请输出 JSON 字符串数组。`,
         maxOutputTokens,
         temperature: 0,
-        abortSignal: AbortSignal.timeout(timeoutMs),
+        abortSignal: deadline.signal,
         label: "wiki-rewrite-multiquery",
       });
       return parseKeywords(raw, maxItems, 240).filter((k) => k.toLowerCase() !== q.toLowerCase());
     };
     let variants = await callOnce();
-    if (variants.length === 0) variants = await callOnce();
+    if (variants.length === 0 && !deadline.signal.aborted) variants = await callOnce();
     const result: QueryExpansion = { mode, variants };
     if (variants.length > 0) expansionCache.set(cacheKey, { mode, variants: [...variants] });
     return result;
   } catch {
     return { mode, variants: [] };
+  } finally {
+    deadline.dispose();
   }
 }

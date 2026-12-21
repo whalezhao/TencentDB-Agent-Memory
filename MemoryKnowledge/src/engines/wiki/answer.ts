@@ -155,11 +155,20 @@ function isSentenceGrounded(
   const questionTokens = new Set(relevanceTokens(question));
   const tokens = relevanceTokens(sentence).filter((t) => !questionTokens.has(t));
   if (tokens.length === 0) return false;
-  // Every cited item must have substantive lexical overlap with this sentence.
-  return indices.every((i) => {
-    const quote = (citations[i - 1]?.quote ?? "").toLowerCase();
-    return quote.length > 0 && tokens.some((t) => quote.includes(t));
-  });
+  const quotes = indices.map((i) => (citations[i - 1]?.quote ?? "").toLowerCase());
+  if (quotes.some((q) => !q.trim())) return false;
+  const matched = tokens.filter((t) => quotes.some((q) => q.includes(t)));
+  if (matched.length === 0) return false;
+  // Every cited item must support at least one substantive token; a sentence
+  // that cites an unrelated quote is rejected as a whole.
+  if (!quotes.every((q) => tokens.some((t) => q.includes(t)))) return false;
+  // Require substantive claim coverage, not just one coincidental token. Exact
+  // technical acronyms (e.g. LRU) count as a subject keyword when every cited
+  // quote confirms them, which keeps cross-language answers grounded.
+  if (matched.length / tokens.length >= 0.5) return true;
+  const strong = new Set<string>();
+  for (const m of sentence.matchAll(/\b[A-Z][A-Z0-9_]{1,}\b/g)) strong.add(m[0].toLowerCase());
+  return tokens.some((t) => strong.has(t) && quotes.every((q) => q.includes(t)));
 }
 
 function sanitizeRefs(
@@ -169,29 +178,29 @@ function sanitizeRefs(
 ): { answer: string; cited: number[] } {
   const count = citations.length;
   const cited = new Set<number>();
-  // Validate citations per sentence: out-of-range refs are dropped and a
-  // sentence whose citations share no lexical evidence with the cited quotes
-  // loses those refs (guards against prompt-injected / fabricated citations).
-  // Split on CJK/ASCII sentence terminators; keep decimal points (e.g. 3.14) intact.
+  // Validate citations per sentence: sentences without a valid reference, and
+  // sentences whose citations fail grounding, are dropped entirely (no
+  // uncited text survives to fabricate claims). Split on CJK/ASCII sentence
+  // terminators; keep decimal points (e.g. 3.14) intact.
   const parts = answer.split(/(?<=[。！？!?\n])|(?<=\.)(?!\d)/);
   const kept: string[] = [];
   for (const part of parts) {
-    const refs = [...part.matchAll(/\[(\d+)\]/g)]
-      .map((m) => Number(m[1]))
-      .filter((n) => Number.isInteger(n) && n >= 1 && n <= count);
-    let cleanedPart = part.replace(/\[(\d+)\]/g, (_m, d: string) => {
+    if (!part.trim()) continue;
+    const uniqueRefs = [
+      ...new Set(
+        [...part.matchAll(/\[(\d+)\]/g)]
+          .map((m) => Number(m[1]))
+          .filter((n) => Number.isInteger(n) && n >= 1 && n <= count),
+      ),
+    ];
+    if (uniqueRefs.length === 0) continue;
+    const sentence = part.replace(/\[\d+\]/g, " ");
+    if (!isSentenceGrounded(sentence, uniqueRefs, citations, question)) continue;
+    const cleanedPart = part.replace(/\[(\d+)\]/g, (_m, d: string) => {
       const n = Number(d);
       return Number.isInteger(n) && n >= 1 && n <= count ? `[${n}]` : "";
     });
-    const uniqueRefs = [...new Set(refs)];
-    if (uniqueRefs.length > 0) {
-      const sentence = part.replace(/\[\d+\]/g, " ");
-      if (!isSentenceGrounded(sentence, uniqueRefs, citations, question)) {
-        cleanedPart = cleanedPart.replace(/\[\d+\]/g, "");
-      } else {
-        for (const n of uniqueRefs) cited.add(n);
-      }
-    }
+    for (const n of uniqueRefs) cited.add(n);
     kept.push(cleanedPart);
   }
   const cleaned = kept

@@ -377,6 +377,68 @@ describe("rerank", () => {
     }
   });
 
+  it("maps hybrid-safe and entity-ppr env vars with back-compat defaults", () => {
+    const keys = [
+      "LLM_RERANK_HYBRID_SAFE",
+      "LLM_RERANK_HYBRID_GATE_SCORE",
+      "LLM_ENTITY_PPR_SEED_WEIGHT",
+      "LLM_ENTITY_PPR_SEED_TOP_K",
+      "LLM_ENTITY_PPR_PAGE_SEED_WEIGHT",
+      "LLM_ENTITY_PPR_STRUCTURAL_FILTER",
+      "LLM_ENTITY_PPR_DEPTH1_BOOST",
+      "LLM_REWRITE_KEYWORD_TAIL",
+    ] as const;
+    const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    try {
+      for (const k of keys) delete process.env[k];
+      const defaults = loadConfig().llm;
+      expect(defaults.rerankHybridSafe).toBe(true);
+      expect(defaults.rerankHybridGateScore).toBe(12);
+      expect(defaults.entityPprSeedWeight).toBe(0.8);
+      expect(defaults.entityPprSeedTopK).toBe(8);
+      expect(defaults.entityPprPageSeedWeight).toBe(1);
+      expect(defaults.entityPprStructuralFilter).toBe(false);
+      expect(defaults.entityPprDepth1Boost).toBe(false);
+      expect(defaults.rewriteKeywordTailReplace).toBe(false);
+      expect(
+        rerankFromLlmConfig({ ...baseLlm, rerankEnabled: true, rerankBaseUrl: "https://r.example/v1", rerankModel: "m" }),
+      ).toMatchObject({ hybridSafe: true, hybridGateScore: 12 });
+
+      process.env.LLM_RERANK_HYBRID_SAFE = "false";
+      process.env.LLM_RERANK_HYBRID_GATE_SCORE = "3";
+      process.env.LLM_ENTITY_PPR_SEED_WEIGHT = "0.3";
+      process.env.LLM_ENTITY_PPR_SEED_TOP_K = "4";
+      process.env.LLM_ENTITY_PPR_PAGE_SEED_WEIGHT = "0.5";
+      process.env.LLM_ENTITY_PPR_STRUCTURAL_FILTER = "true";
+      process.env.LLM_ENTITY_PPR_DEPTH1_BOOST = "true";
+      process.env.LLM_REWRITE_KEYWORD_TAIL = "true";
+      const env = loadConfig().llm;
+      expect(env.rerankHybridSafe).toBe(false);
+      expect(env.rerankHybridGateScore).toBe(3);
+      expect(env.entityPprSeedWeight).toBe(0.3);
+      expect(env.entityPprSeedTopK).toBe(4);
+      expect(env.entityPprPageSeedWeight).toBe(0.5);
+      expect(env.entityPprStructuralFilter).toBe(true);
+      expect(env.entityPprDepth1Boost).toBe(true);
+      expect(env.rewriteKeywordTailReplace).toBe(true);
+      expect(
+        rerankFromLlmConfig({
+          ...baseLlm,
+          rerankEnabled: true,
+          rerankBaseUrl: "https://r.example/v1",
+          rerankModel: "m",
+          rerankHybridSafe: env.rerankHybridSafe,
+          rerankHybridGateScore: env.rerankHybridGateScore,
+        }),
+      ).toMatchObject({ hybridSafe: false, hybridGateScore: 3 });
+    } finally {
+      for (const k of keys) {
+        if (prev[k] === undefined) delete process.env[k];
+        else process.env[k] = prev[k]!;
+      }
+    }
+  });
+
   it("supports a pluggable listwise fusion hook and repairs its index order", async () => {
     const hits = [
       { id: "a", score: 9 },

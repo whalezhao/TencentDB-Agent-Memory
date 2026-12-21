@@ -164,6 +164,96 @@ describe("search feature integration", () => {
     expect(res.timings?.rerankMs).toBeGreaterThanOrEqual(0);
   });
 
+  it("hybrid-safe rerank freezes baseline top5 on high confidence and uses full order on low confidence", async () => {
+    const { root, dataDir, mgr } = setup();
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const json = JSON.parse(body) as { input: string[] };
+        const data = json.input.map((text, index) => ({
+          index,
+          embedding: [1, text.toLowerCase().includes("alpha") ? 1 : 0.5],
+        }));
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ data }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const embedding: EmbeddingConfig = {
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      model: "mock-embed",
+      dimensions: 2,
+    };
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+      void new Promise<void>((resolve) => server.close(() => resolve()));
+    };
+    for (const [name, body] of [
+      ["delta", "Delta uses SharedWidget for Alpha routing."],
+      ["epsilon", "Epsilon uses SharedWidget for Alpha caching."],
+      ["zeta", "Zeta uses SharedWidget for Alpha logging with many extra words."],
+    ]) {
+      writeFileSync(
+        join(root, "wiki", "concepts", `${name}.md`),
+        buildPage({ type: "concept", title: name, sources: ["spec.md"] }, body),
+      );
+    }
+    await mgr.reindex("w", embedding);
+    const baseline = await mgr.search("w", "Alpha SharedWidget", 3, {
+      embedding,
+      hop: 0,
+    });
+    expect(baseline.results.length).toBe(3);
+    const baselineSet = baseline.results.map((r) => r.path).sort();
+
+    const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)) as { documents: string[] };
+      const results = body.documents
+        .map((_, index) => ({ index, relevance_score: index }))
+        .reverse();
+      return new Response(JSON.stringify({ results }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const rerank = {
+      baseUrl: "https://rerank.example/v1",
+      model: "m",
+      topN: 6,
+      hybridGateScore: 0,
+      fetchImpl: fetchImpl as never,
+    };
+    const safe = await mgr.search("w", "Alpha SharedWidget", 3, {
+      embedding,
+      hop: 0,
+      rerank,
+    });
+    // High-confidence baseline: frozen top5 set, only reordered by rerank.
+    expect(safe.results.map((r) => r.path).sort()).toEqual(baselineSet);
+    expect(safe.results[0].path).not.toBe(baseline.results[0].path);
+
+    // Low-confidence baseline: complete reranked order (gate not met).
+    const low = await mgr.search("w", "Alpha SharedWidget", 3, {
+      embedding,
+      hop: 0,
+      rerank: { ...rerank, hybridGateScore: 1e9 },
+    });
+    expect(low.results[0].path).not.toBe(safe.results[0].path);
+    expect(low.results.map((r) => r.path).sort()).not.toEqual(baselineSet);
+
+    // Explicit opt-out disables the safe freeze.
+    const off = await mgr.search("w", "Alpha SharedWidget", 3, {
+      embedding,
+      hop: 0,
+      rerank: { ...rerank, hybridSafe: false },
+    });
+    expect(off.results.map((r) => r.path)).toEqual(low.results.map((r) => r.path));
+  });
+
   it("supports LLM listwise rerank over rich documents while preserving the score scale", async () => {
     const { root, dataDir, mgr } = setup();
     cleanup = () => {
@@ -253,11 +343,12 @@ describe("search feature integration", () => {
     expect(safePaths.length).toBe(5);
     expect(safe.timings?.rewriteMs).toBeGreaterThanOrEqual(0);
 
-    // Gate disabled via threshold: falls back to tail replacement only.
+    // Gate disabled via threshold and tail replace explicitly enabled: tail replacement only.
     const tailOnly = await mgr.search("w", "needle", 5, {
       embedding: null,
       rewrite: { client: { chat } },
       rewriteKeywordGateScore: 0,
+      rewriteKeywordTailReplace: true,
     });
     const tailPaths = tailOnly.results.map((r) => r.path);
     expect(tailPaths.slice(0, 4)).toEqual(
@@ -936,12 +1027,23 @@ describe("search feature integration", () => {
     expect(defaultRes.results.map((r) => r.path)).toEqual(pprRes.results.map((r) => r.path));
     expect(pprRes.results.map((r) => r.path)).toContain("wiki/index.md");
 
+    // Default structural filter is off (2b85a9b parity): structural pages stay.
+    const entityDefaultRes = await mgr.search("w", "SharedWidget", 5, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      embedding: null,
+      graphMode: "entity-ppr",
+    });
+    expect(entityDefaultRes.results.map((r) => r.path)).toContain("wiki/index.md");
+
     const entityRes = await mgr.search("w", "SharedWidget", 5, {
       hop: 2,
       decay: 0.8,
       minScore: 0.01,
       embedding: null,
       graphMode: "entity-ppr",
+      entityPprStructuralFilter: true,
     });
     const paths = entityRes.results.map((r) => r.path);
     expect(paths).not.toContain("wiki/index.md");

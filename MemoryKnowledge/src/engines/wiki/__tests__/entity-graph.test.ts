@@ -286,6 +286,30 @@ describe("entity graph", () => {
     ]);
   });
 
+  it("fuses entity seeds with configurable weight, topK and page seed weight", () => {
+    const pages = [
+      { id: "p1", score: 10 },
+      { id: "p2", score: 5 },
+    ];
+    const hits = [
+      { kind: "entity" as const, nodeId: "entity:a", score: 0.9 },
+      { kind: "triple" as const, nodeId: "entity:b", relatedNodeId: "entity:c", score: 0.45 },
+      { kind: "entity" as const, nodeId: "entity:d", score: 0.2 },
+    ];
+    const out = fuseEntityVectorSeeds(pages, hits, { topK: 2, weight: 0.5, pageWeight: 0.5 });
+    const m = new Map(out.map((s) => [s.id, s.score]));
+    expect(m.get("p1")).toBe(5);
+    expect(m.get("p2")).toBe(2.5);
+    expect(m.get("entity:a")).toBeCloseTo(5, 5);
+    expect(m.get("entity:b")).toBeCloseTo(2.5, 5);
+    expect(m.get("entity:c")).toBeCloseTo(2.5, 5);
+    expect(m.has("entity:d")).toBe(false);
+
+    const entityOnly = fuseEntityVectorSeeds(pages, hits, { topK: 1, weight: 1, pageWeight: 0 });
+    expect(entityOnly.map((s) => s.id)).toEqual(["entity:a"]);
+    expect(entityOnly[0].score).toBeCloseTo(10, 5);
+  });
+
   it("collects depth-1 pages adjacent to query entities in either direction", () => {
     const g = new Graph({ multi: false, type: "directed" });
     g.addNode("concepts/alpha");
