@@ -44,7 +44,7 @@ const DEFAULT_TIMEOUT_MS = 1500;
 const DEFAULT_GENERATIVE_TIMEOUT_MS = 8000;
 const DEFAULT_MAX_KEYWORDS = 5;
 const DEFAULT_MAX_VARIANTS = 3;
-export const DEFAULT_REWRITE_KEYWORD_GATE_SCORE = 10;
+export const DEFAULT_REWRITE_KEYWORD_GATE_SCORE = 11;
 // Reasoning models spend output tokens on hidden reasoning before the answer.
 // Keywords stay on a short budget; HyDE/multiquery need enough headroom for a
 // reasoning model to finish producing visible text (default 4096, env override).

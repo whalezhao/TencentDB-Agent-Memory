@@ -35,6 +35,7 @@ import {
   buildEntityGraphEdges,
   addWeightedDirectedEdge,
   ensureEntityNode,
+  collectEntityDepth1Pages,
   isEntityNodeId,
   entityPprSearch,
   fuseEntityPprRanked,
@@ -342,6 +343,24 @@ const HIDDEN_TYPES = new Set(["query"]);
 
 /** 结构性文件（wiki 根目录固定页），不算内容孤页。 */
 const STRUCTURAL_IDS = new Set(["index", "schema", "purpose", "log", "overview"]);
+
+/** Entity-ppr only: structural/generic pages are dropped from ranked results. */
+function isEntityPprStructuralPage(meta: PageMeta | undefined): boolean {
+  if (!meta) return false;
+  const type = (meta.type ?? "").trim().toLowerCase();
+  if (STRUCTURAL_IDS.has(type)) return true;
+  const id = (meta.id ?? "").replace(/\\/g, "/").toLowerCase();
+  if (STRUCTURAL_IDS.has(id)) return true;
+  const idSlug = id.split("/").pop() ?? "";
+  if (STRUCTURAL_IDS.has(idSlug)) return true;
+  const rel = (meta.relPath ?? "")
+    .replace(/\\/g, "/")
+    .replace(/^wiki\//i, "")
+    .replace(/\.md$/i, "")
+    .toLowerCase();
+  if (STRUCTURAL_IDS.has(rel)) return true;
+  return STRUCTURAL_IDS.has(rel.split("/").pop() ?? "");
+}
 
 // ── 图谱缓存结构（读时从 index.db 的 graph_edge 临时构建） ──
 
@@ -867,7 +886,7 @@ const RELATED_CAP = 10;
 const EXPANSION_CAP = 200;
 /** RRF weight for BM25 vs vector; lexical strong hits must not be displaced by noisy vector lists. */
 const BM25_RRF_WEIGHT = 2;
-const KEYWORD_REWRITE_RRF_WEIGHT = 0.5;
+const KEYWORD_REWRITE_RRF_WEIGHT = 1;
 
 /**
  * Build the `related` field for one result page (PRD FR-1).
@@ -1708,7 +1727,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
               (keywordFusionEnabled && baselineTop1Score < keywordGateScore));
           if (useKeywordFusion) {
             // Query-level gate: low-confidence baseline BM25 (top1 below the
-            // threshold) fuses original w=2 with each keyword list w=0.5 via
+            // threshold) fuses original w=2 with each keyword list w=1 via
             // RRF, then protects the baseline top1 at index 0.
             const keywordLists: Array<{ ids: string[]; weight: number }> = [];
             for (const cleaned of cleanedKeywords) {
@@ -2168,13 +2187,16 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         const bfsHits = graphMultiHopSearch(pg.graph, seeds, bfsOpts).slice(0, finalLimit);
         // Page-PPR result used as both the default graph mode and the strict
         // floor for explicit entity-ppr (so entity mode never ranks below PPR).
-        const pagePprForQuery = (pure: boolean): GraphSearchHit[] => {
+        const pagePprForQuery = (
+          pure: boolean,
+          hitLimit: number = finalLimit,
+        ): GraphSearchHit[] => {
           const pprAll = pprSearch(pg.digraph, seeds, {
             ...bfsOpts,
             damping: 0.85,
             fallbackGraph: pg.graph,
           });
-          const pprHits = pprAll.slice(0, finalLimit);
+          const pprHits = pprAll.slice(0, hitLimit);
           if (pure) return pprHits;
           // PPR safety + query-aware rerank: if PPR covers the BFS top-K,
           // use its order; otherwise keep the BFS candidate set (no recall
@@ -2199,7 +2221,14 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         if (options.graphMode === "bfs") {
           hits = bfsHits;
         } else if (useEntityPpr) {
-          const pagePprHits = pagePprForQuery(false);
+          const structuralPageIds = new Set<string>();
+          for (const m of metaById.values()) {
+            if (isEntityPprStructuralPage(m)) structuralPageIds.add(m.id);
+          }
+          const pagePprHits = pagePprForQuery(
+            false,
+            finalLimit + structuralPageIds.size + 2,
+          ).filter((h) => !structuralPageIds.has(h.id));
           const visiblePageIds = new Set<string>();
           for (const m of metaById.values()) if (!HIDDEN_TYPES.has(m.type)) visiblePageIds.add(m.id);
           const vectorSeedHits: EntityVectorSeedHit[] = [];
@@ -2225,12 +2254,12 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
           // the primary ranking signal when available.
           const lexicalSeedHits = matchEntityNodesByQuery(pg.entityDigraph, query, {
             tokens,
-            topK: 8,
+            topK: 12,
           });
           const entityPprSeeds = fuseEntityVectorSeeds(
             seeds,
             [...vectorSeedHits, ...lexicalSeedHits],
-            { topK: 8, weight: 0.8 },
+            { topK: 12, weight: 1 },
           );
           const entityHits = entityPprSearch(pg.entityDigraph, entityPprSeeds, {
             ...bfsOpts,
@@ -2238,12 +2267,50 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
             fallbackGraph: pg.graph,
             pageIds: visiblePageIds,
             noFallback: true,
+          }).filter((h) => !structuralPageIds.has(h.id));
+          // Depth-1 pages directly adjacent to query-matched entity nodes get
+          // a bounded small candidate boost (not a global relevance rerank).
+          const queryEntityIds = new Set<string>();
+          for (const h of lexicalSeedHits) {
+            if (isEntityNodeId(h.nodeId)) queryEntityIds.add(h.nodeId);
+          }
+          for (const h of vectorSeedHits) {
+            if (isEntityNodeId(h.nodeId)) queryEntityIds.add(h.nodeId);
+            if (h.relatedNodeId && isEntityNodeId(h.relatedNodeId)) {
+              queryEntityIds.add(h.relatedNodeId);
+            }
+          }
+          const depth1PageIds = collectEntityDepth1Pages(
+            pg.entityDigraph,
+            queryEntityIds,
+            visiblePageIds,
+          );
+          for (const id of structuralPageIds) depth1PageIds.delete(id);
+          // Rank entity-PPR discoveries into top-K while page-PPR remains the
+          // fallback whenever the entity graph yields nothing.
+          hits = fuseEntityPprRanked(pagePprHits, entityHits, finalLimit, {
+            ...(depth1PageIds.size > 0 ? { depth1BoostIds: depth1PageIds } : {}),
           });
-          // Rank entity-PPR discoveries into top-K (no relevance boost) so
-          // query-linked two-hop pages are not append-only; page-PPR remains
-          // the fallback whenever the entity graph yields nothing.
-          hits = fuseEntityPprRanked(pagePprHits, entityHits, finalLimit);
-          if (hits.length === 0) hits = bfsHits;
+          // Structural pages were filtered out; backfill freed slots from BFS
+          // and the original seed order (never re-adding structural pages).
+          if (hits.length < finalLimit) {
+            const seen = new Set(hits.map((h) => h.id));
+            for (const h of bfsHits) {
+              if (hits.length >= finalLimit) break;
+              if (seen.has(h.id) || structuralPageIds.has(h.id)) continue;
+              seen.add(h.id);
+              hits.push(h);
+            }
+            for (const seed of seeds) {
+              if (hits.length >= finalLimit) break;
+              if (seen.has(seed.id) || structuralPageIds.has(seed.id)) continue;
+              seen.add(seed.id);
+              hits.push({ id: seed.id, score: seed.score, hop: 0 });
+            }
+          }
+          if (hits.length === 0) {
+            hits = bfsHits.filter((h) => !structuralPageIds.has(h.id));
+          }
         } else {
           hits = pagePprForQuery(options.graphMode === "ppr-pure");
         }
@@ -2255,6 +2322,9 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       if (hits.length === 0) {
         hits = seeds.slice(0, finalLimit).map((s) => ({ id: s.id, score: s.score, hop: 0 }));
       }
+    }
+    if (options.graphMode === "entity-ppr" && hits.length > 0) {
+      hits = hits.filter((h) => !isEntityPprStructuralPage(metaById.get(h.id)));
     }
 
     // ── Evidence from source chunks (phase 1) ──

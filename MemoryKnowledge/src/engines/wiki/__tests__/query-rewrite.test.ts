@@ -24,7 +24,7 @@ describe("query rewrite", () => {
   it("maps keyword fusion gate defaults and overrides from LlmConfig", () => {
     const defaults = rewriteFromLlmConfig(llm);
     expect(defaults?.keywordFusion).toBe(true);
-    expect(defaults?.keywordGateScore).toBe(10);
+    expect(defaults?.keywordGateScore).toBe(11);
     const custom = rewriteFromLlmConfig({
       ...llm,
       rewriteKeywordFusion: false,

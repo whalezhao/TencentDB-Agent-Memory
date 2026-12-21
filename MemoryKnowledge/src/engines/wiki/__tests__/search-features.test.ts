@@ -889,6 +889,68 @@ describe("search feature integration", () => {
     expect(res.results.some((r) => r.path === "wiki/concepts/beta.md")).toBe(true);
   });
 
+  it("filters structural/generic pages from entity-ppr results but leaves default PPR unchanged", async () => {
+    const { root, dataDir, mgr } = setup();
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    writeFileSync(
+      join(root, "wiki", "index.md"),
+      buildPage(
+        { type: "index", title: "SharedWidget Index", sources: ["spec.md"] },
+        "SharedWidget SharedWidget SharedWidget directory links to everything.",
+      ),
+    );
+    writeFileSync(
+      join(root, "wiki", "overview.md"),
+      buildPage(
+        { type: "overview", title: "SharedWidget Overview", sources: ["spec.md"] },
+        "SharedWidget overview of the wiki.",
+      ),
+    );
+    writeFileSync(
+      join(root, "wiki", "concepts", "index.md"),
+      buildPage(
+        { type: "concept", title: "SharedWidget Concept Index", sources: ["spec.md"] },
+        "SharedWidget concept slug index page.",
+      ),
+    );
+    await mgr.reindex("w");
+
+    const defaultRes = await mgr.search("w", "SharedWidget", 5, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      embedding: null,
+    });
+    const pprRes = await mgr.search("w", "SharedWidget", 5, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      embedding: null,
+      graphMode: "ppr",
+    });
+    // Default graph mode stays on the existing PPR path.
+    expect(defaultRes.results.map((r) => r.path)).toEqual(pprRes.results.map((r) => r.path));
+    expect(pprRes.results.map((r) => r.path)).toContain("wiki/index.md");
+
+    const entityRes = await mgr.search("w", "SharedWidget", 5, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      embedding: null,
+      graphMode: "entity-ppr",
+    });
+    const paths = entityRes.results.map((r) => r.path);
+    expect(paths).not.toContain("wiki/index.md");
+    expect(paths).not.toContain("wiki/overview.md");
+    expect(paths).not.toContain("wiki/concepts/index.md");
+    expect(paths).toContain("wiki/concepts/alpha.md");
+    expect(paths).toContain("wiki/concepts/beta.md");
+  });
+
   it("seeds entity-ppr lexically without embeddings when query names an entity node", async () => {
     const { root, dataDir, mgr } = setup();
     cleanup = () => {

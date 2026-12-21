@@ -484,6 +484,10 @@ export interface EntityPprRankOptions {
   relevance?: Map<string, number>;
   /** Max additive boost in score units; defaults to half the strongest base score. */
   relevanceScale?: number;
+  /** Pages directly adjacent to query-matched entities (depth-1); receive a bounded small boost. */
+  depth1BoostIds?: Set<string>;
+  /** Max additive depth-1 boost in score units; defaults to 10% of the strongest base score. */
+  depth1BoostScale?: number;
 }
 
 export function fuseEntityPprRanked(
@@ -494,7 +498,13 @@ export function fuseEntityPprRanked(
 ): GraphSearchHit[] {
   const max = Math.max(0, limit);
   if (max === 0) return [];
-  if (entityPprHits.length === 0) return pagePprHits.slice(0, max);
+  if (
+    entityPprHits.length === 0 &&
+    !opts.relevance?.size &&
+    !opts.depth1BoostIds?.size
+  ) {
+    return pagePprHits.slice(0, max);
+  }
   const merged = new Map<string, GraphSearchHit>();
   const absorb = (hit: GraphSearchHit): void => {
     const prev = merged.get(hit.id);
@@ -519,13 +529,13 @@ export function fuseEntityPprRanked(
   for (const hit of pagePprHits) absorb(hit);
   for (const hit of entityPprHits) absorb(hit);
   let hits = [...merged.values()];
+  const maxBase = hits.reduce((m, h) => Math.max(m, h.score), 0);
   // Query-aware rerank: promote query-relevant low-PPR two-hop targets, but
   // scale the boost by the remaining headroom below the strongest PPR page so
   // a clearly high-PPR page is never overtaken (and default callers unchanged).
-  if (opts.relevance && opts.relevance.size > 0) {
-    const maxBase = hits.reduce((m, h) => Math.max(m, h.score), 0);
+  if (opts.relevance && opts.relevance.size > 0 && maxBase > 0) {
     const maxRel = hits.reduce((m, h) => Math.max(m, opts.relevance!.get(h.id) ?? 0), 0);
-    if (maxBase > 0 && maxRel > 0) {
+    if (maxRel > 0) {
       const rawScale = opts.relevanceScale ?? maxBase * 0.5;
       const scale = Math.min(Math.max(0, rawScale), maxBase);
       hits = hits.map((h) => {
@@ -533,6 +543,20 @@ export function fuseEntityPprRanked(
         if (relNorm <= 0) return h;
         const headroom = Math.max(0, 1 - h.score / maxBase);
         return { ...h, score: Math.min(maxBase, h.score + scale * relNorm * headroom) };
+      });
+    }
+  }
+  // Depth-1 entity neighbours: bounded small boost using remaining headroom,
+  // never overtaking the strongest base candidate and never re-ranking by
+  // global lexical relevance.
+  if (opts.depth1BoostIds && opts.depth1BoostIds.size > 0 && maxBase > 0) {
+    const rawScale = opts.depth1BoostScale ?? maxBase * 0.1;
+    const scale = Math.min(Math.max(0, rawScale), maxBase);
+    if (scale > 0) {
+      hits = hits.map((h) => {
+        if (!opts.depth1BoostIds!.has(h.id)) return h;
+        const headroom = Math.max(0, 1 - h.score / maxBase);
+        return { ...h, score: Math.min(maxBase, h.score + scale * headroom) };
       });
     }
   }
@@ -711,6 +735,44 @@ export function matchEntityNodesByQuery(
     .sort((a, b) => b.score - a.score || a.nodeId.localeCompare(b.nodeId))
     .slice(0, topK)
     .map((c) => ({ kind: "entity" as const, nodeId: c.nodeId, score: c.score }));
+}
+
+/**
+ * Collect visible pages directly adjacent (depth 1, either direction) to the
+ * given entity nodes in the expanded entity graph. Used by entity-ppr to give
+ * query-linked direct neighbours a bounded small candidate boost.
+ */
+export function collectEntityDepth1Pages(
+  graph: Graph,
+  entityIds: Iterable<string>,
+  pageIds: Set<string>,
+): Set<string> {
+  const pages = new Set<string>();
+  const add = (id: string): void => {
+    if (pageIds.has(id) && !isEntityNodeId(id)) pages.add(id);
+  };
+  for (const entityId of entityIds) {
+    if (!entityId || !graph.hasNode(entityId)) continue;
+    try {
+      for (const nb of graph.outNeighbors(entityId)) add(nb);
+    } catch {
+      /* ignore unsupported direction */
+    }
+    if (graph.type !== "undirected") {
+      try {
+        for (const nb of graph.inNeighbors(entityId)) add(nb);
+      } catch {
+        /* ignore unsupported direction */
+      }
+    } else {
+      try {
+        for (const nb of graph.neighbors(entityId)) add(nb);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return pages;
 }
 
 export { entityDisplayNameFromId };

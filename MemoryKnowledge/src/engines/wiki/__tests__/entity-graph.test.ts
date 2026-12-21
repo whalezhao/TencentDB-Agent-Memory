@@ -2,6 +2,7 @@ import Graph from "graphology";
 import { describe, expect, it } from "vitest";
 import {
   buildEntityGraphEdges,
+  collectEntityDepth1Pages,
   entityNodeId,
   entityPprSearch,
   fuseEntityPprRanked,
@@ -283,6 +284,53 @@ describe("entity graph", () => {
       { id: "b", score: 5, hop: 1 },
       { id: "c", score: 4, hop: 2 },
     ]);
+  });
+
+  it("collects depth-1 pages adjacent to query entities in either direction", () => {
+    const g = new Graph({ multi: false, type: "directed" });
+    g.addNode("concepts/alpha");
+    g.addNode("concepts/beta");
+    g.addNode("concepts/gamma");
+    g.addNode("entity:widget", { entity: true });
+    g.addNode("entity:other", { entity: true });
+    g.addDirectedEdgeWithKey("e1", "concepts/alpha", "entity:widget", { weight: 1 });
+    g.addDirectedEdgeWithKey("e2", "entity:widget", "concepts/beta", { weight: 1 });
+    g.addDirectedEdgeWithKey("e3", "concepts/gamma", "entity:other", { weight: 1 });
+    const pages = collectEntityDepth1Pages(
+      g,
+      ["entity:widget", "entity:missing"],
+      new Set(["concepts/alpha", "concepts/beta", "concepts/gamma"]),
+    );
+    expect([...pages].sort()).toEqual(["concepts/alpha", "concepts/beta"]);
+  });
+
+  it("boosts depth-1 candidates by a bounded small amount without overtaking high-PPR pages", () => {
+    const pagePpr = [
+      { id: "a", score: 10, hop: 0 },
+      { id: "b", score: 5, hop: 1 },
+    ];
+    const entityPpr = [
+      { id: "a", score: 10, hop: 0 },
+      { id: "d", score: 9, hop: 1 },
+      { id: "c", score: 2, hop: 2 },
+    ];
+    const out = fuseEntityPprRanked(pagePpr, entityPpr, 5, {
+      depth1BoostIds: new Set(["b", "c"]),
+    });
+    const byId = new Map(out.map((h) => [h.id, h]));
+    expect(byId.get("b")!.score).toBeGreaterThan(5);
+    expect(byId.get("c")!.score).toBeGreaterThan(2);
+    expect(byId.get("b")!.score).toBeLessThan(9);
+    expect(byId.get("c")!.score).toBeLessThan(9);
+    expect(byId.get("a")!.score).toBe(10);
+    expect(byId.get("d")!.score).toBe(9);
+    expect(out[0].id).toBe("a");
+    // Explicit boost is scaled and still capped at the strongest base score.
+    const strong = fuseEntityPprRanked(pagePpr, entityPpr, 5, {
+      depth1BoostIds: new Set(["c"]),
+      depth1BoostScale: 100,
+    });
+    expect(strong.find((h) => h.id === "c")!.score).toBeLessThanOrEqual(10);
   });
 
   it("keeps BFS candidates in the union and boosts query-relevant pages", () => {

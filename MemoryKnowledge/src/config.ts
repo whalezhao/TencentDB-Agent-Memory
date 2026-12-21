@@ -93,7 +93,7 @@ export interface LlmConfig {
   rewriteKeywordTailReplace?: boolean;
   /** Query-level keyword fusion gate (env LLM_REWRITE_KEYWORD_FUSION, default true). */
   rewriteKeywordFusion?: boolean;
-  /** Baseline BM25 top1 score below which keyword fusion activates (env LLM_REWRITE_KEYWORD_GATE_SCORE, default 10). */
+  /** Baseline BM25 top1 score below which keyword fusion activates (env LLM_REWRITE_KEYWORD_GATE_SCORE, default 11). */
   rewriteKeywordGateScore?: number;
   /** Optional answer endpoint budget / evidence cap. */
   answerEnabled?: boolean;
@@ -347,7 +347,7 @@ export function loadConfig(): ServiceConfig {
       rewriteWeightedFusion: envBool("LLM_REWRITE_WEIGHTED_FUSION", false),
       rewriteKeywordTailReplace: envBool("LLM_REWRITE_KEYWORD_TAIL", true),
       rewriteKeywordFusion: envBool("LLM_REWRITE_KEYWORD_FUSION", true),
-      rewriteKeywordGateScore: envNumber("LLM_REWRITE_KEYWORD_GATE_SCORE", 10),
+      rewriteKeywordGateScore: envNumber("LLM_REWRITE_KEYWORD_GATE_SCORE", 11),
       answerEnabled: envBool("LLM_ANSWER_ENABLED", true),
       answerTimeoutMs: envInt("LLM_ANSWER_TIMEOUT_MS", 30000),
       answerMaxEvidence: envInt("LLM_ANSWER_MAX_EVIDENCE", 8),
