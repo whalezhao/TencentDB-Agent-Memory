@@ -24,6 +24,26 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    id: '2.0.4.5',
+    version: '2.0.4.5',
+    date: '2026-12-21',
+    title: { zh: 'Wiki 检索增强功能默认启用', en: 'Wiki retrieval enhancements enabled by default' },
+    items: [
+      {
+        zh: 'Wiki 检索默认启用智能重排与问题关键词扩展，BM25 关键词检索和混合检索都会使用扩展后的关键词，结果更贴合问题意图。',
+        en: 'Wiki search now enables intelligent reranking and question keyword expansion by default; both BM25 keyword search and hybrid search use the expanded terms for more relevant results.',
+      },
+      {
+        zh: '新增多跳实体图谱检索，能沿着实体之间的关系找到关联内容。',
+        en: 'Multi-hop entity graph retrieval is now available, following relationships between entities to surface related content.',
+      },
+      {
+        zh: '带引用回答保持启用；当证据不足或无法确定时，会明确提示证据不足，而不会猜测作答。',
+        en: 'Cited answers remain enabled; when evidence is insufficient or uncertain, it clearly says there is not enough evidence instead of guessing.',
+      },
+    ],
+  },
+  {
     id: '2.0.4.4',
     version: '2.0.4.4',
     date: '2026-12-14',
