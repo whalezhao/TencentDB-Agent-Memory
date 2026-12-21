@@ -222,6 +222,8 @@ export interface SearchOptions {
   entityPprStructuralFilter?: boolean;
   entityPprDepth1Boost?: boolean;
   entityPprPageSeedWeight?: number;
+  /** Use pre-hybrid BM25 page seeds for entity-ppr graph expansion (default true). */
+  entityPprBm25Seeds?: boolean;
   /** Resolved LLM profile (answer/rewrite chat + rerank binding overrides). */
   llm?: LlmConfig | null;
   /** Optional test/eval injection overrides (take precedence over llm). */
@@ -1745,6 +1747,8 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       options.entityPprDepth1Boost ?? options.llm?.entityPprDepth1Boost ?? false;
     const entityPprPageSeedWeight =
       options.entityPprPageSeedWeight ?? options.llm?.entityPprPageSeedWeight ?? 1;
+    const entityPprBm25Seeds =
+      options.entityPprBm25Seeds ?? options.llm?.entityPprBm25Seeds ?? true;
     const rerankHybridSafe = rerankCfg?.hybridSafe !== false;
     const rerankHybridGateScore = rerankCfg?.hybridGateScore ?? 12;
     /** Multiquery variant BM25 rankings, fused with a lower weight than original. */
@@ -2208,6 +2212,15 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     if (options.seedLimit !== undefined && options.seedLimit > 0) {
       seeds = seeds.slice(0, options.seedLimit);
     }
+    // Baseline BM25 seeds (pre-vector fusion) for entity-ppr graph expansion:
+    // matches the no-embedding path so hybrid vector page seeds cannot dilute
+    // entity/triple graph recall.
+    let entityPprBaselineSeeds = bm25Ranked
+      .map((h) => ({ id: h.id, score: h.score }))
+      .filter((s) => metaById.has(s.id));
+    if (options.seedLimit !== undefined && options.seedLimit > 0) {
+      entityPprBaselineSeeds = entityPprBaselineSeeds.slice(0, options.seedLimit);
+    }
 
     const baselineTop5 = seeds.slice(0, 5).map((s) => ({ ...s }));
     const baselineTop1Score = seeds[0]?.score ?? 0;
@@ -2265,8 +2278,10 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         const pagePprForQuery = (
           pure: boolean,
           hitLimit: number = finalLimit,
+          seedList: Array<{ id: string; score: number }> = seeds,
+          candidateBfsHits: GraphSearchHit[] = bfsHits,
         ): GraphSearchHit[] => {
-          const pprAll = pprSearch(pg.digraph, seeds, {
+          const pprAll = pprSearch(pg.digraph, seedList, {
             ...bfsOpts,
             damping: 0.85,
             fallbackGraph: pg.graph,
@@ -2278,16 +2293,16 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
           // regression) and re-rank it with PPR mass + query title/snippet
           // relevance (so a query-relevant two-hop target can beat BFS order).
           const pprIds = new Set(pprHits.map((h) => h.id));
-          const coversBfs = bfsHits.every((h) => pprIds.has(h.id));
+          const coversBfs = candidateBfsHits.every((h) => pprIds.has(h.id));
           if (coversBfs) return pprHits;
           const relevance = new Map<string, number>();
-          for (const h of bfsHits) {
+          for (const h of candidateBfsHits) {
             const meta = metaById.get(h.id);
             if (!meta) continue;
             relevance.set(h.id, lexicalChunkScore(`${meta.title} ${meta.snippet}`, tokens));
           }
-          const maxSeed = seeds.reduce((m, s) => Math.max(m, s.score), 0);
-          return rerankPprWithQuery(bfsHits, pprAll, relevance, maxSeed * decay);
+          const maxSeed = seedList.reduce((m, s) => Math.max(m, s.score), 0);
+          return rerankPprWithQuery(candidateBfsHits, pprAll, relevance, maxSeed * decay);
         };
         // Explicit opt-in only: default graph expansion stays identical to
         // baseline. entity-ppr fuses query-matched entity/triple vector seeds
@@ -2296,6 +2311,11 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         if (options.graphMode === "bfs") {
           hits = bfsHits;
         } else if (useEntityPpr) {
+          const graphSeeds = entityPprBm25Seeds ? entityPprBaselineSeeds : seeds;
+          const entityBfsHits =
+            graphSeeds === seeds
+              ? bfsHits
+              : graphMultiHopSearch(pg.graph, graphSeeds, bfsOpts).slice(0, finalLimit);
           const structuralPageIds = new Set<string>();
           if (entityPprStructuralFilter) {
             for (const m of metaById.values()) {
@@ -2303,10 +2323,13 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
             }
           }
           const pagePprHits = entityPprStructuralFilter
-            ? pagePprForQuery(false, finalLimit + structuralPageIds.size + 2).filter(
-                (h) => !structuralPageIds.has(h.id),
-              )
-            : pagePprForQuery(false);
+            ? pagePprForQuery(
+                false,
+                finalLimit + structuralPageIds.size + 2,
+                graphSeeds,
+                entityBfsHits,
+              ).filter((h) => !structuralPageIds.has(h.id))
+            : pagePprForQuery(false, finalLimit, graphSeeds, entityBfsHits);
           const visiblePageIds = new Set<string>();
           for (const m of metaById.values()) if (!HIDDEN_TYPES.has(m.type)) visiblePageIds.add(m.id);
           const vectorSeedHits: EntityVectorSeedHit[] = [];
@@ -2350,8 +2373,8 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
             topK: entityPprSeedTopK,
           });
           const seedBase = entityPprStructuralFilter
-            ? seeds.filter((s) => !structuralPageIds.has(s.id))
-            : seeds;
+            ? graphSeeds.filter((s) => !structuralPageIds.has(s.id))
+            : graphSeeds;
           const fusedSeeds = fuseEntityVectorSeeds(seedBase, lexicalSeedHits, {
             topK: entityPprSeedTopK,
             weight: entityPprSeedWeight,
@@ -2421,13 +2444,13 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
             // and the original seed order (never re-adding structural pages).
             if (hits.length < finalLimit) {
               const seen = new Set(hits.map((h) => h.id));
-              for (const h of bfsHits) {
+              for (const h of entityBfsHits) {
                 if (hits.length >= finalLimit) break;
                 if (seen.has(h.id) || structuralPageIds.has(h.id)) continue;
                 seen.add(h.id);
                 hits.push(h);
               }
-              for (const seed of seeds) {
+              for (const seed of graphSeeds) {
                 if (hits.length >= finalLimit) break;
                 if (seen.has(seed.id) || structuralPageIds.has(seed.id)) continue;
                 seen.add(seed.id);
@@ -2437,8 +2460,8 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
           }
           if (hits.length === 0) {
             hits = entityPprStructuralFilter
-              ? bfsHits.filter((h) => !structuralPageIds.has(h.id))
-              : bfsHits;
+              ? entityBfsHits.filter((h) => !structuralPageIds.has(h.id))
+              : entityBfsHits;
           }
         } else {
           hits = pagePprForQuery(options.graphMode === "ppr-pure");

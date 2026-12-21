@@ -516,6 +516,7 @@ export function resolveLlmConfig(
     | "entityPprStructuralFilter"
     | "entityPprDepth1Boost"
     | "entityPprPageSeedWeight"
+    | "entityPprBm25Seeds"
   > => ({
     rewriteEnabled: fallback.rewriteEnabled,
     rewriteMode: fallback.rewriteMode,
@@ -537,6 +538,7 @@ export function resolveLlmConfig(
     entityPprStructuralFilter: fallback.entityPprStructuralFilter,
     entityPprDepth1Boost: fallback.entityPprDepth1Boost,
     entityPprPageSeedWeight: fallback.entityPprPageSeedWeight,
+    entityPprBm25Seeds: fallback.entityPprBm25Seeds,
   });
 
   // Global default when no per-instance binding is usable.

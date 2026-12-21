@@ -388,6 +388,7 @@ describe("rerank", () => {
       "LLM_ENTITY_PPR_PAGE_SEED_WEIGHT",
       "LLM_ENTITY_PPR_STRUCTURAL_FILTER",
       "LLM_ENTITY_PPR_DEPTH1_BOOST",
+      "LLM_ENTITY_PPR_BM25_SEEDS",
       "LLM_REWRITE_KEYWORD_TAIL",
     ] as const;
     const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
@@ -403,6 +404,7 @@ describe("rerank", () => {
       expect(defaults.entityPprPageSeedWeight).toBe(1);
       expect(defaults.entityPprStructuralFilter).toBe(false);
       expect(defaults.entityPprDepth1Boost).toBe(false);
+      expect(defaults.entityPprBm25Seeds).toBe(true);
       expect(defaults.rewriteKeywordTailReplace).toBe(false);
       expect(
         rerankFromLlmConfig({ ...baseLlm, rerankEnabled: true, rerankBaseUrl: "https://r.example/v1", rerankModel: "m" }),
@@ -417,6 +419,7 @@ describe("rerank", () => {
       process.env.LLM_ENTITY_PPR_PAGE_SEED_WEIGHT = "0.5";
       process.env.LLM_ENTITY_PPR_STRUCTURAL_FILTER = "true";
       process.env.LLM_ENTITY_PPR_DEPTH1_BOOST = "true";
+      process.env.LLM_ENTITY_PPR_BM25_SEEDS = "false";
       process.env.LLM_REWRITE_KEYWORD_TAIL = "true";
       const env = loadConfig().llm;
       expect(env.rerankHybridSafe).toBe(false);
@@ -428,6 +431,7 @@ describe("rerank", () => {
       expect(env.entityPprPageSeedWeight).toBe(0.5);
       expect(env.entityPprStructuralFilter).toBe(true);
       expect(env.entityPprDepth1Boost).toBe(true);
+      expect(env.entityPprBm25Seeds).toBe(false);
       expect(env.rewriteKeywordTailReplace).toBe(true);
       expect(
         rerankFromLlmConfig({

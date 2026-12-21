@@ -1023,6 +1023,91 @@ describe("search feature integration", () => {
     expect(res.results.some((r) => r.path === "wiki/concepts/alpha.md")).toBe(true);
   });
 
+  it("uses baseline BM25 page seeds for entity-ppr expansion when embedding is enabled", async () => {
+    const { root, dataDir, mgr } = setup();
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const json = JSON.parse(body) as { input: string[] };
+        const data = json.input.map((text, index) => {
+          const lower = text.toLowerCase();
+          const exact =
+            lower.includes("sharedwidget routing") || lower.includes("vectoronly");
+          return { index, embedding: [exact ? 1 : 0.2, 0, 0.1] };
+        });
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ data }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const embedding: EmbeddingConfig = {
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      model: "mock-embed",
+      dimensions: 3,
+    };
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+      void new Promise<void>((resolve) => server.close(() => resolve()));
+    };
+    // Vector-only distractor page: no query terms in BM25, links to Gamma.
+    writeFileSync(
+      join(root, "raw", "sources", "vectoronly.md"),
+      "Zeta vectoronly content linked to Gamma.",
+    );
+    writeFileSync(
+      join(root, "wiki", "concepts", "zeta.md"),
+      buildPage(
+        { type: "concept", title: "Zeta", sources: ["vectoronly.md"] },
+        "Vectoronly links to [[Gamma]].",
+      ),
+    );
+    await mgr.reindex("w", embedding);
+    const analysis =
+      '```json\n{"entities":[{"name":"SharedWidget","type":"component"}],"relations":[{"source":"Alpha","target":"SharedWidget","label":"uses","kind":"uses"}]}\n```';
+    await mgr.backfillEntityGraph("w", llm, {
+      llm: { chat: vi.fn(async () => analysis) } as never,
+    });
+    const baseOpts = {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 3,
+      graphMode: "entity-ppr" as const,
+      entityPprVectorSeedWeight: 0,
+    };
+    const noEmbedding = await mgr.search("w", "SharedWidget routing", 10, {
+      ...baseOpts,
+      embedding: null,
+    });
+    const embedded = await mgr.search("w", "SharedWidget routing", 10, {
+      ...baseOpts,
+      embedding,
+    });
+    expect(embedded.results.map((r) => r.path)).toEqual(
+      noEmbedding.results.map((r) => r.path),
+    );
+    expect(embedded.results.map((r) => r.score)).toEqual(
+      noEmbedding.results.map((r) => r.score),
+    );
+    // Disabling the BM25-seed path lets the vector-only page seed the graph
+    // and pull its linked Gamma page into results.
+    const hybridSeeds = await mgr.search("w", "SharedWidget routing", 10, {
+      ...baseOpts,
+      embedding,
+      entityPprBm25Seeds: false,
+    });
+    expect(hybridSeeds.results.some((r) => r.path === "wiki/concepts/gamma.md")).toBe(
+      true,
+    );
+    expect(embedded.results.some((r) => r.path === "wiki/concepts/gamma.md")).toBe(
+      false,
+    );
+  });
+
   it("filters structural/generic pages from entity-ppr results but leaves default PPR unchanged", async () => {
     const { root, dataDir, mgr } = setup();
     cleanup = () => {

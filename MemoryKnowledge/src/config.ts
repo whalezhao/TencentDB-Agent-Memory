@@ -121,6 +121,7 @@ export interface LlmConfig {
   entityPprStructuralFilter?: boolean;
   entityPprDepth1Boost?: boolean;
   entityPprPageSeedWeight?: number;
+  entityPprBm25Seeds?: boolean;
   /** Optional answer endpoint budget / evidence cap. */
   answerEnabled?: boolean;
   answerTimeoutMs?: number;
@@ -392,6 +393,7 @@ export function loadConfig(): ServiceConfig {
       entityPprStructuralFilter: envBool("LLM_ENTITY_PPR_STRUCTURAL_FILTER", false),
       entityPprDepth1Boost: envBool("LLM_ENTITY_PPR_DEPTH1_BOOST", false),
       entityPprPageSeedWeight: envNumber("LLM_ENTITY_PPR_PAGE_SEED_WEIGHT", 1),
+      entityPprBm25Seeds: envBool("LLM_ENTITY_PPR_BM25_SEEDS", true),
       answerEnabled: envBool("LLM_ANSWER_ENABLED", true),
       answerTimeoutMs: envInt("LLM_ANSWER_TIMEOUT_MS", 30000),
       answerMaxEvidence: envInt("LLM_ANSWER_MAX_EVIDENCE", 8),
