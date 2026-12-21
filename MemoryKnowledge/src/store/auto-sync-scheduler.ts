@@ -25,7 +25,7 @@
 
 import { createLogger } from "../logger.js";
 import type { CodeGraphService, SyncResult } from "./code-graph-service.js";
-import type { IKnowledgeStore } from "./types.js";
+import type { CodeGraphRow, IKnowledgeStore } from "./types.js";
 import { toCodeGraphTarget, toWikiTarget, type SyncTarget } from "./auto-sync-target.js";
 import type { ICredentialStore, SourceCredential } from "../source-auth/types.js";
 
@@ -40,6 +40,11 @@ export interface AutoSyncConfig {
   scanIntervalMs: number;
   /** 全局最大并发同步数（= worker 数量）。默认 3。 */
   maxConcurrentSyncs: number;
+  /**
+   * 启动首扫的错峰窗口（毫秒）。所有候选按仓均匀分散在该窗口内，
+   * 默认 min(scanIntervalMs, 5min)；测试可显式传小值。
+   */
+  startupStaggerWindowMs?: number;
 }
 
 const MIN_MS = 60 * 1000;
@@ -85,6 +90,12 @@ export interface AutoSyncSchedulerDeps {
   wikiImporter?: WikiImporter;
   /** 外部来源凭据存储；未注入时 wiki 同步目标一律跳过。 */
   credentialStore?: ICredentialStore;
+  /**
+   * 探测 code-graph 目标远端分支 HEAD（前 12 位，与 commit_hash 对齐）。
+   * 返回 null 表示分支不可用；抛异常表示检测失败 —— 两者都保守走正常 sync。
+   * 未注入时不做变更检测（保守：所有候选都入队）。
+   */
+  resolveRemoteHead?: (row: CodeGraphRow) => Promise<string | null>;
 }
 
 export interface AutoSyncStatus {
@@ -104,10 +115,15 @@ export class AutoSyncScheduler {
   private readonly config: AutoSyncConfig;
   private readonly wikiImporter?: WikiImporter;
   private readonly credentialStore?: ICredentialStore;
+  private readonly resolveRemoteHead?: (row: CodeGraphRow) => Promise<string | null>;
 
   /** 启动延迟 + 周期 scan 的 timer。 */
   private startupTimer: ReturnType<typeof setTimeout> | null = null;
   private scanTimer: ReturnType<typeof setInterval> | null = null;
+  /** 启动首扫错峰 timer（key = target.key，stop 时统一清理）。 */
+  private readonly staggerTimers = new Map<ReturnType<typeof setTimeout>, string>();
+  /** 已预约错峰、尚未入队的 key（stop 时归还 inFlight）。 */
+  private readonly scheduledKeys = new Set<string>();
   /** worker 空转 sleep 的 timer 集合（stop 时统一清理）。 */
   private readonly workerSleepTimers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -130,6 +146,7 @@ export class AutoSyncScheduler {
     this.config = deps.config;
     this.wikiImporter = deps.wikiImporter;
     this.credentialStore = deps.credentialStore;
+    this.resolveRemoteHead = deps.resolveRemoteHead;
   }
 
   /**
@@ -159,18 +176,18 @@ export class AutoSyncScheduler {
       void this.runWorker(i).finally(() => { this.workerCount--; });
     }
 
-    // 延迟首扫 30s
+    // 延迟首扫 30s；首扫按仓错峰分散入队（不阻塞 HTTP 启动 / 健康检查）。
     const startupDelay = 30_000;
     this.startupTimer = setTimeout(() => {
       this.startupTimer = null;
       if (this.stopped) return;
-      void this.scan();
+      void this.scan({ stagger: true });
       this.scanTimer = setInterval(() => {
         if (this.stopped) return;
         void this.scan();
       }, this.config.scanIntervalMs);
     }, startupDelay);
-    log.info(`[auto-sync] first scan in ${startupDelay / 1000}s`);
+    log.info(`[auto-sync] first scan in ${startupDelay / 1000}s (staggered)`);
   }
 
   /** 停止调度器：取消 timer、通知 worker 退出（已在跑的 sync 自然完成）。 */
@@ -184,6 +201,13 @@ export class AutoSyncScheduler {
       clearInterval(this.scanTimer);
       this.scanTimer = null;
     }
+    for (const [t, key] of this.staggerTimers) {
+      clearTimeout(t);
+      this.inFlight.delete(key);
+    }
+    this.staggerTimers.clear();
+    for (const key of this.scheduledKeys) this.inFlight.delete(key);
+    this.scheduledKeys.clear();
     for (const t of this.workerSleepTimers) clearTimeout(t);
     this.workerSleepTimers.clear();
     log.info("[auto-sync] stopped");
@@ -213,11 +237,14 @@ export class AutoSyncScheduler {
 
   /**
    * 一轮扫描：
-   *   1. 列出所有 ready 状态的 code-graph
-   *   2. 用 inFlight Set 去重（队列内 / 处理中的不再入队）
-   *   3. FIFO push 到 queue，worker 会自动消费
+   *   1. 列出所有 ready 状态的 code-graph + 有凭据 wiki
+   *   2. 用 inFlight Set 去重（队列内 / 处理中 / 已预约错峰的跳过）
+   *   3. code-graph 入队前做远端 commit 变更检测；未变化直接跳过（不入队、
+   *      不置 pending、不 version++、不写 audit、不回调）
+   *   4. 首扫（stagger=true）按仓均匀分散到错峰窗口，避免启动后集中重建；
+   *      任一步检测失败都保守入队 sync
    */
-  private async scan(): Promise<void> {
+  private async scan(opts: { stagger?: boolean } = {}): Promise<void> {
     if (this.scanning) {
       log.debug("[auto-sync] previous scan still running, skip this round");
       return;
@@ -232,19 +259,128 @@ export class AutoSyncScheduler {
         return;
       }
 
-      let enqueued = 0;
-      for (const target of candidates) {
-        if (this.stopped) break;
-        if (this.inFlight.has(target.key)) continue; // 已在队列或处理中
-        this.inFlight.add(target.key);
-        this.queue.push(target);
-        enqueued++;
+      let dispatched = 0;
+      if (opts.stagger && candidates.length > 1) {
+        const windowMs =
+          this.config.startupStaggerWindowMs ?? Math.min(this.config.scanIntervalMs, 5 * MIN_MS);
+        candidates.forEach((target, index) => {
+          if (this.stopped) return;
+          if (this.inFlight.has(target.key)) return;
+          // 均匀分散（确定性，便于测试）：第 i 个在 i/n * window 触发。
+          const delayMs = windowMs > 0 ? Math.floor((windowMs * index) / candidates.length) : 0;
+          this.scheduleTarget(target, delayMs);
+          dispatched++;
+        });
+        log.info(
+          `[auto-sync] scheduled ${dispatched} repo(s) across ${Math.max(0, windowMs)}ms stagger window`,
+        );
+      } else {
+        for (const target of candidates) {
+          if (this.stopped) break;
+          if (this.inFlight.has(target.key)) continue; // 已在队列或处理中
+          this.inFlight.add(target.key);
+          await this.processTarget(target);
+          dispatched++;
+        }
+        log.info(
+          `[auto-sync] processed ${dispatched} repo(s) (queue=${this.queue.length}, active=${this.activeSyncs})`,
+        );
       }
-      log.info(`[auto-sync] enqueued ${enqueued} repo(s) (queue=${this.queue.length}, active=${this.activeSyncs})`);
     } catch (err) {
       log.error(`[auto-sync] scan error: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       this.scanning = false;
+    }
+  }
+
+  /** 预约一个错峰目标；到点后做变更检测并决定是否入队。 */
+  private scheduleTarget(target: SyncTarget, delayMs: number): void {
+    this.inFlight.add(target.key);
+    if (delayMs <= 0) {
+      void this.processTarget(target);
+      return;
+    }
+    this.scheduledKeys.add(target.key);
+    const timer = setTimeout(() => {
+      this.staggerTimers.delete(timer);
+      this.scheduledKeys.delete(target.key);
+      if (this.stopped) {
+        this.inFlight.delete(target.key);
+        return;
+      }
+      void this.processTarget(target);
+    }, delayMs);
+    this.staggerTimers.set(timer, target.key);
+  }
+
+  /**
+   * 变更检测 + 入队。调用方必须已把 target.key 加入 inFlight。
+   * 未变化 / 已停止时归还 inFlight；检测失败保守入队。
+   */
+  private async processTarget(target: SyncTarget): Promise<void> {
+    try {
+      if (this.stopped) {
+        this.inFlight.delete(target.key);
+        return;
+      }
+      if (target.kind === "code-graph") {
+        const changed = await this.hasRemoteChange(target.row);
+        if (!changed) {
+          this.inFlight.delete(target.key);
+          return;
+        }
+      }
+      if (this.stopped) {
+        this.inFlight.delete(target.key);
+        return;
+      }
+      this.queue.push(target);
+    } catch (err) {
+      // 防御式兜底：hasRemoteChange 内部已保守处理，正常不会走到这里。
+      log.warn(
+        `[auto-sync] pre-enqueue check failed for ${target.key}, enqueueing conservatively: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      if (this.stopped) this.inFlight.delete(target.key);
+      else this.queue.push(target);
+    }
+  }
+
+  /**
+   * 远端目标分支 HEAD 是否与已索引 commit 不同。
+   * 无本地 commit / 未注入检测器 / 远端不可用 / 检测抛错 → 一律返回 true（保守）。
+   */
+  private async hasRemoteChange(row: CodeGraphRow): Promise<boolean> {
+    if (!this.resolveRemoteHead) return true;
+    const local = normalizeCommit(row.commit_hash);
+    if (!local) return true;
+    try {
+      const remoteRaw = await this.resolveRemoteHead(row);
+      const remote = normalizeCommit(remoteRaw);
+      if (!remote) {
+        log.warn(
+          `[auto-sync] remote head unavailable for ${row.code_graph_id} (${row.repo_url}@${row.branch}); syncing conservatively`,
+        );
+        return true;
+      }
+      if (remote === local) {
+        log.debug(
+          `[auto-sync] skip ${row.code_graph_id}: remote unchanged (${local})`,
+        );
+        return false;
+      }
+      log.info(
+        `[auto-sync] change detected for ${row.code_graph_id}: ${local} -> ${remote}`,
+      );
+      return true;
+    } catch (err) {
+      log.warn(
+        `[auto-sync] remote change detection failed for ${row.code_graph_id}, falling back to sync: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      return true;
     }
   }
 
@@ -326,7 +462,9 @@ export class AutoSyncScheduler {
     try {
       // CodeGraphService.sync 目前是同步返回 SyncResult；await 兼容未来改 async 或测试 mock。
       const result: SyncResult = await Promise.resolve(
-        this.cgService.sync(row.service_id, row.team_id, row.code_graph_id, undefined),
+        this.cgService.sync(row.service_id, row.team_id, row.code_graph_id, undefined, {
+          trigger: "auto",
+        }),
       );
       const durationMs = Date.now() - startMs;
       switch (result.kind) {
@@ -403,4 +541,12 @@ function parseBoolean(val: string | undefined, fallback: boolean): boolean {
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
+}
+
+/** commit 归一化：取前 12 位小写，便于与远端 ls-remote 的完整 sha 比较。 */
+function normalizeCommit(hash: string | null | undefined): string | null {
+  if (!hash) return null;
+  const v = hash.trim().toLowerCase();
+  if (!v) return null;
+  return v.slice(0, 12);
 }

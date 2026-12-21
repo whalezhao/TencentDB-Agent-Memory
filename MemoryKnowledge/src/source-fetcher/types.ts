@@ -7,6 +7,7 @@
  */
 
 import type { SshFetchOptions } from "./ssh-options.js";
+import type { GitHttpAuth } from "../code-source/auth-methods/types.js";
 
 export type SourceType = "git" | "local" | "ftp";
 
@@ -31,6 +32,12 @@ export interface GitFetchOptions {
    * 仅当 sourceUrl 是 `git@` / `ssh://` 时有意义；HTTPS 下被忽略。
    */
   ssh?: SshFetchOptions;
+  /**
+   * HTTPS basic/bearer 凭据。以子进程级 git config（GIT_CONFIG_COUNT/KEY_0/
+   * VALUE_0 → http.extraHeader）注入，仅活在子进程 env，不写入 .git/config、
+   * URL、日志或磁盘。仅 HTTPS/HTTP URL 生效；SSH 下被忽略。
+   */
+  httpAuth?: GitHttpAuth;
 }
 
 /**
@@ -49,6 +56,12 @@ export interface ISourceFetcher {
 
   /** 增量同步：更新已存在的 localPath 到最新版本。 */
   sync(sourceUrl: string, branch: string, localPath: string, opts?: GitFetchOptions): Promise<FetchResult>;
+
+  /**
+   * 探测远端目标分支的 HEAD commit（前 12 位，与 FetchResult.version 对齐）。
+   * 分支不存在返回 null；网络/认证错误抛异常（调用方保守处理）。
+   */
+  remoteHead?(sourceUrl: string, branch: string, opts?: GitFetchOptions): Promise<string | null>;
 
   /** 校验 sourceUrl 是否合法（协议白名单 + SSRF 防护）。非法则 throw。 */
   validate(sourceUrl: string): void;

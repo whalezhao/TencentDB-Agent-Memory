@@ -18,5 +18,5 @@ export function getAuthMethod(kind: string): AuthMethod | undefined {
   return AUTH_METHODS[kind as AuthMethodKind];
 }
 
-export type { AuthMethod, AuthMethodKind, CredentialFormField } from "./types.js";
+export type { AuthMethod, AuthMethodKind, CredentialFormField, GitHttpAuth } from "./types.js";
 export { bearerAuthMethod, basicAuthMethod, sshKeyAuthMethod };

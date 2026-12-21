@@ -1,2 +1,7 @@
-export { openIndex, indexProject, syncIndex, executeTool, getStats, closeIndex, type CodeGraphInstance } from "./bridge.js";
+export { openIndex, indexProject, syncIndex, executeTool, getStats, closeIndex, checkIndexHealth, type CodeGraphInstance, type IndexProjectOptions } from "./bridge.js";
+export {
+  inspectIndexHealth,
+  expectedCodeGraphSchemaVersion,
+  type IndexHealth,
+} from "./index-state.js";
 export { normalizeRepoUrl, sourceKey, parseSourceKey } from "./normalize.js";

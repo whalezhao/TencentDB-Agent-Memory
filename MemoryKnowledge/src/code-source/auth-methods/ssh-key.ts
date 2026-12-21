@@ -26,4 +26,9 @@ export const sshKeyAuthMethod: AuthMethod = {
     // 原样返回：私钥走 GIT_SSH_COMMAND，不进 URL。
     return repoUrl;
   },
+
+  buildHttpAuth() {
+    // 私钥不通过 HTTP 头传递。
+    return null;
+  },
 };

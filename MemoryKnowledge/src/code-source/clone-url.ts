@@ -8,6 +8,7 @@
  */
 
 import type { CredentialPayload, ICodeSourceProvider } from "./types.js";
+import type { GitHttpAuth } from "./auth-methods/types.js";
 
 export class CloneUrlError extends Error {
   constructor(message: string) {
@@ -97,4 +98,18 @@ export function buildCloneUrl(
     return provider.applyToCloneUrl(repoUrl, cred);
   }
   return provider.authMethod.buildCloneUrl(repoUrl, cred, provider.cloneUsername);
+}
+
+/**
+ * 解析 HTTPS per-command 认证凭据（不拼进 URL）。
+ *
+ * 复用 provider 声明的 authMethod 约定：basic 用 cred.username，bearer 用
+ * provider.cloneUsername；ssh-key 返回 null（走 GIT_SSH_COMMAND）。
+ */
+export function buildHttpAuth(
+  provider: ICodeSourceProvider,
+  repoUrl: string,
+  cred: CredentialPayload,
+): GitHttpAuth | null {
+  return provider.authMethod.buildHttpAuth(repoUrl, cred, provider.cloneUsername);
 }

@@ -29,4 +29,11 @@ export const basicAuthMethod: AuthMethod = {
     }
     return injectBasicAuth(repoUrl, { user: cred.username, pass: cred.secret });
   },
+
+  buildHttpAuth(_repoUrl, cred, _cloneUsername) {
+    if (!cred.username) {
+      throw new Error("basic auth requires credential.username");
+    }
+    return { username: cred.username, password: cred.secret };
+  },
 };

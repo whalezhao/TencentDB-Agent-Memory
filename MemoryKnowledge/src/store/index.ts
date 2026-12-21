@@ -54,6 +54,10 @@ export type {
   CodeGraphServiceOptions,
   CreateCodeGraphParams,
   SyncResult,
+  SyncOptions,
+  SyncTrigger,
+  BuildOptions,
+  BuildResult,
 } from "./code-graph-service.js";
 
 export { WikiService } from "./wiki-service.js";

@@ -10,6 +10,8 @@ import { fileURLToPath, pathToFileURL } from "url";
 import { existsSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 import { createLogger } from "../../logger.js";
+import { buildOrSyncIndex } from "./index-builder.js";
+import { expectedCodeGraphSchemaVersion, inspectIndexHealth, type IndexHealth } from "./index-state.js";
 
 const log = createLogger("bridge");
 
@@ -106,12 +108,18 @@ function resolveBuildWorkerFile(): string | null {
   const candidate = fileURLToPath(new URL("./codegraph-build-worker.mjs", import.meta.url));
   return existsSync(candidate) ? candidate : null;
 }
-async function runBuildInWorker(workerFile: string, projectPath: string): Promise<void> {
+async function runBuildInWorker(
+  workerFile: string,
+  projectPath: string,
+  opts?: IndexProjectOptions,
+): Promise<void> {
   await acquireBuildSlot();
   const started = Date.now();
   try {
     await new Promise<void>((resolve, reject) => {
-      const w = new Worker(workerFile, { workerData: { projectPath } });
+      const w = new Worker(workerFile, {
+        workerData: { projectPath, forceFull: opts?.forceFull === true },
+      });
       w.once("message", (m: { ok?: boolean; error?: string }) => {
         if (m?.ok) resolve();
         else reject(new Error(m?.error || "codegraph build worker failed"));
@@ -147,39 +155,63 @@ export async function openIndex(projectPath: string): Promise<CodeGraphInstance>
   return { cg, handler, projectRoot: projectPath };
 }
 
+export interface IndexProjectOptions {
+  /**
+   * 显式强制全量重建：删除旧索引目录后 CodeGraph.init + indexAll。
+   * 不传时默认增量：已有有效索引走 open + cg.sync()；缺失/损坏/schema 不符才全量。
+   */
+  forceFull?: boolean;
+}
+
 /**
- * 对一个项目目录进行全量索引。
+ * 对一个项目目录建图 / 更新索引（已有有效索引时增量 sync）。
  */
-export async function indexProject(projectPath: string): Promise<CodeGraphInstance> {
-  log.info("indexProject start", { projectPath });
+export async function indexProject(
+  projectPath: string,
+  opts?: IndexProjectOptions,
+): Promise<CodeGraphInstance> {
+  log.info("indexProject start", { projectPath, forceFull: opts?.forceFull === true });
   const workerFile = resolveBuildWorkerFile();
   if (workerFile) {
-    await runBuildInWorker(workerFile, projectPath);
+    await runBuildInWorker(workerFile, projectPath, opts);
   } else {
     log.warn("build worker entry missing, building on main thread (will block HTTP)", { projectPath });
-    await buildIndexInline(projectPath);
+    await buildIndexInline(projectPath, opts);
   }
   // 建图在 worker 里 close 落盘后，主线程重开（廉价）供查询 / 增量 sync 使用
   const instance = await openIndex(projectPath);
   log.info("indexProject complete", { projectPath, stats: getStats(instance) });
   return instance;
 }
+
+/**
+ * 检查目录当前索引健康状况（供 worker 层决定增量 or 全量 / 回退）。
+ */
+export async function checkIndexHealth(projectPath: string): Promise<IndexHealth> {
+  const { isInitialized, getCodeGraphDir } = await loadModules();
+  return inspectIndexHealth(projectPath, {
+    isInitialized,
+    getCodeGraphDir,
+    expectedSchemaVersion: expectedCodeGraphSchemaVersion(),
+  });
+}
+
 /**
  * 主线程兜底建图（worker 入口缺失时，如 tsx dev / vitest）。
- * 与 build-worker.ts 保持一致：已有索引 open+indexAll，否则 init+index。
+ * 与 build-worker.ts 共用 buildOrSyncIndex，判据完全一致。
  */
-async function buildIndexInline(projectPath: string): Promise<void> {
-  const { CodeGraph, isInitialized } = await loadModules();
-  let cg: any;
-  if (isInitialized(projectPath)) {
-    log.info("Re-indexing existing project (inline)");
-    cg = await CodeGraph.open(projectPath);
-    await cg.indexAll();
-  } else {
-    log.info("First-time init + index (inline)");
-    cg = await CodeGraph.init(projectPath, { index: true });
-  }
-  cg.close?.();
+async function buildIndexInline(
+  projectPath: string,
+  opts?: IndexProjectOptions,
+): Promise<void> {
+  const { CodeGraph, isInitialized, getCodeGraphDir } = await loadModules();
+  const result = await buildOrSyncIndex(projectPath, {
+    CodeGraph,
+    isInitialized,
+    getCodeGraphDir,
+    forceFull: opts?.forceFull === true,
+  });
+  log.info("inline index complete", { projectPath, mode: result.mode });
 }
 
 /**
