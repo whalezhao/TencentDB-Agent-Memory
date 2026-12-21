@@ -44,6 +44,7 @@ import {
   generateEntityVectors,
   rankEntityVectors,
   readEntityVectors,
+  type EntityVectorsStatus,
 } from "./entity-vectors.js";
 import { buildRerankDocument, rerankFromLlmConfig, rerankHits, type RerankConfig } from "./rerank.js";
 import { expandQuery, rewriteFromLlmConfig, rewriteQuery, type QueryRewriteConfig } from "./query-rewrite.js";
@@ -315,6 +316,8 @@ export interface BackfillEntityResult {
   skippedSources: number;
   failedSources: Array<{ source: string; error: string }>;
   edgesWritten: number;
+  /** Entity/triple vector sidecar outcome (skipped on unchanged signature, or error/reason). */
+  entityVectors: EntityVectorsStatus;
 }
 
 /** 图谱中不参与建边/展示的页类型（如内部 query 页）。 */
@@ -1552,18 +1555,31 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     pages: WikiPage[],
     embedding: EmbeddingConfig | null | undefined,
     edgesOverride?: EntityEdgeRow[],
-  ): Promise<void> {
-    if (!embedding) return;
+    opts?: { force?: boolean },
+  ): Promise<EntityVectorsStatus> {
+    if (!embedding) return { entries: 0, skipped: false, reason: "no-embedding" };
     const state = sources.get(name);
-    if (!state) return;
+    if (!state) return { entries: 0, skipped: false, reason: "wiki-not-found" };
     try {
       const edges =
         edgesOverride !== undefined
           ? edgesOverride
           : readEntityEdges(getReadDb(name, state.path));
-      await generateEntityVectors(state.path, pages, edges, embedding);
+      const status = await generateEntityVectors(state.path, pages, edges, embedding, opts);
+      if (status.error) {
+        log.warn("entity-vectors sidecar 生成失败（检索将退化为无向量种子）", {
+          name,
+          reason: status.reason,
+          error: status.error,
+          edges: edges.length,
+          model: embedding.model,
+        });
+      }
+      return status;
     } catch (err) {
-      log.warn("entity-vectors sidecar 生成失败（忽略）", { name, error: String(err) });
+      const error = String(err);
+      log.warn("entity-vectors sidecar 生成失败（忽略）", { name, error });
+      return { entries: 0, skipped: false, error, reason: "sidecar-error" };
     }
   }
 
@@ -2520,6 +2536,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       skippedSources: sourceNames.length - pending.length,
       failedSources: [],
       edgesWritten: 0,
+      entityVectors: { entries: 0, skipped: false, reason: "not-run" },
     };
     const embeddingCfg =
       opts?.embedding !== undefined
@@ -2534,7 +2551,9 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         edgesForVectors = readEntityEdges(db);
       });
       invalidateReadModel(name);
-      await refreshEntityVectorSidecar(name, pages, embeddingCfg, edgesForVectors);
+      result.entityVectors = await refreshEntityVectorSidecar(name, pages, embeddingCfg, edgesForVectors, {
+        force: opts?.force === true,
+      });
       return result;
     }
     const clampedTimeoutMs =
@@ -2591,7 +2610,9 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       edgesForVectors = readEntityEdges(db);
     });
     invalidateReadModel(name);
-    await refreshEntityVectorSidecar(name, pages, embeddingCfg, edgesForVectors);
+    result.entityVectors = await refreshEntityVectorSidecar(name, pages, embeddingCfg, edgesForVectors, {
+      force: opts?.force === true,
+    });
     result.processedSources = succeeded.length;
     result.edgesWritten = newEdges.length;
     return result;

@@ -31,6 +31,7 @@ export interface QueryExpansion {
 }
 
 const DEFAULT_TIMEOUT_MS = 1500;
+const DEFAULT_GENERATIVE_TIMEOUT_MS = 8000;
 const DEFAULT_MAX_KEYWORDS = 5;
 const DEFAULT_MAX_VARIANTS = 3;
 // Reasoning models spend output tokens on hidden reasoning before the JSON
@@ -43,15 +44,21 @@ function normalizeMode(mode: string | undefined): RewriteMode {
   return mode === "hyde" || mode === "multiquery" ? mode : "keywords";
 }
 
+/** Keywords stay snappy (1500ms); HyDE/multi-query generate longer text (8000ms). */
+function defaultTimeoutForMode(mode: RewriteMode): number {
+  return mode === "keywords" ? DEFAULT_TIMEOUT_MS : DEFAULT_GENERATIVE_TIMEOUT_MS;
+}
+
 /** Effective rewrite config from LlmConfig; null unless explicitly enabled + complete. */
 export function rewriteFromLlmConfig(llm: LlmConfig | null | undefined): QueryRewriteConfig | null {
   if (!llm || !llm.rewriteEnabled) return null;
   if (!llm.baseUrl?.trim() || !llm.apiKey?.trim()) return null;
+  const mode = normalizeMode(llm.rewriteMode);
   return {
     llm,
-    timeoutMs: llm.rewriteTimeoutMs ?? DEFAULT_TIMEOUT_MS,
+    timeoutMs: llm.rewriteTimeoutMs ?? defaultTimeoutForMode(mode),
     maxKeywords: llm.rewriteMaxKeywords ?? DEFAULT_MAX_KEYWORDS,
-    mode: normalizeMode(llm.rewriteMode),
+    mode,
   };
 }
 
@@ -141,7 +148,7 @@ export async function rewriteQuery(
   const q = query.trim();
   if (!cfg || !q) return [];
   const maxKeywords = Math.max(1, cfg.maxKeywords ?? DEFAULT_MAX_KEYWORDS);
-  const timeoutMs = Math.max(100, cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const timeoutMs = Math.max(100, cfg.timeoutMs ?? defaultTimeoutForMode(normalizeMode(cfg.mode)));
   const cacheKey = createHash("sha256")
     .update(
       JSON.stringify([
@@ -214,7 +221,7 @@ export async function expandQuery(
   if (mode === "keywords") {
     return { mode, variants: await rewriteQuery(q, cfg) };
   }
-  const timeoutMs = Math.max(100, cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const timeoutMs = Math.max(100, cfg.timeoutMs ?? defaultTimeoutForMode(mode));
   const maxItems =
     mode === "multiquery"
       ? Math.max(1, Math.min(DEFAULT_MAX_VARIANTS, cfg.maxKeywords ?? DEFAULT_MAX_VARIANTS))

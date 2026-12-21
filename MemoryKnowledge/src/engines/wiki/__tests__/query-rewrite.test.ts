@@ -104,9 +104,20 @@ describe("query rewrite", () => {
 
   it("rewriteFromLlmConfig defaults to legacy keywords and passes hyde/multiquery mode through", () => {
     expect(rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k" })?.mode).toBe("keywords");
+    expect(rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k" })?.timeoutMs).toBe(1500);
     expect(rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k", rewriteMode: "hyde" })?.mode).toBe("hyde");
+    expect(
+      rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k", rewriteMode: "hyde" })?.timeoutMs,
+    ).toBe(8000);
     expect(
       rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k", rewriteMode: "multiquery" })?.mode,
     ).toBe("multiquery");
+    expect(
+      rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k", rewriteMode: "multiquery" })?.timeoutMs,
+    ).toBe(8000);
+    // Explicit LLM_REWRITE_TIMEOUT_MS still wins in every mode.
+    expect(
+      rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k", rewriteMode: "hyde", rewriteTimeoutMs: 2500 })?.timeoutMs,
+    ).toBe(2500);
   });
 });

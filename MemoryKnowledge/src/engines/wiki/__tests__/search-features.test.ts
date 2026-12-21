@@ -671,6 +671,13 @@ describe("search feature integration", () => {
       embedding,
     });
     expect(backfilled.edgesWritten).toBeGreaterThan(0);
+    expect(backfilled.entityVectors).toMatchObject({ skipped: false, reason: "generated" });
+    expect(backfilled.entityVectors.entries).toBeGreaterThan(0);
+    const idempotent = await mgr.backfillEntityGraph("w", llm, {
+      llm: { chat: vi.fn(async () => analysis) } as never,
+      embedding,
+    });
+    expect(idempotent.entityVectors).toMatchObject({ skipped: true, reason: "signature-match" });
     const sidecar = readEntityVectors(root);
     expect(sidecar?.model).toBe("mock-embed");
     expect(sidecar?.dimensions).toBe(3);

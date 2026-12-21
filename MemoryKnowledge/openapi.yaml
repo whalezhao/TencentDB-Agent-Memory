@@ -1340,6 +1340,19 @@ components:
                 type: string
         edgesWritten:
           type: integer
+        entityVectors:
+          type: object
+          description: Entity/triple vector sidecar generation outcome; unchanged signature/model/dimensions skip embedding.
+          properties:
+            entries:
+              type: integer
+            skipped:
+              type: boolean
+            reason:
+              type: string
+              example: signature-match
+            error:
+              type: string
 
     # ── Code-Graph Schemas ──
 

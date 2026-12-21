@@ -149,19 +149,70 @@ describe("entity vector sidecar", () => {
     const cfg: EmbeddingConfig = { baseUrl: `http://127.0.0.1:${port}/v1`, model: "mock-embed", dimensions: 3 };
     const dir = tempDir();
 
-    expect(await generateEntityVectors(dir, pages, edges, null)).toBeNull();
-    expect(await generateEntityVectors(dir, pages, edges, cfg)).toBe(4);
+    expect((await generateEntityVectors(dir, pages, edges, null)).reason).toBe("no-embedding");
+    const first = await generateEntityVectors(dir, pages, edges, cfg);
+    expect(first).toMatchObject({ entries: 4, skipped: false, reason: "generated" });
     const firstRaw = readFileSync(entityVectorsPath(dir), "utf-8");
-    expect(await generateEntityVectors(dir, pages, edges, cfg)).toBe(4);
+    const firstRequests = requests.length;
+    const second = await generateEntityVectors(dir, pages, edges, cfg);
+    expect(second).toMatchObject({ entries: 4, skipped: true, reason: "signature-match" });
+    expect(requests.length).toBe(firstRequests);
     const secondRaw = readFileSync(entityVectorsPath(dir), "utf-8");
     expect(secondRaw).toBe(firstRaw);
     expect(readEntityVectors(dir)?.model).toBe("mock-embed");
     expect(readEntityVectors(dir)?.dimensions).toBe(3);
+    const rawMeta = JSON.parse(firstRaw) as { signature?: string; entriesCount?: number };
+    expect(rawMeta.signature).toMatch(/^[0-9a-f]{64}$/);
+    expect(rawMeta.entriesCount).toBe(4);
+
+    // Changed edge/input signature rebuilds without skipping.
+    const changedPages = [page("concepts/alpha", "Alpha Renamed"), page("concepts/beta", "Beta")];
+    const rebuilt = await generateEntityVectors(dir, changedPages, edges, cfg);
+    expect(rebuilt).toMatchObject({ entries: 4, skipped: false, reason: "generated" });
+    expect(requests.length).toBeGreaterThan(firstRequests);
+
+    // Model change also rebuilds even when inputs are unchanged.
+    const beforeModel = requests.length;
+    const modelChanged = await generateEntityVectors(dir, changedPages, edges, { ...cfg, model: "mock-embed-v2" });
+    expect(modelChanged).toMatchObject({ entries: 4, skipped: false, reason: "generated" });
+    expect(requests.length).toBeGreaterThan(beforeModel);
 
     // Query ranking hits the matching entity/triple first.
     const ranked = rankEntityVectors(readEntityVectors(dir)!.entries, new Float32Array([1, 0, 0.1]), 2);
     expect(ranked.length).toBeGreaterThan(0);
     expect(ranked[0]!.entry.text.toLowerCase()).toContain("shared");
+  });
+
+  it("returns timeout/failure status instead of throwing when embedding hangs", async () => {
+    const server = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        const timer = setTimeout(() => {
+          if (!res.writableEnded) {
+            res.setHeader("content-type", "application/json");
+            res.end(JSON.stringify({ data: [] }));
+          }
+        }, 2000);
+        timer.unref();
+        res.on("close", () => clearTimeout(timer));
+      });
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const dir = tempDir();
+    const status = await generateEntityVectors(dir, pages, edges, {
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      model: "slow-embed",
+      dimensions: 3,
+      timeoutMs: 40,
+      batchSize: 4,
+    });
+    expect(status.skipped).toBe(false);
+    expect(status.entries).toBe(0);
+    expect(status.reason).toBe("timeout");
+    expect(status.error).toBeTruthy();
+    expect(readEntityVectors(dir)).toBeNull();
   });
 
   it("builds undirected triple neighbor links and fuses entity hits as extra seeds", () => {
