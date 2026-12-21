@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { loadConfig } from "../../../config.js";
 import { buildRerankDocument, parseListwiseOrder, rerankFromLlmConfig, rerankHits } from "../rerank.js";
 
 const baseLlm = {
@@ -150,7 +151,9 @@ describe("rerank", () => {
     const params = chat.mock.calls[0]?.[0] as Record<string, unknown>;
     expect(String(params.prompt)).toContain("title-a\nsnippet-a");
     expect(String(params.prompt)).toContain("[2] title-c\nsnippet-c");
-    expect(params.maxOutputTokens).toBe(1024);
+    expect(String(params.system)).toContain("JSON array only");
+    expect(String(params.system)).toContain("no code fences");
+    expect(params.maxOutputTokens).toBe(4096);
     expect(params.temperature).toBe(0);
     expect(params.abortSignal).toBeInstanceOf(AbortSignal);
 
@@ -175,6 +178,48 @@ describe("rerank", () => {
     );
     expect(malformed.reranked).toBe(false);
     expect(malformed.hits).toEqual(hits);
+  });
+
+  it("allows overriding listwise max output tokens via config/env", async () => {
+    const prev = process.env.LLM_RERANK_MAX_OUTPUT_TOKENS;
+    try {
+      delete process.env.LLM_RERANK_MAX_OUTPUT_TOKENS;
+      expect(loadConfig().llm.rerankMaxOutputTokens).toBeUndefined();
+      process.env.LLM_RERANK_MAX_OUTPUT_TOKENS = "8192";
+      expect(loadConfig().llm.rerankMaxOutputTokens).toBe(8192);
+      expect(
+        rerankFromLlmConfig({
+          ...baseLlm,
+          rerankEnabled: true,
+          rerankMode: "listwise",
+          rerankMaxOutputTokens: 8192,
+        }),
+      ).toMatchObject({ mode: "listwise", maxOutputTokens: 8192 });
+    } finally {
+      if (prev === undefined) delete process.env.LLM_RERANK_MAX_OUTPUT_TOKENS;
+      else process.env.LLM_RERANK_MAX_OUTPUT_TOKENS = prev;
+    }
+
+    const hits = [
+      { id: "a", score: 2 },
+      { id: "b", score: 1 },
+    ];
+    const chat = vi.fn(async () => "[1, 0]");
+    const out = await rerankHits(
+      {
+        mode: "listwise",
+        baseUrl: "https://chat.example/v1",
+        model: "listwise-override-model",
+        maxOutputTokens: 8192,
+        client: { chat },
+      },
+      "listwise override query",
+      hits,
+      (h) => h.id,
+    );
+    expect(out.reranked).toBe(true);
+    expect(out.hits.map((h) => h.id)).toEqual(["b", "a"]);
+    expect((chat.mock.calls[0]?.[0] as Record<string, unknown>).maxOutputTokens).toBe(8192);
   });
 
   it("supports a pluggable listwise fusion hook and repairs its index order", async () => {

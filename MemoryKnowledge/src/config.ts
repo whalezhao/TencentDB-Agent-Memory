@@ -71,6 +71,8 @@ export interface LlmConfig {
   rerankModel?: string;
   rerankTimeoutMs?: number;
   rerankTopN?: number;
+  /** Listwise rerank max output tokens (env LLM_RERANK_MAX_OUTPUT_TOKENS, default 4096). */
+  rerankMaxOutputTokens?: number;
   /** Optional LLM query rewrite / keyword expansion (uses the chat LLM). */
   rewriteEnabled?: boolean;
   /** keyword (legacy, default) | hyde | multiquery. */
@@ -305,6 +307,7 @@ export function loadConfig(): ServiceConfig {
       rerankModel: env("LLM_RERANK_MODEL", ""),
       rerankTimeoutMs: envOptionalInt("LLM_RERANK_TIMEOUT_MS"),
       rerankTopN: envInt("LLM_RERANK_TOP_N", 20),
+      rerankMaxOutputTokens: envOptionalInt("LLM_RERANK_MAX_OUTPUT_TOKENS"),
       rewriteEnabled: envBool("LLM_REWRITE_ENABLED", false),
       rewriteMode:
         env("LLM_REWRITE_MODE", "keywords") === "hyde"

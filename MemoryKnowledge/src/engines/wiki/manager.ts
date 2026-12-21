@@ -1994,8 +1994,10 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         .sort((a, b) => b.score - a.score)
         .slice(0, seedPoolSize);
     } else {
-      // No embedding/vector data → BM25 with title/entity rerank.
-      seeds = bm25Ranked.slice(0, seedPoolSize).map((h) => ({ id: h.id, score: h.score }));
+      // No embedding/vector data → BM25 with title/entity rerank. Keep the
+      // full ftsSearch result (which already returned up to max(2*limit, 80)
+      // rows): baseline parity requires no extra seedPoolSize truncation here.
+      seeds = bm25Ranked.map((h) => ({ id: h.id, score: h.score }));
     }
     if (seeds.length === 0) return empty;
 

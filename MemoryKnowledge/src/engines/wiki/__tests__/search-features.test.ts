@@ -83,6 +83,57 @@ describe("search feature integration", () => {
     expect(degraded.timings?.rewriteMs).toBeGreaterThanOrEqual(0);
   });
 
+  it("keeps the full FTS BM25 seed list when no seedLimit is given (baseline parity)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "wiki-parity-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "wiki-parity-data-"));
+    const concepts = join(root, "wiki", "concepts");
+    const sources = join(root, "raw", "sources");
+    mkdirSync(concepts, { recursive: true });
+    mkdirSync(sources, { recursive: true });
+    writeFileSync(join(sources, "corpus.md"), "# Corpus\n\nParity seed material.\n");
+    for (let i = 1; i <= 45; i++) {
+      writeFileSync(
+        join(concepts, `p${String(i).padStart(2, "0")}.md`),
+        buildPage(
+          { type: "concept", title: `Parity Page ${i}`, sources: ["corpus.md"] },
+          `hitword content for parity page number ${i}.`,
+        ),
+      );
+    }
+    const mgr = createWikiSourceManager(dataDir);
+    mgr.register({ name: "w", path: root });
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    await mgr.reindex("w");
+    let captured: string[] = [];
+    const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)) as { documents: string[] };
+      captured = body.documents;
+      const results = body.documents.map((_, index) => ({ index, relevance_score: index }));
+      return new Response(JSON.stringify({ results }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    await mgr.search("w", "hitword", 10, {
+      embedding: null,
+      rerank: {
+        baseUrl: "https://rerank.example/v1",
+        model: "parity-model",
+        topN: 60,
+        fetchImpl: fetchImpl as never,
+      },
+    });
+    // ftsSearch returns up to max(2*limit, 80) rows and baseline keeps all of
+    // them; the old BM25-only slice(0, seedPoolSize) truncated to 40 here.
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(captured.length).toBe(45);
+    expect(captured.some((doc) => doc.includes("Parity Page 45"))).toBe(true);
+  });
+
   it("reorders fused seeds with a successful reranker", async () => {
     const { root, dataDir, mgr } = setup();
     cleanup = () => {

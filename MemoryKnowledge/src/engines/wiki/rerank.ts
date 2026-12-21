@@ -39,6 +39,8 @@ export interface RerankConfig {
   timeoutMs?: number;
   /** Number of top fused hits sent to the reranker (default 20). */
   topN?: number;
+  /** Listwise chat max output tokens (default 4096; env LLM_RERANK_MAX_OUTPUT_TOKENS). */
+  maxOutputTokens?: number;
   /** endpoint (default, `POST {baseUrl}/rerank`) | listwise (chat LLM). */
   mode?: RerankMode;
   /** Chat LLM config used by listwise mode (reuses existing chat LlmConfig). */
@@ -67,7 +69,7 @@ const DEFAULT_TIMEOUT_MS = 1800;
 const DEFAULT_LISTWISE_TIMEOUT_MS = 30_000;
 const DEFAULT_TOP_N = 20;
 const DEFAULT_DOC_CHARS = 1400;
-const LISTWISE_MAX_OUTPUT_TOKENS = 1024;
+const DEFAULT_LISTWISE_MAX_OUTPUT_TOKENS = 4096;
 const cache = new LRUCache<string, number[]>({ max: 256 });
 const listwiseCache = new LRUCache<string, number[]>({ max: 256 });
 
@@ -133,6 +135,7 @@ export function rerankFromLlmConfig(llm: LlmConfig | null | undefined): RerankCo
       llm,
       timeoutMs: llm.rerankTimeoutMs ?? DEFAULT_LISTWISE_TIMEOUT_MS,
       topN: llm.rerankTopN,
+      maxOutputTokens: llm.rerankMaxOutputTokens,
     };
   }
   const baseUrl = llm.rerankBaseUrl?.trim();
@@ -286,7 +289,7 @@ export function parseListwiseOrder(text: string, expected: number): number[] | n
 
 function buildListwisePrompt(query: string, documents: string[]): { system: string; prompt: string } {
   const system =
-    "You are a search result reranker. Given a query and numbered candidate passages, return ONLY a JSON array of 0-based candidate indices ordered from most relevant to least relevant. Include every candidate index exactly once. Do not output explanations or markdown.";
+    "You are a search result reranker. Given a query and numbered candidate passages, return ONLY a single JSON array of 0-based candidate indices ordered from most relevant to least relevant, e.g. [2,0,1]. Include every candidate index exactly once. Output JSON array only: no prose, no code fences, no object keys, no explanations or markdown.";
   const candidates = documents.map((doc, index) => `[${index}] ${doc}`).join("\n\n");
   return {
     system,
@@ -317,11 +320,17 @@ export async function rerankListwiseOrder(
     }
   }
   const { system, prompt } = buildListwisePrompt(query, documents);
+  const maxTokens =
+    cfg.maxOutputTokens !== undefined &&
+    Number.isFinite(cfg.maxOutputTokens) &&
+    cfg.maxOutputTokens > 0
+      ? Math.floor(cfg.maxOutputTokens)
+      : DEFAULT_LISTWISE_MAX_OUTPUT_TOKENS;
   try {
     const text = await client.chat({
       system,
       prompt,
-      maxOutputTokens: LISTWISE_MAX_OUTPUT_TOKENS,
+      maxOutputTokens: maxTokens,
       temperature: 0,
       abortSignal: AbortSignal.timeout(timeoutMs),
       label: "wiki-rerank-listwise",
