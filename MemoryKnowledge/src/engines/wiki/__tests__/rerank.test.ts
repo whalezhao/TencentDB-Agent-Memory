@@ -431,6 +431,17 @@ describe("rerank", () => {
     expect(parseListwiseOrder("[2, 0", 3)).toEqual([2, 0, 1]);
     expect(parseListwiseOrder("[2, 2, 9, -1, 0]", 3)).toEqual([2, 0, 1]);
     expect(parseListwiseOrder("no indices", 3)).toBeNull();
+    // Missing one index: accept the partial order, append missing baseline indices in order.
+    expect(parseListwiseOrder("[2,0,3,4,1,5,6,7,8,9]", 11)).toEqual([
+      2, 0, 3, 4, 1, 5, 6, 7, 8, 9, 10,
+    ]);
+    // Duplicate indices are deduplicated; missing tail is appended baseline-first.
+    expect(parseListwiseOrder("[1,1,0,1]", 4)).toEqual([1, 0, 2, 3]);
+    // Out-of-range and negative indices are ignored; valid partial order survives.
+    expect(parseListwiseOrder("[99,-1,2,0]", 3)).toEqual([2, 0, 1]);
+    // Empty array / zero valid indices fall back to baseline (null).
+    expect(parseListwiseOrder("[]", 3)).toBeNull();
+    expect(parseListwiseOrder("[7,8,9]", 3)).toBeNull();
   });
 
   it("builds rerank documents from the 1-2 most query-relevant evidence chunks and truncates", () => {
