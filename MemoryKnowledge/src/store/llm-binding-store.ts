@@ -409,6 +409,8 @@ export function resolveLlmConfig(
     | "rewriteMaxOutputTokens"
     | "rewriteWeightedFusion"
     | "rewriteKeywordTailReplace"
+    | "rewriteKeywordFusion"
+    | "rewriteKeywordGateScore"
   > => ({
     rewriteEnabled: fallback.rewriteEnabled,
     rewriteMode: fallback.rewriteMode,
@@ -417,6 +419,8 @@ export function resolveLlmConfig(
     rewriteMaxOutputTokens: fallback.rewriteMaxOutputTokens,
     rewriteWeightedFusion: fallback.rewriteWeightedFusion,
     rewriteKeywordTailReplace: fallback.rewriteKeywordTailReplace,
+    rewriteKeywordFusion: fallback.rewriteKeywordFusion,
+    rewriteKeywordGateScore: fallback.rewriteKeywordGateScore,
   });
 
   // Global default when no per-instance binding is usable.

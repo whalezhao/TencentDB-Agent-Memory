@@ -21,6 +21,19 @@ describe("query rewrite", () => {
     expect(rewriteFromLlmConfig(llm)).not.toBeNull();
   });
 
+  it("maps keyword fusion gate defaults and overrides from LlmConfig", () => {
+    const defaults = rewriteFromLlmConfig(llm);
+    expect(defaults?.keywordFusion).toBe(true);
+    expect(defaults?.keywordGateScore).toBe(10);
+    const custom = rewriteFromLlmConfig({
+      ...llm,
+      rewriteKeywordFusion: false,
+      rewriteKeywordGateScore: 5,
+    });
+    expect(custom?.keywordFusion).toBe(false);
+    expect(custom?.keywordGateScore).toBe(5);
+  });
+
   it("parses JSON array keywords and removes the original query", async () => {
     const client = {
       chat: async () =>

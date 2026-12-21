@@ -37,7 +37,7 @@ import {
   ensureEntityNode,
   isEntityNodeId,
   entityPprSearch,
-  fuseEntityPprWithPagePpr,
+  fuseEntityPprRanked,
   fuseEntityVectorSeeds,
   matchEntityNodesByQuery,
   type EntityVectorSeedHit,
@@ -49,7 +49,13 @@ import {
   type EntityVectorsStatus,
 } from "./entity-vectors.js";
 import { buildRerankDocument, rerankFromLlmConfig, rerankHits, type RerankConfig } from "./rerank.js";
-import { expandQuery, rewriteFromLlmConfig, rewriteQuery, type QueryRewriteConfig } from "./query-rewrite.js";
+import {
+  DEFAULT_REWRITE_KEYWORD_GATE_SCORE,
+  expandQuery,
+  rewriteFromLlmConfig,
+  rewriteQuery,
+  type QueryRewriteConfig,
+} from "./query-rewrite.js";
 import {
   initIndexDb,
   getReadDb,
@@ -88,6 +94,7 @@ import {
   type EmbeddingConfig,
 } from "./embedding.js";
 import {
+  RRF_K,
   rrfFuseWeighted,
   vectorRankChunks,
   mapChunkHitsToPages,
@@ -186,6 +193,10 @@ export interface SearchOptions {
   rewriteWeightedFusion?: boolean;
   /** Safe keyword gate (default true): first keyword top1 outside baseline top5 replaces rank 5. */
   rewriteKeywordTailReplace?: boolean;
+  /** Query-level keyword fusion gate (default true): weighted RRF when baseline BM25 top1 score is low. */
+  rewriteKeywordFusion?: boolean;
+  /** Baseline BM25 top1 score threshold below which keyword fusion activates (default 10). */
+  rewriteKeywordGateScore?: number;
   /** Resolved LLM profile (answer/rewrite chat + rerank binding overrides). */
   llm?: LlmConfig | null;
   /** Optional test/eval injection overrides (take precedence over llm). */
@@ -856,6 +867,7 @@ const RELATED_CAP = 10;
 const EXPANSION_CAP = 200;
 /** RRF weight for BM25 vs vector; lexical strong hits must not be displaced by noisy vector lists. */
 const BM25_RRF_WEIGHT = 2;
+const KEYWORD_REWRITE_RRF_WEIGHT = 0.5;
 
 /**
  * Build the `related` field for one result page (PRD FR-1).
@@ -1681,13 +1693,25 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         }
         rewriteMs = performance.now() - rewriteStarted;
         if (keywords.length > 0) {
-          if (weightedRewriteFusion) {
-            // Opt-in experimental weighted RRF: expanded keyword rankings join
-            // the original with weight 2 vs 1, allowing rescues but risking
-            // generic-page promotion. Default OFF (see safe path below).
-            for (const kw of keywords) {
-              const cleaned = kw.trim();
-              if (!cleaned) continue;
+          const cleanedKeywords = keywords.map((kw) => kw.trim()).filter(Boolean);
+          const keywordFusionEnabled =
+            options.rewriteKeywordFusion ?? rewriteCfg?.keywordFusion ?? true;
+          const keywordGateScore =
+            options.rewriteKeywordGateScore ??
+            rewriteCfg?.keywordGateScore ??
+            DEFAULT_REWRITE_KEYWORD_GATE_SCORE;
+          const baselineTop1 = bm25Ranked[0];
+          const baselineTop1Score = baselineTop1?.score ?? 0;
+          const useKeywordFusion =
+            cleanedKeywords.length > 0 &&
+            (weightedRewriteFusion ||
+              (keywordFusionEnabled && baselineTop1Score < keywordGateScore));
+          if (useKeywordFusion) {
+            // Query-level gate: low-confidence baseline BM25 (top1 below the
+            // threshold) fuses original w=2 with each keyword list w=0.5 via
+            // RRF, then protects the baseline top1 at index 0.
+            const keywordLists: Array<{ ids: string[]; weight: number }> = [];
+            for (const cleaned of cleanedKeywords) {
               try {
                 const kwHits = rerankBm25ByTitle(
                   db,
@@ -1695,19 +1719,53 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
                   tokenize(cleaned),
                 );
                 if (kwHits.length > 0) {
-                  expansionBm25Lists.push({ ids: kwHits.map((h) => h.id), weight: 1 });
+                  keywordLists.push({
+                    ids: kwHits.map((h) => h.id),
+                    weight: KEYWORD_REWRITE_RRF_WEIGHT,
+                  });
                 }
               } catch {
                 /* a single failed expansion must not break search */
               }
             }
-          } else {
-            // Safe default: keyword gate replaces only rank 5 when the first
+            if (keywordLists.length > 0) {
+              const originalIds = bm25Ranked.map((h) => h.id);
+              const originalSet = new Set(originalIds);
+              const fused = rrfFuseWeighted(
+                [{ ids: originalIds, weight: BM25_RRF_WEIGHT }, ...keywordLists],
+                RRF_K,
+              );
+              const positiveScores = bm25Ranked.map((h) => h.score).filter((s) => s > 0);
+              const maxBase = positiveScores.length > 0 ? Math.max(...positiveScores) : 1;
+              const maxFused = Math.max(0, ...fused.values());
+              const scale = maxFused > 0 ? maxBase / maxFused : 1;
+              let fusedHits = [...fused.entries()]
+                .map(([id, score]) => ({ id, score: score * scale }))
+                .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+              if (baselineTop1 && originalSet.has(baselineTop1.id)) {
+                const topEntry = fusedHits.find((h) => h.id === baselineTop1.id) ?? {
+                  id: baselineTop1.id,
+                  score: baselineTop1.score,
+                };
+                const maxScore = Math.max(
+                  baselineTop1.score,
+                  topEntry.score,
+                  ...fusedHits.map((h) => h.score),
+                );
+                fusedHits = [
+                  { id: baselineTop1.id, score: maxScore },
+                  ...fusedHits.filter((h) => h.id !== baselineTop1.id),
+                ];
+              }
+              bm25Ranked = fusedHits;
+              bm25 = bm25Ranked;
+            }
+          } else if (cleanedKeywords.length > 0) {
+            // Safe fallback: keyword gate replaces only rank 5 when the first
             // keyword whose FTS top1 is outside the baseline top5 provides a
             // new candidate; remaining keyword hits still append after the
             // original ranking and never affect the top5.
-            const cleanedKeywords = keywords.map((kw) => kw.trim()).filter(Boolean);
-            if (keywordTailReplace && bm25Ranked.length >= 5 && cleanedKeywords.length > 0) {
+            if (keywordTailReplace && bm25Ranked.length >= 5) {
               const baselineTop5 = new Set(bm25Ranked.slice(0, 5).map((h) => h.id));
               for (const cleaned of cleanedKeywords) {
                 try {
@@ -2181,10 +2239,10 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
             pageIds: visiblePageIds,
             noFallback: true,
           });
-          // PPR floor: keep page-PPR order/candidates verbatim and append
-          // entity-PPR discoveries only into unused result slots. Lexical/vector
-          // entity seeds can add recall but never displace a page-PPR hit.
-          hits = fuseEntityPprWithPagePpr(pagePprHits, entityHits, finalLimit);
+          // Rank entity-PPR discoveries into top-K (no relevance boost) so
+          // query-linked two-hop pages are not append-only; page-PPR remains
+          // the fallback whenever the entity graph yields nothing.
+          hits = fuseEntityPprRanked(pagePprHits, entityHits, finalLimit);
           if (hits.length === 0) hits = bfsHits;
         } else {
           hits = pagePprForQuery(options.graphMode === "ppr-pure");

@@ -268,3 +268,15 @@ describe("rerank sidecar store", () => {
     }
   });
 });
+
+describe("resolveLlmConfig keyword gate settings", () => {
+  it("preserves keyword fusion gate settings on resolved bindings", () => {
+    const cfg = resolveLlmConfig("svc-1", binding(), {
+      ...fallback,
+      rewriteKeywordFusion: false,
+      rewriteKeywordGateScore: 7,
+    });
+    expect(cfg.rewriteKeywordFusion).toBe(false);
+    expect(cfg.rewriteKeywordGateScore).toBe(7);
+  });
+});

@@ -26,6 +26,10 @@ export interface QueryRewriteConfig {
   weightedFusion?: boolean;
   /** Safe keyword gate (default true): first keyword FTS top1 outside baseline top5 replaces rank 5. */
   keywordTailReplace?: boolean;
+  /** Query-level keyword fusion gate (default true): weighted RRF when baseline BM25 top1 score is low. */
+  keywordFusion?: boolean;
+  /** Baseline BM25 top1 threshold below which keyword fusion activates (default 10). */
+  keywordGateScore?: number;
 }
 
 export interface QueryExpansion {
@@ -40,6 +44,7 @@ const DEFAULT_TIMEOUT_MS = 1500;
 const DEFAULT_GENERATIVE_TIMEOUT_MS = 8000;
 const DEFAULT_MAX_KEYWORDS = 5;
 const DEFAULT_MAX_VARIANTS = 3;
+export const DEFAULT_REWRITE_KEYWORD_GATE_SCORE = 10;
 // Reasoning models spend output tokens on hidden reasoning before the answer.
 // Keywords stay on a short budget; HyDE/multiquery need enough headroom for a
 // reasoning model to finish producing visible text (default 4096, env override).
@@ -81,6 +86,8 @@ export function rewriteFromLlmConfig(llm: LlmConfig | null | undefined): QueryRe
     mode,
     weightedFusion: llm.rewriteWeightedFusion === true,
     keywordTailReplace: llm.rewriteKeywordTailReplace !== false,
+    keywordFusion: llm.rewriteKeywordFusion !== false,
+    keywordGateScore: llm.rewriteKeywordGateScore ?? DEFAULT_REWRITE_KEYWORD_GATE_SCORE,
   };
 }
 

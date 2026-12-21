@@ -201,7 +201,7 @@ describe("search feature integration", () => {
     expect(res.timings?.rerankMs).toBeGreaterThanOrEqual(0);
   });
 
-  it("keyword tail gate replaces only rank 5; weighted fusion is opt-in", async () => {
+  it("query-gated keyword fusion protects baseline top1; fallback keeps tail replace", async () => {
     const root = mkdtempSync(join(tmpdir(), "wiki-keywords-"));
     const dataDir = mkdtempSync(join(tmpdir(), "wiki-keywords-data-"));
     const concepts = join(root, "wiki", "concepts");
@@ -246,28 +246,44 @@ describe("search feature integration", () => {
     });
     expect(chat).toHaveBeenCalledTimes(1);
     const safePaths = safe.results.map((r) => r.path);
-    expect(safePaths.slice(0, 4)).toEqual(
-      baseline.results.slice(0, 4).map((r) => r.path),
-    );
-    expect(safePaths[4]).toBe("wiki/concepts/target.md");
+    // Baseline top1 is protected at index 0 even though keyword RRF would
+    // otherwise promote the target above it.
+    expect(safePaths[0]).toBe(baseline.results[0].path);
+    expect(safePaths).toContain("wiki/concepts/target.md");
     expect(safePaths.length).toBe(5);
     expect(safe.timings?.rewriteMs).toBeGreaterThanOrEqual(0);
 
-    // Gate disabled: tail replacement and append leave top5 unchanged.
+    // Gate disabled via threshold: falls back to tail replacement only.
+    const tailOnly = await mgr.search("w", "needle", 5, {
+      embedding: null,
+      rewrite: { client: { chat } },
+      rewriteKeywordGateScore: 0,
+    });
+    const tailPaths = tailOnly.results.map((r) => r.path);
+    expect(tailPaths.slice(0, 4)).toEqual(
+      baseline.results.slice(0, 4).map((r) => r.path),
+    );
+    expect(tailPaths[4]).toBe("wiki/concepts/target.md");
+
+    // Gate disabled via env flag: tail replacement and append leave top5 unchanged
+    // when tail replacement is also off.
     const noTail = await mgr.search("w", "needle", 5, {
       embedding: null,
       rewrite: { client: { chat } },
+      rewriteKeywordFusion: false,
       rewriteKeywordTailReplace: false,
     });
     expect(noTail.results.map((r) => r.path)).toEqual(baseline.results.map((r) => r.path));
     expect(noTail.results.map((r) => r.score)).toEqual(baseline.results.map((r) => r.score));
 
-    // Keyword top1 already in baseline top5 is skipped; top5 stays unchanged.
+    // Keyword top1 already in baseline top5 is skipped by the tail fallback;
+    // top5 stays unchanged.
     const skipBaseline = await mgr.search("w", "needle hit", 5, { embedding: null });
     const skipChat = vi.fn(async () => '["hit"]');
     const skipped = await mgr.search("w", "needle hit", 5, {
       embedding: null,
       rewrite: { client: { chat: skipChat } },
+      rewriteKeywordGateScore: 0,
     });
     expect(skipChat).toHaveBeenCalledTimes(1);
     expect(skipped.results.map((r) => r.path)).toEqual(
