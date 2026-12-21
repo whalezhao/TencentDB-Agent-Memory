@@ -53,7 +53,9 @@ import {
 } from "./entity-vectors.js";
 import { buildRerankDocument, rerankFromLlmConfig, rerankHits, type RerankConfig } from "./rerank.js";
 import {
+  DEFAULT_REWRITE_BASE_WEIGHT,
   DEFAULT_REWRITE_KEYWORD_GATE_SCORE,
+  DEFAULT_REWRITE_KEYWORD_WEIGHT,
   expandQuery,
   rewriteFromLlmConfig,
   rewriteQuery,
@@ -198,8 +200,14 @@ export interface SearchOptions {
   rewriteKeywordTailReplace?: boolean;
   /** Query-level keyword fusion gate (default true): weighted RRF when baseline BM25 top1 score is low. */
   rewriteKeywordFusion?: boolean;
-  /** Baseline BM25 top1 score threshold below which keyword fusion activates (default 10). */
+  /** Baseline BM25 top1 score threshold below which keyword fusion activates (default 11). */
   rewriteKeywordGateScore?: number;
+  /** Original BM25 weight in keyword fusion RRF (default 2). */
+  rewriteBaseWeight?: number;
+  /** Per-keyword weight in keyword fusion RRF (default 1). */
+  rewriteKeywordWeight?: number;
+  /** Keep baseline BM25 top1 at index 0 after keyword fusion (default true). */
+  rewriteProtectTop1?: boolean;
   /** entity-ppr tuning overrides (default: seedWeight .8, seedTopK 8, structuralFilter false, depth1Boost false, pageSeedWeight 1.0). */
   entityPprSeedWeight?: number;
   entityPprSeedTopK?: number;
@@ -894,7 +902,6 @@ const RELATED_CAP = 10;
 const EXPANSION_CAP = 200;
 /** RRF weight for BM25 vs vector; lexical strong hits must not be displaced by noisy vector lists. */
 const BM25_RRF_WEIGHT = 2;
-const KEYWORD_REWRITE_RRF_WEIGHT = 1;
 
 /**
  * Build the `related` field for one result page (PRD FR-1).
@@ -1739,6 +1746,16 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
             options.rewriteKeywordGateScore ??
             rewriteCfg?.keywordGateScore ??
             DEFAULT_REWRITE_KEYWORD_GATE_SCORE;
+          const rewriteBaseWeight =
+            options.rewriteBaseWeight ??
+            rewriteCfg?.baseWeight ??
+            DEFAULT_REWRITE_BASE_WEIGHT;
+          const rewriteKeywordWeight =
+            options.rewriteKeywordWeight ??
+            rewriteCfg?.keywordWeight ??
+            DEFAULT_REWRITE_KEYWORD_WEIGHT;
+          const rewriteProtectTop1 =
+            options.rewriteProtectTop1 ?? rewriteCfg?.protectTop1 ?? true;
           const baselineTop1 = bm25Ranked[0];
           const baselineTop1Score = baselineTop1?.score ?? 0;
           const useKeywordFusion =
@@ -1760,7 +1777,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
                 if (kwHits.length > 0) {
                   keywordLists.push({
                     ids: kwHits.map((h) => h.id),
-                    weight: KEYWORD_REWRITE_RRF_WEIGHT,
+                    weight: rewriteKeywordWeight,
                   });
                 }
               } catch {
@@ -1771,7 +1788,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
               const originalIds = bm25Ranked.map((h) => h.id);
               const originalSet = new Set(originalIds);
               const fused = rrfFuseWeighted(
-                [{ ids: originalIds, weight: BM25_RRF_WEIGHT }, ...keywordLists],
+                [{ ids: originalIds, weight: rewriteBaseWeight }, ...keywordLists],
                 RRF_K,
               );
               const positiveScores = bm25Ranked.map((h) => h.score).filter((s) => s > 0);
@@ -1781,7 +1798,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
               let fusedHits = [...fused.entries()]
                 .map(([id, score]) => ({ id, score: score * scale }))
                 .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
-              if (baselineTop1 && originalSet.has(baselineTop1.id)) {
+              if (rewriteProtectTop1 && baselineTop1 && originalSet.has(baselineTop1.id)) {
                 const topEntry = fusedHits.find((h) => h.id === baselineTop1.id) ?? {
                   id: baselineTop1.id,
                   score: baselineTop1.score,

@@ -503,6 +503,9 @@ export function resolveLlmConfig(
     | "rewriteKeywordTailReplace"
     | "rewriteKeywordFusion"
     | "rewriteKeywordGateScore"
+    | "rewriteBaseWeight"
+    | "rewriteKeywordWeight"
+    | "rewriteProtectTop1"
     | "entityPprSeedWeight"
     | "entityPprSeedTopK"
     | "entityPprStructuralFilter"
@@ -518,6 +521,9 @@ export function resolveLlmConfig(
     rewriteKeywordTailReplace: fallback.rewriteKeywordTailReplace,
     rewriteKeywordFusion: fallback.rewriteKeywordFusion,
     rewriteKeywordGateScore: fallback.rewriteKeywordGateScore,
+    rewriteBaseWeight: fallback.rewriteBaseWeight,
+    rewriteKeywordWeight: fallback.rewriteKeywordWeight,
+    rewriteProtectTop1: fallback.rewriteProtectTop1,
     entityPprSeedWeight: fallback.entityPprSeedWeight,
     entityPprSeedTopK: fallback.entityPprSeedTopK,
     entityPprStructuralFilter: fallback.entityPprStructuralFilter,

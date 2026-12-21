@@ -30,6 +30,12 @@ export interface QueryRewriteConfig {
   keywordFusion?: boolean;
   /** Baseline BM25 top1 threshold below which keyword fusion activates (default 10). */
   keywordGateScore?: number;
+  /** Weight of the original ranking in keyword fusion RRF (default 2). */
+  baseWeight?: number;
+  /** Weight of each keyword expansion ranking in keyword fusion RRF (default 1). */
+  keywordWeight?: number;
+  /** Keep baseline BM25 top1 at index 0 after keyword fusion (default true). */
+  protectTop1?: boolean;
 }
 
 export interface QueryExpansion {
@@ -45,6 +51,8 @@ const DEFAULT_GENERATIVE_TIMEOUT_MS = 8000;
 const DEFAULT_MAX_KEYWORDS = 5;
 const DEFAULT_MAX_VARIANTS = 3;
 export const DEFAULT_REWRITE_KEYWORD_GATE_SCORE = 11;
+export const DEFAULT_REWRITE_BASE_WEIGHT = 2;
+export const DEFAULT_REWRITE_KEYWORD_WEIGHT = 1;
 // Reasoning models spend output tokens on hidden reasoning before the answer.
 // Keywords stay on a short budget; HyDE/multiquery need enough headroom for a
 // reasoning model to finish producing visible text (default 4096, env override).
@@ -100,6 +108,9 @@ export function rewriteFromLlmConfig(llm: LlmConfig | null | undefined): QueryRe
     keywordTailReplace: llm.rewriteKeywordTailReplace === true,
     keywordFusion: llm.rewriteKeywordFusion !== false,
     keywordGateScore: llm.rewriteKeywordGateScore ?? DEFAULT_REWRITE_KEYWORD_GATE_SCORE,
+    baseWeight: llm.rewriteBaseWeight ?? DEFAULT_REWRITE_BASE_WEIGHT,
+    keywordWeight: llm.rewriteKeywordWeight ?? DEFAULT_REWRITE_KEYWORD_WEIGHT,
+    protectTop1: llm.rewriteProtectTop1 !== false,
   };
 }
 

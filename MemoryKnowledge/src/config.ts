@@ -95,6 +95,12 @@ export interface LlmConfig {
   rewriteKeywordFusion?: boolean;
   /** Baseline BM25 top1 score below which keyword fusion activates (env LLM_REWRITE_KEYWORD_GATE_SCORE, default 11). */
   rewriteKeywordGateScore?: number;
+  /** Weight of the original BM25 ranking in keyword fusion RRF (env LLM_REWRITE_BASE_WEIGHT, default 2). */
+  rewriteBaseWeight?: number;
+  /** Weight of each keyword expansion ranking in keyword fusion RRF (env LLM_REWRITE_KEYWORD_WEIGHT, default 1). */
+  rewriteKeywordWeight?: number;
+  /** Keep baseline BM25 top1 at index 0 after keyword fusion (env LLM_REWRITE_PROTECT_TOP1, default true). */
+  rewriteProtectTop1?: boolean;
   /**
    * Hybrid rerank safety: when hybrid fusion + rerank succeed, keep baseline
    * top-5 and only reorder them unless baseline top1 score is below the gate
@@ -361,6 +367,9 @@ export function loadConfig(): ServiceConfig {
       rewriteKeywordTailReplace: envBool("LLM_REWRITE_KEYWORD_TAIL", false),
       rewriteKeywordFusion: envBool("LLM_REWRITE_KEYWORD_FUSION", true),
       rewriteKeywordGateScore: envNumber("LLM_REWRITE_KEYWORD_GATE_SCORE", 11),
+      rewriteBaseWeight: envNumber("LLM_REWRITE_BASE_WEIGHT", 2),
+      rewriteKeywordWeight: envNumber("LLM_REWRITE_KEYWORD_WEIGHT", 1),
+      rewriteProtectTop1: envBool("LLM_REWRITE_PROTECT_TOP1", true),
       rerankHybridSafe: envBool("LLM_RERANK_HYBRID_SAFE", true),
       rerankHybridGateScore: envNumber("LLM_RERANK_HYBRID_GATE_SCORE", 12),
       entityPprSeedWeight: envNumber("LLM_ENTITY_PPR_SEED_WEIGHT", 0.8),

@@ -343,6 +343,31 @@ describe("search feature integration", () => {
     expect(safePaths.length).toBe(5);
     expect(safe.timings?.rewriteMs).toBeGreaterThanOrEqual(0);
 
+    // Disabling top1 protection lets the keyword-promoted target take rank 0.
+    const noProtect = await mgr.search("w", "needle", 5, {
+      embedding: null,
+      rewrite: { client: { chat } },
+      rewriteProtectTop1: false,
+    });
+    expect(noProtect.results[0].path).toBe("wiki/concepts/target.md");
+
+    // A heavy original weight keeps the baseline order/top5 even without protection.
+    const heavyBase = await mgr.search("w", "needle", 5, {
+      embedding: null,
+      rewrite: { client: { chat } },
+      rewriteProtectTop1: false,
+      rewriteBaseWeight: 1000,
+    });
+    expect(heavyBase.results.map((r) => r.path)).toEqual(baseline.results.map((r) => r.path));
+
+    // Zero keyword weight removes keyword influence, leaving baseline order.
+    const zeroKeyword = await mgr.search("w", "needle", 5, {
+      embedding: null,
+      rewrite: { client: { chat } },
+      rewriteKeywordWeight: 0,
+    });
+    expect(zeroKeyword.results.map((r) => r.path)).toEqual(baseline.results.map((r) => r.path));
+
     // Gate disabled via threshold and tail replace explicitly enabled: tail replacement only.
     const tailOnly = await mgr.search("w", "needle", 5, {
       embedding: null,

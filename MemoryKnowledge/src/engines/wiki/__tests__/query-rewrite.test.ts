@@ -25,13 +25,22 @@ describe("query rewrite", () => {
     const defaults = rewriteFromLlmConfig(llm);
     expect(defaults?.keywordFusion).toBe(true);
     expect(defaults?.keywordGateScore).toBe(11);
+    expect(defaults?.baseWeight).toBe(2);
+    expect(defaults?.keywordWeight).toBe(1);
+    expect(defaults?.protectTop1).toBe(true);
     const custom = rewriteFromLlmConfig({
       ...llm,
       rewriteKeywordFusion: false,
       rewriteKeywordGateScore: 5,
+      rewriteBaseWeight: 0.5,
+      rewriteKeywordWeight: 3,
+      rewriteProtectTop1: false,
     });
     expect(custom?.keywordFusion).toBe(false);
     expect(custom?.keywordGateScore).toBe(5);
+    expect(custom?.baseWeight).toBe(0.5);
+    expect(custom?.keywordWeight).toBe(3);
+    expect(custom?.protectTop1).toBe(false);
   });
 
   it("parses JSON array keywords and removes the original query", async () => {

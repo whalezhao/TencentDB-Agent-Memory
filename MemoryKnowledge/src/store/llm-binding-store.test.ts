@@ -275,8 +275,14 @@ describe("resolveLlmConfig keyword gate settings", () => {
       ...fallback,
       rewriteKeywordFusion: false,
       rewriteKeywordGateScore: 7,
+      rewriteBaseWeight: 1.5,
+      rewriteKeywordWeight: 2,
+      rewriteProtectTop1: false,
     });
     expect(cfg.rewriteKeywordFusion).toBe(false);
     expect(cfg.rewriteKeywordGateScore).toBe(7);
+    expect(cfg.rewriteBaseWeight).toBe(1.5);
+    expect(cfg.rewriteKeywordWeight).toBe(2);
+    expect(cfg.rewriteProtectTop1).toBe(false);
   });
 });
