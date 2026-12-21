@@ -62,6 +62,8 @@ export interface LlmConfig {
   embeddingBatchSize?: number;
   /** Per-query embedding budget (ms); timeout falls back to BM25 for that query. */
   embeddingQueryTimeoutMs?: number;
+  /** Enrich entity/triple vector text with page titles and relations (env LLM_ENTITY_VECTOR_ENRICH, default true). */
+  entityVectorEnrich?: boolean;
   /** Optional rerank (endpoint or listwise). Disabled unless explicitly enabled. */
   rerankEnabled?: boolean;
   /** endpoint (default, OpenAI-compatible `POST {baseUrl}/rerank`) | listwise (chat LLM). */
@@ -110,6 +112,9 @@ export interface LlmConfig {
   rerankHybridGateScore?: number;
   /** entity-ppr seed/filter tuning (defaults preserve 2b85a9b parity). */
   entityPprSeedWeight?: number;
+  entityPprVectorSeedWeight?: number;
+  /** Multiplier for hop=0 page seeds before entity-ppr output fusion (default 1.0). */
+  entityPprSeedDecay?: number;
   entityPprSeedTopK?: number;
   entityPprStructuralFilter?: boolean;
   entityPprDepth1Boost?: boolean;
@@ -342,6 +347,7 @@ export function loadConfig(): ServiceConfig {
       embeddingMaxInputChars: envOptionalInt("LLM_EMBEDDING_MAX_INPUT_CHARS"),
       embeddingBatchSize: envOptionalInt("LLM_EMBEDDING_BATCH_SIZE"),
       embeddingQueryTimeoutMs: envOptionalInt("LLM_EMBEDDING_QUERY_TIMEOUT_MS"),
+      entityVectorEnrich: envBool("LLM_ENTITY_VECTOR_ENRICH", true),
       rerankEnabled: envBool("LLM_RERANK_ENABLED", false),
       rerankMode: env("LLM_RERANK_MODE", "endpoint") === "listwise" ? "listwise" : "endpoint",
       rerankBaseUrl: env("LLM_RERANK_BASE_URL", ""),
@@ -373,6 +379,8 @@ export function loadConfig(): ServiceConfig {
       rerankHybridSafe: envBool("LLM_RERANK_HYBRID_SAFE", true),
       rerankHybridGateScore: envNumber("LLM_RERANK_HYBRID_GATE_SCORE", 12),
       entityPprSeedWeight: envNumber("LLM_ENTITY_PPR_SEED_WEIGHT", 0.8),
+      entityPprVectorSeedWeight: envNumber("LLM_ENTITY_PPR_VECTOR_SEED_WEIGHT", 0),
+      entityPprSeedDecay: envNumber("LLM_ENTITY_PPR_SEED_DECAY", 1),
       entityPprSeedTopK:
         envOptionalInt("LLM_ENTITY_PPR_SEED_TOP_K") ?? envInt("LLM_ENTITY_PPR_SEED_TOPK", 8),
       entityPprStructuralFilter: envBool("LLM_ENTITY_PPR_STRUCTURAL_FILTER", false),

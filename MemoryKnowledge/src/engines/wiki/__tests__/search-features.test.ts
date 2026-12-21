@@ -971,7 +971,11 @@ describe("search feature integration", () => {
     const sidecar = readEntityVectors(root);
     expect(sidecar?.model).toBe("mock-embed");
     expect(sidecar?.dimensions).toBe(3);
-    expect(sidecar?.entries.some((e) => e.kind === "entity" && e.text === "SharedWidget")).toBe(true);
+    expect(
+      sidecar?.entries.some(
+        (e) => e.kind === "entity" && e.text.includes("SharedWidget") && e.text.includes("pages:"),
+      ),
+    ).toBe(true);
     expect(sidecar?.entries.some((e) => e.kind === "triple" && e.text.includes("uses"))).toBe(true);
 
     // Reindex regenerates the sidecar from existing entity edges.
@@ -1000,6 +1004,7 @@ describe("search feature integration", () => {
       seedLimit: 1,
       embedding,
       graphMode: "entity-ppr",
+      entityPprVectorSeedWeight: 1,
     });
     expect(res.results[0].path).toBe("wiki/concepts/alpha.md");
     expect(res.results.some((r) => r.path === "wiki/concepts/beta.md")).toBe(true);
@@ -1121,6 +1126,22 @@ describe("search feature integration", () => {
     const paths = res.results.map((r) => r.path);
     expect(paths).toContain("wiki/concepts/alpha.md");
     expect(paths).toContain("wiki/concepts/beta.md");
+
+    // seedDecay scales frozen hop=0 page seeds before entity-ppr fusion so
+    // entity-bridge discoveries can outrank the original BM25 seed.
+    const decayed = await mgr.search("w", "Gamma HiddenBridge", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding: null,
+      graphMode: "entity-ppr",
+      entityPprSeedDecay: 0,
+    });
+    const decayedPaths = decayed.results.map((r) => r.path);
+    expect(decayedPaths[0]).not.toBe("wiki/concepts/gamma.md");
+    expect(decayedPaths).toContain("wiki/concepts/alpha.md");
+    expect(decayedPaths).toContain("wiki/concepts/beta.md");
   });
 });
 

@@ -308,6 +308,31 @@ describe("entity graph", () => {
     const entityOnly = fuseEntityVectorSeeds(pages, hits, { topK: 1, weight: 1, pageWeight: 0 });
     expect(entityOnly.map((s) => s.id)).toEqual(["entity:a"]);
     expect(entityOnly[0].score).toBeCloseTo(10, 5);
+
+    // Secondary vector-seed group has an independent weight; default/zero
+    // weight leaves page + lexical seeds untouched.
+    const vectorHits = [
+      { kind: "entity" as const, nodeId: "entity:v1", score: 0.8 },
+      { kind: "entity" as const, nodeId: "entity:v2", score: 0.4 },
+    ];
+    const lexicalHits = [{ kind: "entity" as const, nodeId: "entity:l1", score: 0.6 }];
+    const withVector = fuseEntityVectorSeeds(pages, lexicalHits, {
+      topK: 2,
+      weight: 0.8,
+      extraHits: vectorHits,
+      extraWeight: 0.25,
+    });
+    const wm = new Map(withVector.map((s) => [s.id, s.score]));
+    expect(wm.get("entity:l1")).toBeCloseTo(8, 5);
+    expect(wm.get("entity:v1")).toBeCloseTo(2.5, 5);
+    expect(wm.get("entity:v2")).toBeCloseTo(1.25, 5);
+    const withoutVector = fuseEntityVectorSeeds(pages, lexicalHits, {
+      topK: 2,
+      weight: 0.8,
+      extraHits: vectorHits,
+      extraWeight: 0,
+    });
+    expect(withoutVector.some((s) => s.id.startsWith("entity:v"))).toBe(false);
   });
 
   it("collects depth-1 pages adjacent to query entities in either direction", () => {

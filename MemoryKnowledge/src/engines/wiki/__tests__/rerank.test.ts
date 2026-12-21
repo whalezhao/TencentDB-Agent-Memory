@@ -382,6 +382,8 @@ describe("rerank", () => {
       "LLM_RERANK_HYBRID_SAFE",
       "LLM_RERANK_HYBRID_GATE_SCORE",
       "LLM_ENTITY_PPR_SEED_WEIGHT",
+      "LLM_ENTITY_PPR_VECTOR_SEED_WEIGHT",
+      "LLM_ENTITY_PPR_SEED_DECAY",
       "LLM_ENTITY_PPR_SEED_TOP_K",
       "LLM_ENTITY_PPR_PAGE_SEED_WEIGHT",
       "LLM_ENTITY_PPR_STRUCTURAL_FILTER",
@@ -395,6 +397,8 @@ describe("rerank", () => {
       expect(defaults.rerankHybridSafe).toBe(true);
       expect(defaults.rerankHybridGateScore).toBe(12);
       expect(defaults.entityPprSeedWeight).toBe(0.8);
+      expect(defaults.entityPprVectorSeedWeight).toBe(0);
+      expect(defaults.entityPprSeedDecay).toBe(1);
       expect(defaults.entityPprSeedTopK).toBe(8);
       expect(defaults.entityPprPageSeedWeight).toBe(1);
       expect(defaults.entityPprStructuralFilter).toBe(false);
@@ -407,6 +411,8 @@ describe("rerank", () => {
       process.env.LLM_RERANK_HYBRID_SAFE = "false";
       process.env.LLM_RERANK_HYBRID_GATE_SCORE = "3";
       process.env.LLM_ENTITY_PPR_SEED_WEIGHT = "0.3";
+      process.env.LLM_ENTITY_PPR_VECTOR_SEED_WEIGHT = "0.5";
+      process.env.LLM_ENTITY_PPR_SEED_DECAY = "0.25";
       process.env.LLM_ENTITY_PPR_SEED_TOP_K = "4";
       process.env.LLM_ENTITY_PPR_PAGE_SEED_WEIGHT = "0.5";
       process.env.LLM_ENTITY_PPR_STRUCTURAL_FILTER = "true";
@@ -416,6 +422,8 @@ describe("rerank", () => {
       expect(env.rerankHybridSafe).toBe(false);
       expect(env.rerankHybridGateScore).toBe(3);
       expect(env.entityPprSeedWeight).toBe(0.3);
+      expect(env.entityPprVectorSeedWeight).toBe(0.5);
+      expect(env.entityPprSeedDecay).toBe(0.25);
       expect(env.entityPprSeedTopK).toBe(4);
       expect(env.entityPprPageSeedWeight).toBe(0.5);
       expect(env.entityPprStructuralFilter).toBe(true);

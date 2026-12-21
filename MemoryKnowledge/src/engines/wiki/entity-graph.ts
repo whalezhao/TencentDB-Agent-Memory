@@ -585,7 +585,14 @@ export interface EntityVectorSeedHit {
 export function fuseEntityVectorSeeds(
   pageSeeds: GraphSearchSeed[],
   hits: EntityVectorSeedHit[],
-  opts: { topK?: number; weight?: number; pageWeight?: number } = {},
+  opts: {
+    topK?: number;
+    weight?: number;
+    pageWeight?: number;
+    /** Secondary hit group (e.g. vector seeds) with an independent weight. */
+    extraHits?: EntityVectorSeedHit[];
+    extraWeight?: number;
+  } = {},
 ): GraphSearchSeed[] {
   const pageWeight =
     Number.isFinite(opts.pageWeight) && (opts.pageWeight as number) >= 0
@@ -601,30 +608,35 @@ export function fuseEntityVectorSeeds(
     for (const [id, score] of rawPage) byId.set(id, score * pageWeight);
   }
   const topK = Math.max(0, opts.topK ?? 8);
-  const weight = Math.max(0, opts.weight ?? 0.8);
-  const selected = hits
-    .filter((h) => Number.isFinite(h.score) && h.score > 0 && !!h.nodeId)
-    .sort((a, b) => b.score - a.score || a.nodeId.localeCompare(b.nodeId))
-    .slice(0, topK);
   let maxPage = 0.000001;
   for (const seed of rawPage.values()) {
     if (Number.isFinite(seed) && seed > maxPage) maxPage = seed;
   }
-  const maxHit = selected[0]?.score ?? 0;
-  if (maxHit <= 0) return [...byId.entries()].map(([id, score]) => ({ id, score }));
-  const base = maxPage * weight;
-  for (const hit of selected) {
-    const scaled = base * (hit.score / maxHit);
-    if (scaled <= 0) continue;
-    const endpoints =
-      hit.kind === "triple" && hit.relatedNodeId ? [hit.nodeId, hit.relatedNodeId] : [hit.nodeId];
-    for (const id of endpoints) {
-      if (!id) continue;
-      // Preserve an existing page seed score; only add missing endpoints.
-      if (!byId.has(id)) byId.set(id, scaled);
-      else if (isEntityNodeId(id)) byId.set(id, Math.max(byId.get(id)!, scaled));
+  const applyHits = (group: EntityVectorSeedHit[], weight: number) => {
+    const effectiveWeight = Math.max(0, Number.isFinite(weight) ? weight : 0);
+    if (effectiveWeight <= 0) return;
+    const selected = group
+      .filter((h) => Number.isFinite(h.score) && h.score > 0 && !!h.nodeId)
+      .sort((a, b) => b.score - a.score || a.nodeId.localeCompare(b.nodeId))
+      .slice(0, topK);
+    const maxHit = selected[0]?.score ?? 0;
+    if (maxHit <= 0) return;
+    const base = maxPage * effectiveWeight;
+    for (const hit of selected) {
+      const scaled = base * (hit.score / maxHit);
+      if (scaled <= 0) continue;
+      const endpoints =
+        hit.kind === "triple" && hit.relatedNodeId ? [hit.nodeId, hit.relatedNodeId] : [hit.nodeId];
+      for (const id of endpoints) {
+        if (!id) continue;
+        // Preserve an existing page seed score; only add missing endpoints.
+        if (!byId.has(id)) byId.set(id, scaled);
+        else if (isEntityNodeId(id)) byId.set(id, Math.max(byId.get(id)!, scaled));
+      }
     }
-  }
+  };
+  applyHits(hits, opts.weight ?? 0.8);
+  applyHits(opts.extraHits ?? [], opts.extraWeight ?? 0);
   return [...byId.entries()].map(([id, score]) => ({ id, score }));
 }
 

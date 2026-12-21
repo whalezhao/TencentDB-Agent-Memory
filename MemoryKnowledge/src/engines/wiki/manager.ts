@@ -210,6 +210,10 @@ export interface SearchOptions {
   rewriteProtectTop1?: boolean;
   /** entity-ppr tuning overrides (default: seedWeight .8, seedTopK 8, structuralFilter false, depth1Boost false, pageSeedWeight 1.0). */
   entityPprSeedWeight?: number;
+  /** Weight of embedding-based entity/triple seeds (default 0 = off). */
+  entityPprVectorSeedWeight?: number;
+  /** Multiplier for hop=0 page seed scores before entity-ppr output fusion (default 1). */
+  entityPprSeedDecay?: number;
   entityPprSeedTopK?: number;
   entityPprStructuralFilter?: boolean;
   entityPprDepth1Boost?: boolean;
@@ -1714,6 +1718,15 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       options.rerank !== undefined ? options.rerank : rerankFromLlmConfig(options.llm);
     const entityPprSeedWeight =
       options.entityPprSeedWeight ?? options.llm?.entityPprSeedWeight ?? 0.8;
+    const entityPprVectorSeedWeight = Math.max(
+      0,
+      options.entityPprVectorSeedWeight ?? options.llm?.entityPprVectorSeedWeight ?? 0,
+    );
+    const entityPprSeedDecayRaw =
+      options.entityPprSeedDecay ?? options.llm?.entityPprSeedDecay ?? 1;
+    const entityPprSeedDecay = Number.isFinite(entityPprSeedDecayRaw)
+      ? Math.max(0, entityPprSeedDecayRaw)
+      : 1;
     const entityPprSeedTopK =
       options.entityPprSeedTopK ?? options.llm?.entityPprSeedTopK ?? 8;
     const entityPprStructuralFilter =
@@ -2280,12 +2293,13 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
           const visiblePageIds = new Set<string>();
           for (const m of metaById.values()) if (!HIDDEN_TYPES.has(m.type)) visiblePageIds.add(m.id);
           const vectorSeedHits: EntityVectorSeedHit[] = [];
-          if (embeddingCfg && queryVec && queryVec.length > 0) {
+          if (entityPprVectorSeedWeight > 0 && embeddingCfg && queryVec && queryVec.length > 0) {
             let sidecar = null;
             try {
               const currentInputs = collectEntityVectorInputs(
                 [...metaById.values()],
                 readEntityEdges(db),
+                { enrich: embeddingCfg.entityVectorEnrich !== false },
               );
               const expectedSignature = entityVectorSignature(currentInputs);
               sidecar = readEntityVectors(state.path, {
@@ -2312,21 +2326,25 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
             }
           }
           // Lexical entity-name hits keep entity-ppr functional without any
-          // embedding config/sidecar; fuse them with vector seeds, which stay
-          // the primary ranking signal when available.
+          // embedding config/sidecar; vector seeds have an independent weight
+          // (default 0, off) so they can be tuned after enriched sidecar eval.
           const lexicalSeedHits = matchEntityNodesByQuery(pg.entityDigraph, query, {
             tokens,
             topK: entityPprSeedTopK,
           });
-          const entityPprSeeds = fuseEntityVectorSeeds(
-            seeds,
-            [...vectorSeedHits, ...lexicalSeedHits],
-            {
-              topK: entityPprSeedTopK,
-              weight: entityPprSeedWeight,
-              pageWeight: entityPprPageSeedWeight,
-            },
-          );
+          const seedBase = entityPprStructuralFilter
+            ? seeds.filter((s) => !structuralPageIds.has(s.id))
+            : seeds;
+          const fusedSeeds = fuseEntityVectorSeeds(seedBase, lexicalSeedHits, {
+            topK: entityPprSeedTopK,
+            weight: entityPprSeedWeight,
+            pageWeight: entityPprPageSeedWeight,
+            extraHits: vectorSeedHits,
+            extraWeight: entityPprVectorSeedWeight,
+          });
+          const entityPprSeeds = entityPprStructuralFilter
+            ? fusedSeeds.filter((s) => !structuralPageIds.has(s.id))
+            : fusedSeeds;
           const entityHitsRaw = entityPprSearch(pg.entityDigraph, entityPprSeeds, {
             ...bfsOpts,
             damping: 0.85,
@@ -2360,14 +2378,27 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
             if (depth1PageIds.size > 0) depth1BoostIds = depth1PageIds;
           }
           // Rank entity-PPR discoveries into top-K while page-PPR remains the
-          // fallback whenever the entity graph yields nothing.
+          // fallback whenever the entity graph yields nothing. Seed decay
+          // scales frozen hop=0 page seeds before fusion so entity-bridge
+          // depth-1/2 discoveries can enter top-K.
+          const decaySeedHit = (h: GraphSearchHit): GraphSearchHit =>
+            h.hop === 0 && entityPprSeedDecay !== 1
+              ? { ...h, score: h.score * entityPprSeedDecay }
+              : h;
+          const pagePprForFusion =
+            entityPprSeedDecay === 1 ? pagePprHits : pagePprHits.map(decaySeedHit);
+          const entityHitsForFusion =
+            entityPprSeedDecay === 1 ? entityHits : entityHits.map(decaySeedHit);
           hits = fuseEntityPprRanked(
-            pagePprHits,
-            entityHits,
+            pagePprForFusion,
+            entityHitsForFusion,
             finalLimit,
             depth1BoostIds ? { depth1BoostIds } : undefined,
           );
-          entityPprRankOrder = [...entityHits.map((h) => h.id), ...hits.map((h) => h.id)];
+          entityPprRankOrder = [
+            ...entityHitsForFusion.map((h) => h.id),
+            ...hits.map((h) => h.id),
+          ];
           if (entityPprStructuralFilter) {
             // Structural pages were filtered out; backfill freed slots from BFS
             // and the original seed order (never re-adding structural pages).
@@ -2383,7 +2414,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
                 if (hits.length >= finalLimit) break;
                 if (seen.has(seed.id) || structuralPageIds.has(seed.id)) continue;
                 seen.add(seed.id);
-                hits.push({ id: seed.id, score: seed.score, hop: 0 });
+                hits.push({ id: seed.id, score: seed.score * entityPprSeedDecay, hop: 0 });
               }
             }
           }

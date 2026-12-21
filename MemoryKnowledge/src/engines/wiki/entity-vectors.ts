@@ -21,6 +21,8 @@ import { cosineSimilarity, embedTexts, type EmbeddingConfig } from "./embedding.
 
 export const ENTITY_VECTORS_FILENAME = "entity-vectors.json";
 const SIDECAR_VERSION = 1;
+const MAX_ENTITY_VECTOR_TEXT_CHARS = 200;
+const MAX_ENTITY_VECTOR_PAGES = 5;
 
 export interface EntityVectorInput {
   id: string;
@@ -102,15 +104,31 @@ export function entityVectorsPath(projectPath: string): string {
   return join(projectPath, ENTITY_VECTORS_FILENAME);
 }
 
+export interface CollectEntityVectorOptions {
+  /** Enrich entity/triple text with adjacent page titles and relation descriptions (default true). */
+  enrich?: boolean;
+}
+
+function truncateEntityVectorText(text: string): string {
+  return text.length > MAX_ENTITY_VECTOR_TEXT_CHARS
+    ? text.slice(0, MAX_ENTITY_VECTOR_TEXT_CHARS).trimEnd()
+    : text;
+}
+
 /**
  * Collect embeddable entity nodes and relation triples from typed entity edges.
- * - entity: one entry per synthetic `entity:*` node (display name if available)
- * - triple: one entry per non-mention relation edge source-label-target
+ * - entity: one entry per synthetic `entity:*` node. With enrichment (default),
+ *   text = name + adjacent page titles (≤5) + incident relation descriptions
+ *   (deduped, ≤200 chars), so plain name-only vectors gain page/relation context.
+ * - triple: one entry per non-mention relation edge source-label-target, with
+ *   source/target entity page titles appended when available.
  */
 export function collectEntityVectorInputs(
   pages: Array<Pick<WikiPage, "id" | "title">>,
   edges: EntityEdgeRow[],
+  opts?: CollectEntityVectorOptions,
 ): EntityVectorInput[] {
+  const enrich = opts?.enrich !== false;
   const pageTitles = new Map<string, string>();
   for (const p of pages) pageTitles.set(p.id, p.title);
   const names = new Map<string, string>();
@@ -132,13 +150,56 @@ export function collectEntityVectorInputs(
     }
   }
 
+  const neighborPageTitles = new Map<string, string[]>();
+  const entityRelations = new Map<string, string[]>();
+  if (enrich) {
+    const addTitle = (entityId: string, pageId: string): void => {
+      const title = pageTitles.get(pageId)?.trim();
+      if (!title) return;
+      const list = neighborPageTitles.get(entityId) ?? [];
+      if (!list.includes(title)) list.push(title);
+      neighborPageTitles.set(entityId, list);
+    };
+    const addRelation = (entityId: string, description: string): void => {
+      const list = entityRelations.get(entityId) ?? [];
+      if (!list.includes(description)) list.push(description);
+      entityRelations.set(entityId, list);
+    };
+    for (const e of edges) {
+      if (isEntityNodeId(e.source_id) && pageTitles.has(e.target_id)) {
+        addTitle(e.source_id, e.target_id);
+      }
+      if (isEntityNodeId(e.target_id) && pageTitles.has(e.source_id)) {
+        addTitle(e.target_id, e.source_id);
+      }
+      if (e.kind === "mention") continue;
+      const label = e.label?.trim();
+      if (!label || !e.source_id || !e.target_id || e.source_id === e.target_id) continue;
+      const description = `${nameOf(e.source_id)} ${label} ${nameOf(e.target_id)}`;
+      if (isEntityNodeId(e.source_id)) addRelation(e.source_id, description);
+      if (isEntityNodeId(e.target_id)) addRelation(e.target_id, description);
+    }
+  }
+
   const out: EntityVectorInput[] = [];
   const seenEntity = new Set<string>();
   for (const id of [...entityIds].sort((a, b) => a.localeCompare(b))) {
     if (seenEntity.has(id)) continue;
     seenEntity.add(id);
-    const text = nameOf(id).trim();
+    let text = nameOf(id).trim();
     if (!text) continue;
+    if (enrich) {
+      const parts = [text];
+      const titles = neighborPageTitles.get(id) ?? [];
+      if (titles.length > 0) {
+        parts.push(`pages: ${titles.slice(0, MAX_ENTITY_VECTOR_PAGES).join(", ")}`);
+      }
+      const relations = entityRelations.get(id) ?? [];
+      if (relations.length > 0) {
+        parts.push(`relations: ${relations.join("; ")}`);
+      }
+      text = truncateEntityVectorText(parts.join(" | "));
+    }
     out.push({ id: `e:${id}`, kind: "entity", nodeId: id, text });
   }
 
@@ -150,12 +211,26 @@ export function collectEntityVectorInputs(
     const key = `${e.source_id}\u0000${label}\u0000${e.target_id}`;
     if (seenTriple.has(key)) continue;
     seenTriple.add(key);
+    let text = `${nameOf(e.source_id)} ${label} ${nameOf(e.target_id)}`;
+    if (enrich) {
+      const contextTitles: string[] = [];
+      for (const endpoint of [e.source_id, e.target_id]) {
+        if (!isEntityNodeId(endpoint)) continue;
+        for (const title of neighborPageTitles.get(endpoint) ?? []) {
+          if (!text.includes(title) && !contextTitles.includes(title)) contextTitles.push(title);
+        }
+      }
+      if (contextTitles.length > 0) {
+        text = `${text} | pages: ${contextTitles.slice(0, MAX_ENTITY_VECTOR_PAGES).join(", ")}`;
+      }
+      text = truncateEntityVectorText(text);
+    }
     out.push({
       id: `t:${key}`,
       kind: "triple",
       nodeId: e.source_id,
       relatedNodeId: e.target_id,
-      text: `${nameOf(e.source_id)} ${label} ${nameOf(e.target_id)}`,
+      text,
     });
   }
   return out;
@@ -204,7 +279,9 @@ export async function generateEntityVectors(
   opts?: { force?: boolean },
 ): Promise<EntityVectorsStatus> {
   if (!embedding) return { entries: 0, skipped: false, reason: "no-embedding" };
-  const inputs = collectEntityVectorInputs(pages, edges);
+  const inputs = collectEntityVectorInputs(pages, edges, {
+    enrich: embedding.entityVectorEnrich !== false,
+  });
   const signature = entityVectorSignature(inputs);
   const meta = readEntityVectorMeta(projectPath);
   const modelMatch = meta?.model === embedding.model;

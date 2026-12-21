@@ -411,7 +411,7 @@ export function resolveLlmConfig(
   // global LLM_EMBEDDING_* profile.
   const embedding = (b: LlmBindingRow | null): Pick<
     LlmConfig,
-    "embeddingBaseUrl" | "embeddingApiKey" | "embeddingModel" | "embeddingDimensions" | "embeddingTimeoutMs" | "embeddingMaxInputChars" | "embeddingBatchSize"
+    "embeddingBaseUrl" | "embeddingApiKey" | "embeddingModel" | "embeddingDimensions" | "embeddingTimeoutMs" | "embeddingMaxInputChars" | "embeddingBatchSize" | "entityVectorEnrich"
   > => {
     if (b?.embedding_base_url) {
       return {
@@ -424,6 +424,7 @@ export function resolveLlmConfig(
         embeddingTimeoutMs: fallback.embeddingTimeoutMs,
         embeddingMaxInputChars: fallback.embeddingMaxInputChars,
         embeddingBatchSize: fallback.embeddingBatchSize,
+        entityVectorEnrich: fallback.entityVectorEnrich,
       };
     }
     return {
@@ -434,6 +435,7 @@ export function resolveLlmConfig(
       embeddingTimeoutMs: fallback.embeddingTimeoutMs,
       embeddingMaxInputChars: fallback.embeddingMaxInputChars,
       embeddingBatchSize: fallback.embeddingBatchSize,
+      entityVectorEnrich: fallback.entityVectorEnrich,
     };
   };
 
@@ -507,6 +509,8 @@ export function resolveLlmConfig(
     | "rewriteKeywordWeight"
     | "rewriteProtectTop1"
     | "entityPprSeedWeight"
+    | "entityPprVectorSeedWeight"
+    | "entityPprSeedDecay"
     | "entityPprSeedTopK"
     | "entityPprStructuralFilter"
     | "entityPprDepth1Boost"
@@ -525,6 +529,8 @@ export function resolveLlmConfig(
     rewriteKeywordWeight: fallback.rewriteKeywordWeight,
     rewriteProtectTop1: fallback.rewriteProtectTop1,
     entityPprSeedWeight: fallback.entityPprSeedWeight,
+    entityPprVectorSeedWeight: fallback.entityPprVectorSeedWeight,
+    entityPprSeedDecay: fallback.entityPprSeedDecay,
     entityPprSeedTopK: fallback.entityPprSeedTopK,
     entityPprStructuralFilter: fallback.entityPprStructuralFilter,
     entityPprDepth1Boost: fallback.entityPprDepth1Boost,

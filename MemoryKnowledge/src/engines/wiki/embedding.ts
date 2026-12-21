@@ -33,6 +33,8 @@ export interface EmbeddingConfig {
    * embedding servers.
    */
   maxInputChars?: number;
+  /** Enrich entity/triple vector text with page titles/relations (default true). */
+  entityVectorEnrich?: boolean;
 }
 
 export const DEFAULT_EMBEDDING_TIMEOUT_MS = 15_000;
@@ -56,6 +58,7 @@ export function embeddingFromLlmConfig(llm: LlmConfig | null | undefined): Embed
     maxInputChars: llm.embeddingMaxInputChars,
     batchSize: llm.embeddingBatchSize,
     queryTimeoutMs: llm.embeddingQueryTimeoutMs,
+    entityVectorEnrich: llm.entityVectorEnrich !== false,
   };
 }
 

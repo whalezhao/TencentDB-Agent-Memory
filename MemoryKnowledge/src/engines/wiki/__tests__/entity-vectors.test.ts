@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   buildEntityNeighborMap,
   collectEntityVectorInputs,
+  entityVectorSignature,
   entityVectorsPath,
   generateEntityVectors,
   rankEntityVectors,
@@ -81,15 +82,53 @@ const edges: EntityEdgeRow[] = [
 const pages = [page("concepts/alpha", "Alpha"), page("concepts/beta", "Beta")];
 
 describe("entity vector sidecar", () => {
-  it("collects sorted, deduped entity and triple inputs", () => {
+  it("collects sorted, deduped enriched entity and triple inputs", () => {
     const inputs = collectEntityVectorInputs(pages, edges);
-    expect(inputs.filter((i) => i.kind === "entity").map((i) => i.text)).toEqual(["owner", "SharedWidget"]);
+    expect(inputs.filter((i) => i.kind === "entity").map((i) => i.text)).toEqual([
+      "owner | relations: SharedWidget owned by owner",
+      "SharedWidget | pages: Alpha | relations: Alpha uses SharedWidget; SharedWidget owned by owner",
+    ]);
     const triples = inputs.filter((i) => i.kind === "triple");
     expect(triples).toHaveLength(2);
     expect(triples.map((t) => t.text)).toEqual([
       "Alpha uses SharedWidget",
+      "SharedWidget owned by owner | pages: Alpha",
+    ]);
+    expect(inputs.every((i) => i.text.length <= 200)).toBe(true);
+
+    const legacy = collectEntityVectorInputs(pages, edges, { enrich: false });
+    expect(legacy.filter((i) => i.kind === "entity").map((i) => i.text)).toEqual([
+      "owner",
+      "SharedWidget",
+    ]);
+    expect(legacy.filter((i) => i.kind === "triple").map((t) => t.text)).toEqual([
+      "Alpha uses SharedWidget",
       "SharedWidget owned by owner",
     ]);
+    // Enriched text changes the signature, invalidating old name-only sidecars.
+    expect(entityVectorSignature(inputs)).not.toBe(entityVectorSignature(legacy));
+  });
+
+  it("caps adjacent page titles at 5 and truncates enriched text to 200 chars", () => {
+    const manyPages = Array.from({ length: 7 }, (_, i) =>
+      page(`concepts/p${i + 1}`, `PageTitle${i + 1}`),
+    );
+    const longLabel = "relates_to_" + "x".repeat(260);
+    const manyEdges: EntityEdgeRow[] = manyPages.map((p) => ({
+      source_id: p.id,
+      target_id: shared,
+      label: longLabel,
+      kind: "uses",
+      source_file: "a.md",
+      source_chunk: "a.md#0",
+      weight: 1,
+    }));
+    const inputs = collectEntityVectorInputs(manyPages, manyEdges);
+    const entity = inputs.find((i) => i.kind === "entity" && i.nodeId === shared)!;
+    expect(entity.text).toContain("PageTitle1");
+    expect(entity.text).toContain("PageTitle5");
+    expect(entity.text).not.toContain("PageTitle6");
+    expect(entity.text.length).toBeLessThanOrEqual(200);
   });
 
   it("round-trips entries with model/dimension metadata and ignores missing/corrupt files", () => {
@@ -176,6 +215,26 @@ describe("entity vector sidecar", () => {
     const modelChanged = await generateEntityVectors(dir, changedPages, edges, { ...cfg, model: "mock-embed-v2" });
     expect(modelChanged).toMatchObject({ entries: 4, skipped: false, reason: "generated" });
     expect(requests.length).toBeGreaterThan(beforeModel);
+
+    // Toggling enrichment changes the signature: off rebuilds once and then
+    // skips; turning it back on rebuilds again.
+    const enrichOffCfg: EmbeddingConfig = { ...cfg, model: "mock-embed-v2", entityVectorEnrich: false };
+    expect(await generateEntityVectors(dir, changedPages, edges, enrichOffCfg)).toMatchObject({
+      entries: 4,
+      skipped: false,
+      reason: "generated",
+    });
+    expect(await generateEntityVectors(dir, changedPages, edges, enrichOffCfg)).toMatchObject({
+      skipped: true,
+      reason: "signature-match",
+    });
+    expect(
+      await generateEntityVectors(dir, changedPages, edges, {
+        ...cfg,
+        model: "mock-embed-v2",
+        entityVectorEnrich: true,
+      }),
+    ).toMatchObject({ entries: 4, skipped: false, reason: "generated" });
 
     // Query ranking hits the matching entity/triple first.
     const ranked = rankEntityVectors(readEntityVectors(dir)!.entries, new Float32Array([1, 0, 0.1]), 2);
