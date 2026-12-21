@@ -511,6 +511,9 @@ export function resolveLlmConfig(
     | "rewriteProtectTop1"
     | "hybridKeywordsFusion"
     | "hybridKeywordsWeight"
+    | "hybridKeywordsCandidates"
+    | "entityPprRerank"
+    | "entityPprRerankCandidates"
     | "entityPprSeedWeight"
     | "entityPprVectorSeedWeight"
     | "entityPprSeedDecay"
@@ -538,6 +541,9 @@ export function resolveLlmConfig(
     rewriteProtectTop1: fallback.rewriteProtectTop1,
     hybridKeywordsFusion: fallback.hybridKeywordsFusion,
     hybridKeywordsWeight: fallback.hybridKeywordsWeight,
+    hybridKeywordsCandidates: fallback.hybridKeywordsCandidates,
+    entityPprRerank: fallback.entityPprRerank,
+    entityPprRerankCandidates: fallback.entityPprRerankCandidates,
     entityPprSeedWeight: fallback.entityPprSeedWeight,
     entityPprVectorSeedWeight: fallback.entityPprVectorSeedWeight,
     entityPprSeedDecay: fallback.entityPprSeedDecay,

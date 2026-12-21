@@ -1347,6 +1347,127 @@ describe("search feature integration", () => {
     expect(reranked.results[0].path).toBe("wiki/concepts/alpha.md");
   });
 
+  it("reranks the entity-ppr fused candidate pool when entityPprRerank is enabled and falls back on failure", async () => {
+    const { root, dataDir, mgr } = setup();
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    await mgr.reindex("w");
+    withWriteDb(root, (db) =>
+      writeEntityEdges(db, [
+        {
+          source_id: "concepts/alpha",
+          target_id: "entity:hiddenbridge",
+          label: "HiddenBridge",
+          kind: "mention",
+          source_file: "spec.md",
+          source_chunk: "spec.md#0",
+          weight: 1,
+        },
+        {
+          source_id: "concepts/beta",
+          target_id: "entity:hiddenbridge",
+          label: "HiddenBridge",
+          kind: "mention",
+          source_file: "spec.md",
+          source_chunk: "spec.md#0",
+          weight: 1,
+        },
+      ]),
+    );
+    const baseOpts = {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding: null,
+      graphMode: "entity-ppr" as const,
+    };
+    const query = "Gamma HiddenBridge";
+    const withoutRerank = await mgr.search("w", query, 10, baseOpts);
+    const basePaths = withoutRerank.results.map((r) => r.path);
+    expect(basePaths.length).toBeGreaterThan(1);
+    expect(basePaths).toContain("wiki/concepts/alpha.md");
+    expect(basePaths).toContain("wiki/concepts/beta.md");
+
+    const prompts: string[] = [];
+    const chat = vi.fn(async (params: { prompt?: string }) => {
+      const prompt = String(params.prompt ?? "");
+      prompts.push(prompt);
+      const ids = [...prompt.matchAll(/^<<<CANDIDATE id=(\d+)>>>/gm)].map((m) => Number(m[1]));
+      return JSON.stringify([...ids].reverse());
+    });
+    const listwise = (model: string, topN = 20) => ({
+      mode: "listwise" as const,
+      baseUrl: "https://chat.example/v1",
+      model,
+      apiKey: "k",
+      topN,
+      fusionMode: "full" as const,
+      client: { chat },
+    });
+
+    // Knob off: single seed skips the top-level rerank; entity fusion order kept.
+    const off = await mgr.search("w", query, 10, {
+      ...baseOpts,
+      rerank: listwise("entity-ppr-off", 1),
+    });
+    expect(chat).toHaveBeenCalledTimes(0);
+    expect(off.results.map((r) => r.path)).toEqual(basePaths);
+
+    // Knob on: reranks the fused entity-ppr candidate pool (reversed).
+    chat.mockClear();
+    prompts.length = 0;
+    const on = await mgr.search("w", query, 10, {
+      ...baseOpts,
+      rerank: listwise("entity-ppr-on", 1),
+      entityPprRerank: true,
+    });
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(prompts[0]).toContain("<<<CANDIDATE id=0>>>");
+    expect(prompts[0]).toContain("<<<CANDIDATE id=1>>>");
+    expect(on.results[0].path).not.toBe(basePaths[0]);
+
+    // Candidate pool cap: pool of one skips entity rerank.
+    chat.mockClear();
+    prompts.length = 0;
+    const capped = await mgr.search("w", query, 10, {
+      ...baseOpts,
+      rerank: listwise("entity-ppr-capped", 1),
+      entityPprRerank: true,
+      entityPprRerankCandidates: 1,
+    });
+    expect(chat).toHaveBeenCalledTimes(0);
+    expect(capped.results.map((r) => r.path)).toEqual(basePaths);
+
+    // Entity rerank failure falls back to the original fusion order.
+    const failChat = vi.fn(async () => {
+      throw new Error("timeout");
+    });
+    const failed = await mgr.search("w", query, 10, {
+      ...baseOpts,
+      rerank: {
+        mode: "listwise" as const,
+        baseUrl: "https://chat.example/v1",
+        model: "entity-ppr-fail",
+        apiKey: "k",
+        topN: 1,
+        fusionMode: "full" as const,
+        client: { chat: failChat },
+      },
+      entityPprRerank: true,
+    });
+    expect(failChat).toHaveBeenCalledTimes(1);
+    expect(failed.results.map((r) => r.path)).toEqual(
+      withoutRerank.results.map((r) => r.path),
+    );
+    expect(failed.results.map((r) => r.score)).toEqual(
+      withoutRerank.results.map((r) => r.score),
+    );
+  });
+
   it("deterministic keyword expansion fuses BM25 under the gate and leaves hybrid ranking unchanged", async () => {
     const root = mkdtempSync(join(tmpdir(), "wiki-detkw-"));
     const dataDir = mkdtempSync(join(tmpdir(), "wiki-detkw-data-"));
@@ -1534,6 +1655,66 @@ describe("search feature integration", () => {
       expect(bm25HybridFlag.results.map((r) => r.score)).toEqual(
         baseline.results.map((r) => r.score),
       );
+
+      // LLM_HYBRID_KEYWORDS_CANDIDATES: without rerank the output is unchanged.
+      const candidatesNoRerank = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: embeddingCfg,
+        rewrite: { mode: "keywords", keywordsSource: "deterministic" },
+        hybridKeywordsCandidates: true,
+      });
+      expect(candidatesNoRerank.results.map((r) => r.path)).toEqual(
+        hybridBase.results.map((r) => r.path),
+      );
+      expect(candidatesNoRerank.results.map((r) => r.score)).toEqual(
+        hybridBase.results.map((r) => r.score),
+      );
+
+      const rerankChat = vi.fn(async (params: { prompt?: string }) => {
+        const prompt = String(params.prompt ?? "");
+        const ids = [...prompt.matchAll(/^<<<CANDIDATE id=(\d+)>>>/gm)].map((m) => Number(m[1]));
+        const hiddenId = [...prompt.matchAll(/^\[(\d+)\] 隐藏目标/gm)].map((m) => Number(m[1]))[0];
+        const order =
+          hiddenId !== undefined ? [hiddenId, ...ids.filter((id) => id !== hiddenId)] : ids;
+        return JSON.stringify(order);
+      });
+      const listwiseRerank = (model: string) => ({
+        mode: "listwise" as const,
+        baseUrl: "https://chat.example/v1",
+        model,
+        apiKey: "k",
+        topN: 2,
+        fusionMode: "full" as const,
+        hybridSafe: false,
+        client: { chat: rerankChat },
+      });
+
+      // Without the knob the keyword-expanded hidden page is not a rerank candidate.
+      rerankChat.mockClear();
+      const rerankOnly = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: embeddingCfg,
+        rewrite: { mode: "keywords", keywordsSource: "deterministic" },
+        rerank: listwiseRerank("hybrid-cand-off"),
+      });
+      const rerankOnlyPrompts = rerankChat.mock.calls
+        .map((c) => String((c[0] as { prompt?: string }).prompt ?? ""))
+        .join("\n");
+      expect(rerankOnlyPrompts).not.toContain("隐藏目标");
+      expect(rerankOnly.results[0].path).not.toBe("wiki/concepts/hidden.md");
+
+      // With the knob, the keyword-expanded hidden page joins the candidate pool
+      // (no RRF weight fusion) and wins the rerank.
+      rerankChat.mockClear();
+      const rerankWithCandidates = await mgr.search("w", "缓存如何设计", 5, {
+        embedding: embeddingCfg,
+        rewrite: { mode: "keywords", keywordsSource: "deterministic" },
+        rerank: listwiseRerank("hybrid-cand-on"),
+        hybridKeywordsCandidates: true,
+      });
+      const rerankWithPrompts = rerankChat.mock.calls
+        .map((c) => String((c[0] as { prompt?: string }).prompt ?? ""))
+        .join("\n");
+      expect(rerankWithPrompts).toContain("隐藏目标");
+      expect(rerankWithCandidates.results[0].path).toBe("wiki/concepts/hidden.md");
     } finally {
       server.close();
     }

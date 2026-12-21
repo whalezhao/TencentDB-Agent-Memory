@@ -109,6 +109,8 @@ export interface LlmConfig {
   hybridKeywordsFusion?: boolean;
   /** Weight of each keyword-expanded BM25 list in hybrid RRF (env LLM_HYBRID_KEYWORDS_WEIGHT, default 1). */
   hybridKeywordsWeight?: number;
+  /** Merge keyword-expanded BM25 top10 candidates into the hybrid rerank candidate pool (env LLM_HYBRID_KEYWORDS_CANDIDATES, default false). */
+  hybridKeywordsCandidates?: boolean;
   /**
    * Hybrid rerank safety: when hybrid fusion + rerank succeed, keep baseline
    * top-5 and only reorder them unless baseline top1 score is below the gate
@@ -132,6 +134,10 @@ export interface LlmConfig {
   entityPprDepth1Boost?: boolean;
   entityPprPageSeedWeight?: number;
   entityPprBm25Seeds?: boolean;
+  /** Re-rank the post-fusion entity-ppr candidate pool with the configured reranker (env LLM_ENTITY_PPR_RERANK, default false). */
+  entityPprRerank?: boolean;
+  /** Candidate pool size for entity-ppr rerank (env LLM_ENTITY_PPR_RERANK_CANDIDATES, default 20). */
+  entityPprRerankCandidates?: number;
   /** Optional answer endpoint budget / evidence cap. */
   answerEnabled?: boolean;
   answerTimeoutMs?: number;
@@ -395,6 +401,7 @@ export function loadConfig(): ServiceConfig {
       rewriteProtectTop1: envBool("LLM_REWRITE_PROTECT_TOP1", true),
       hybridKeywordsFusion: envBool("LLM_HYBRID_KEYWORDS_FUSION", false),
       hybridKeywordsWeight: envNumber("LLM_HYBRID_KEYWORDS_WEIGHT", 1),
+      hybridKeywordsCandidates: envBool("LLM_HYBRID_KEYWORDS_CANDIDATES", false),
       rerankHybridSafe: envBool("LLM_RERANK_HYBRID_SAFE", true),
       rerankHybridGateScore: envNumber("LLM_RERANK_HYBRID_GATE_SCORE", 12),
       entityPprSeedWeight: envNumber("LLM_ENTITY_PPR_SEED_WEIGHT", 0.8),
@@ -409,6 +416,9 @@ export function loadConfig(): ServiceConfig {
       entityPprDepth1Boost: envBool("LLM_ENTITY_PPR_DEPTH1_BOOST", false),
       entityPprPageSeedWeight: envNumber("LLM_ENTITY_PPR_PAGE_SEED_WEIGHT", 1),
       entityPprBm25Seeds: envBool("LLM_ENTITY_PPR_BM25_SEEDS", true),
+      entityPprRerank: envBool("LLM_ENTITY_PPR_RERANK", false),
+      entityPprRerankCandidates:
+        envOptionalInt("LLM_ENTITY_PPR_RERANK_CANDIDATES") ?? 20,
       answerEnabled: envBool("LLM_ANSWER_ENABLED", true),
       answerTimeoutMs: envInt("LLM_ANSWER_TIMEOUT_MS", 30000),
       answerMaxEvidence: envInt("LLM_ANSWER_MAX_EVIDENCE", 8),

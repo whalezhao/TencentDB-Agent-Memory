@@ -280,6 +280,9 @@ describe("resolveLlmConfig keyword gate settings", () => {
       rewriteProtectTop1: false,
       hybridKeywordsFusion: true,
       hybridKeywordsWeight: 0.5,
+      hybridKeywordsCandidates: true,
+      entityPprRerank: true,
+      entityPprRerankCandidates: 9,
       entityPprSeedFloor: 0.2,
       entityPprPageScale: 2,
       entityPprEntityScale: 3,
@@ -291,6 +294,9 @@ describe("resolveLlmConfig keyword gate settings", () => {
     expect(cfg.rewriteProtectTop1).toBe(false);
     expect(cfg.hybridKeywordsFusion).toBe(true);
     expect(cfg.hybridKeywordsWeight).toBe(0.5);
+    expect(cfg.hybridKeywordsCandidates).toBe(true);
+    expect(cfg.entityPprRerank).toBe(true);
+    expect(cfg.entityPprRerankCandidates).toBe(9);
     expect(cfg.entityPprSeedFloor).toBe(0.2);
     expect(cfg.entityPprPageScale).toBe(2);
     expect(cfg.entityPprEntityScale).toBe(3);

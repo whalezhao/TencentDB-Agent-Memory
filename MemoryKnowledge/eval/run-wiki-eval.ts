@@ -367,6 +367,15 @@ async function main(): Promise<void> {
       ...(cfg.llm.hybridKeywordsWeight !== undefined
         ? { hybridKeywordsWeight: cfg.llm.hybridKeywordsWeight }
         : {}),
+      ...(cfg.llm.hybridKeywordsCandidates !== undefined
+        ? { hybridKeywordsCandidates: cfg.llm.hybridKeywordsCandidates }
+        : {}),
+      ...(cfg.llm.entityPprRerank !== undefined
+        ? { entityPprRerank: cfg.llm.entityPprRerank }
+        : {}),
+      ...(cfg.llm.entityPprRerankCandidates !== undefined
+        ? { entityPprRerankCandidates: cfg.llm.entityPprRerankCandidates }
+        : {}),
     };
     const entityPprTuningOpts = {
       ...(cfg.llm.entityPprSeedFloor !== undefined
