@@ -148,6 +148,43 @@ describe("query rewrite", () => {
     expect(seen).toEqual([4096, 8192, 4096, 6000, 1024]);
   });
 
+  it("keyword prompt uses maxKeywords range and entity/slug/synonym guidance", async () => {
+    const prompts: string[] = [];
+    const client = {
+      chat: async (params: ChatParams) => {
+        prompts.push(params.system);
+        return JSON.stringify(["design-to-code", "design to code", "设计转代码", "Figma 转前端", "设计稿生成代码"]);
+      },
+    };
+    await rewriteQuery("how to turn design into code", { client, maxKeywords: 8 });
+    expect(prompts[0]).toContain("2-8 条");
+    expect(prompts[0]).toContain("中英文写法");
+    expect(prompts[0]).toContain("页面标题或 slug");
+    expect(prompts[0]).toContain("design-to-code");
+    expect(prompts[0]).toContain("口语同义改写");
+    expect(prompts[0]).toContain("JSON 字符串数组");
+
+    const defaultPrompt: string[] = [];
+    await rewriteQuery("default limit", {
+      client: { chat: async (params: ChatParams) => (defaultPrompt.push(params.system), '["default keyword"]') },
+    });
+    expect(defaultPrompt[0]).toContain("2-5 条");
+  });
+
+  it("caps keyword output at maxKeywords when the model returns more", async () => {
+    const eight = JSON.stringify(["k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8"]);
+    const limited5 = await rewriteQuery("truncate-to-5", {
+      client: { chat: async () => eight },
+      maxKeywords: 5,
+    });
+    expect(limited5).toEqual(["k1", "k2", "k3", "k4", "k5"]);
+    const eightOut = await rewriteQuery("allow-8", {
+      client: { chat: async () => eight },
+      maxKeywords: 8,
+    });
+    expect(eightOut).toEqual(["k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8"]);
+  });
+
   it("retries once when keyword rewrite returns empty output", async () => {
     const chat = vi.fn(async () => (chat.mock.calls.length === 1 ? "[]" : '["retry keyword"]'));
     const out = await rewriteQuery("retry-empty-query", { client: { chat } });

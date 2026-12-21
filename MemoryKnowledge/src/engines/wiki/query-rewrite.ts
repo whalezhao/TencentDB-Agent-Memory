@@ -195,11 +195,13 @@ export async function rewriteQuery(
   try {
     const client = cfg.client ?? (cfg.llm ? createLlmClient(toRawLlmConfig(cfg.llm)) : null);
     if (!client) return [];
+    const countLabel = maxKeywords >= 2 ? `2-${maxKeywords}` : "1";
     const callOnce = async (): Promise<string[]> => {
       const raw = await client.chat({
         system:
-          "你是知识库检索查询改写助手。把用户问题改写成 2-5 条适合全文/向量检索的短查询短语，" +
-          "拆出核心实体、同义说法、英文术语或相关组件名。只输出一个 JSON 字符串数组，不要解释。",
+          `你是知识库检索查询改写助手。把用户问题改写成 ${countLabel} 条适合全文/向量检索的短查询短语：` +
+          "先列核心实体/术语的中英文写法与可能的页面标题或 slug（如 design-to-code、wiki 实体路径），" +
+          "再给口语同义改写。只输出一个 JSON 字符串数组，不要解释。",
         prompt: `用户问题：${q}\n请输出 JSON 字符串数组。`,
         maxOutputTokens: KEYWORDS_MAX_OUTPUT_TOKENS,
         temperature: 0,
