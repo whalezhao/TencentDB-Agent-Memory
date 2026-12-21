@@ -4,6 +4,7 @@ import {
   buildEntityGraphEdges,
   entityNodeId,
   entityPprSearch,
+  fuseEntityPprRanked,
   fuseEntityPprWithPagePpr,
   rankEntityPprWithBfs,
 } from "../entity-graph.js";
@@ -143,6 +144,43 @@ describe("entity graph", () => {
       noFallback: true,
     });
     expect(hits).toEqual([]);
+  });
+
+  it("still scores seeds when every reached node is already a seed", () => {
+    const g = new Graph({ multi: false, type: "directed" });
+    g.addNode("concepts/alpha");
+    g.addNode("concepts/beta");
+    g.addNode("entity:widget");
+    g.addDirectedEdgeWithKey("e1", "concepts/alpha", "entity:widget", { weight: 1 });
+    g.addDirectedEdgeWithKey("e2", "concepts/beta", "entity:widget", { weight: 1 });
+    const hits = entityPprSearch(
+      g,
+      [
+        { id: "concepts/alpha", score: 1 },
+        { id: "concepts/beta", score: 0.8 },
+      ],
+      {
+        hop: 2,
+        decay: 0.8,
+        minScore: 0.01,
+        pageIds: new Set(["concepts/alpha", "concepts/beta"]),
+        noFallback: true,
+      },
+    );
+    expect(hits.map((h) => h.id)).toContain("concepts/beta");
+  });
+
+  it("ranks entity-PPR discoveries into top-K while keeping page-PPR as fallback", () => {
+    const pagePpr = [
+      { id: "a", score: 10, hop: 0 },
+      { id: "b", score: 5, hop: 1 },
+    ];
+    const entityPpr = [
+      { id: "a", score: 10, hop: 0 },
+      { id: "c", score: 8, hop: 2 },
+    ];
+    expect(fuseEntityPprRanked(pagePpr, entityPpr, 2).map((h) => h.id)).toEqual(["a", "c"]);
+    expect(fuseEntityPprRanked(pagePpr, [], 5)).toEqual(pagePpr);
   });
 
   it("treats page-PPR results as a strict floor and appends only entity-PPR extras", () => {

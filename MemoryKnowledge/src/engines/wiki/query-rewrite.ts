@@ -10,20 +10,38 @@ import { LRUCache } from "lru-cache";
 import type { LlmConfig } from "../../config.js";
 import { createLlmClient, type LlmClient, type RawLlmConfig } from "./ingest-v2/llm.js";
 
+export type RewriteMode = "keywords" | "hyde" | "multiquery";
+
 export interface QueryRewriteConfig {
   llm?: LlmConfig;
   /** Test/eval injection; takes precedence over llm. */
   client?: Pick<LlmClient, "chat">;
   timeoutMs?: number;
   maxKeywords?: number;
+  /** keywords (default legacy) | hyde | multiquery. */
+  mode?: RewriteMode;
+}
+
+export interface QueryExpansion {
+  mode: RewriteMode;
+  /** Hypothetical answer passage (hyde mode only). */
+  hyde?: string;
+  /** Extra keyword phrases (keywords mode) or rewritten queries (multiquery). */
+  variants: string[];
 }
 
 const DEFAULT_TIMEOUT_MS = 1500;
 const DEFAULT_MAX_KEYWORDS = 5;
+const DEFAULT_MAX_VARIANTS = 3;
 // Reasoning models spend output tokens on hidden reasoning before the JSON
 // answer. 160 was too small and truncated valid arrays; leave headroom.
 const REWRITE_MAX_OUTPUT_TOKENS = 1024;
 const cache = new LRUCache<string, string[]>({ max: 256 });
+const expansionCache = new LRUCache<string, QueryExpansion>({ max: 256 });
+
+function normalizeMode(mode: string | undefined): RewriteMode {
+  return mode === "hyde" || mode === "multiquery" ? mode : "keywords";
+}
 
 /** Effective rewrite config from LlmConfig; null unless explicitly enabled + complete. */
 export function rewriteFromLlmConfig(llm: LlmConfig | null | undefined): QueryRewriteConfig | null {
@@ -33,6 +51,7 @@ export function rewriteFromLlmConfig(llm: LlmConfig | null | undefined): QueryRe
     llm,
     timeoutMs: llm.rewriteTimeoutMs ?? DEFAULT_TIMEOUT_MS,
     maxKeywords: llm.rewriteMaxKeywords ?? DEFAULT_MAX_KEYWORDS,
+    mode: normalizeMode(llm.rewriteMode),
   };
 }
 
@@ -70,7 +89,7 @@ function cleanKeyword(raw: string): string {
     .trim();
 }
 
-function parseKeywords(text: string, maxKeywords: number): string[] {
+function parseKeywords(text: string, maxKeywords: number, maxItemChars = 80): string[] {
   const cleaned = text.replace(/```(?:json)?/gi, "").trim();
   let items: unknown[] | null = null;
   const start = cleaned.indexOf("[");
@@ -101,7 +120,7 @@ function parseKeywords(text: string, maxKeywords: number): string[] {
   for (const item of items) {
     if (typeof item !== "string") continue;
     const kw = cleanKeyword(item);
-    if (!kw || kw.length > 80) continue;
+    if (!kw || kw.length > maxItemChars) continue;
     const norm = kw.toLowerCase();
     if (seen.has(norm)) continue;
     seen.add(norm);
@@ -155,5 +174,107 @@ export async function rewriteQuery(
     return kws;
   } catch {
     return [];
+  }
+}
+
+function parseHydeText(raw: string): string {
+  let text = raw.replace(/```(?:text|markdown|json)?/gi, "").trim();
+  if (!text) return "";
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed === "string") {
+      text = parsed;
+    } else if (parsed && typeof parsed === "object") {
+      const obj = parsed as Record<string, unknown>;
+      const candidate = obj.passage ?? obj.text ?? obj.hypothetical ?? obj.answer;
+      if (typeof candidate === "string") text = candidate;
+    }
+  } catch {
+    /* plain text is expected */
+  }
+  text = text.replace(/^["'“”‘’]+|["'“”‘’]+$/g, "").trim();
+  if (!text || /^(INSUFFICIENT_EVIDENCE|无法回答|没有足够证据)$/i.test(text)) return "";
+  return text.length > 1600 ? text.slice(0, 1600) : text;
+}
+
+/**
+ * Mode-aware query expansion.
+ * - keywords: legacy keyword phrases (delegates to rewriteQuery).
+ * - hyde: one hypothetical answer passage for vector recall.
+ * - multiquery: 2–3 rewritten complete search queries.
+ * Every failure returns an empty expansion without throwing.
+ */
+export async function expandQuery(
+  query: string,
+  cfg: QueryRewriteConfig | null | undefined,
+): Promise<QueryExpansion> {
+  const q = query.trim();
+  const mode = normalizeMode(cfg?.mode);
+  if (!cfg || !q) return { mode, variants: [] };
+  if (mode === "keywords") {
+    return { mode, variants: await rewriteQuery(q, cfg) };
+  }
+  const timeoutMs = Math.max(100, cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const maxItems =
+    mode === "multiquery"
+      ? Math.max(1, Math.min(DEFAULT_MAX_VARIANTS, cfg.maxKeywords ?? DEFAULT_MAX_VARIANTS))
+      : 1;
+  const cacheKey = createHash("sha256")
+    .update(
+      JSON.stringify([
+        mode,
+        cfg.llm?.baseUrl ?? "injected",
+        cfg.llm?.model ?? "injected",
+        cfg.llm?.apiKey ?? "injected",
+        maxItems,
+        q,
+      ]),
+    )
+    .digest("hex");
+  const cached = expansionCache.get(cacheKey);
+  if (cached) {
+    return {
+      mode: cached.mode,
+      ...(cached.hyde ? { hyde: cached.hyde } : {}),
+      variants: [...cached.variants],
+    };
+  }
+  try {
+    const client = cfg.client ?? (cfg.llm ? createLlmClient(toRawLlmConfig(cfg.llm)) : null);
+    if (!client) return { mode, variants: [] };
+    if (mode === "hyde") {
+      const raw = await client.chat({
+        system:
+          "你是知识库检索查询扩展助手。根据用户问题写一段 80-200 字的假设性知识库段落，" +
+          "描述如果知识库中存在答案，相关页面可能包含的概念、实体、配置项和解释。只输出这段文字，不要标题、标记或解释。",
+        prompt: `用户问题：${q}\n请写出假设性检索段落。`,
+        maxOutputTokens: REWRITE_MAX_OUTPUT_TOKENS,
+        temperature: 0,
+        abortSignal: AbortSignal.timeout(timeoutMs),
+        label: "wiki-rewrite-hyde",
+      });
+      const hyde = parseHydeText(raw);
+      const result: QueryExpansion = hyde ? { mode, hyde, variants: [] } : { mode, variants: [] };
+      if (hyde) expansionCache.set(cacheKey, result);
+      return result;
+    }
+    const raw = await client.chat({
+      system:
+        "你是知识库检索查询改写助手。把用户问题改写为 2-3 条完整、可直接用于全文/向量检索的查询，" +
+        "保留原问题的实体与关键术语，可补充同义说法、英文术语或相关组件名。只输出一个 JSON 字符串数组，不要解释。",
+      prompt: `用户问题：${q}\n请输出 JSON 字符串数组。`,
+      maxOutputTokens: REWRITE_MAX_OUTPUT_TOKENS,
+      temperature: 0,
+      abortSignal: AbortSignal.timeout(timeoutMs),
+      label: "wiki-rewrite-multiquery",
+    });
+    const variants = parseKeywords(raw, maxItems, 240).filter(
+      (k) => k.toLowerCase() !== q.toLowerCase(),
+    );
+    const result: QueryExpansion = { mode, variants };
+    if (variants.length > 0) expansionCache.set(cacheKey, { mode, variants: [...variants] });
+    return result;
+  } catch {
+    return { mode, variants: [] };
   }
 }

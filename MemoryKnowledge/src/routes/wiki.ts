@@ -788,10 +788,12 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
       timeoutMs = Math.min(MAX_BACKFILL_TIMEOUT_MS, Math.floor(body.timeout_ms));
     }
     const llm = resolveLlm?.(serviceId);
+    const embedding = embeddingFromLlmConfig(llm);
     try {
       const result = await wikiMgr.backfillEntityGraph(wikiId, llm ?? {}, {
         force: body.force === true,
         timeoutMs,
+        embedding,
       });
       return c.json(wrapOk(result));
     } catch (err) {

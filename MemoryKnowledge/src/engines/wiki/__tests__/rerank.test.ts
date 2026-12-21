@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { rerankFromLlmConfig, rerankHits } from "../rerank.js";
+import { buildRerankDocument, rerankFromLlmConfig, rerankHits } from "../rerank.js";
 
 const baseLlm = {
   mode: "custom" as const,
@@ -100,5 +100,46 @@ describe("rerank", () => {
     expect(first.hits.map((h) => h.id)).toEqual(["y", "x"]);
     expect(second.hits.map((h) => h.id)).toEqual(["y", "x"]);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("builds rerank documents from the 1-2 most query-relevant evidence chunks and truncates", () => {
+    const chunks = [
+      { text: "Unrelated deployment notes about backups.", source_file: "a.md", start_line: 1, end_line: 2 },
+      { text: "LRU cache eviction removes the least recently used cache entry.", source_file: "b.md", start_line: 5, end_line: 8 },
+      { text: "Cache LRU eviction is configured via maxEntries and ttl.", source_file: "c.md", start_line: 9, end_line: 12 },
+      { text: "Another cache mismatch note with eviction hints.", source_file: "d.md", start_line: 13, end_line: 14 },
+    ];
+    const doc = buildRerankDocument(
+      { title: "Cache", snippet: "static snippet" },
+      chunks,
+      ["LRU", "cache", "eviction"],
+    );
+    expect(doc.startsWith("Cache\n")).toBe(true);
+    expect(doc).toContain("static snippet");
+    expect(doc).toContain("LRU cache eviction removes");
+    expect(doc).toContain("Cache LRU eviction is configured");
+    expect(doc).not.toContain("Unrelated deployment");
+
+    const truncated = buildRerankDocument({ title: "T" }, chunks, ["LRU"], { maxChars: 50 });
+    expect(truncated.length).toBeLessThanOrEqual(50);
+
+    const fallback = buildRerankDocument(
+      { title: "OnlyTitle", snippet: "snippet body" },
+      [],
+      ["nothing"],
+      { maxChars: 60 },
+    );
+    expect(fallback).toBe("OnlyTitle\nsnippet body");
+    expect(buildRerankDocument({ title: "" }, [], [])).toBe("");
+  });
+
+  it("uses fallback page body when no chunks are linked and text matches query tokens", () => {
+    const doc = buildRerankDocument(
+      { title: "Body" },
+      [],
+      ["widget"],
+      { fallbackBody: "---\ntitle: Body\n---\nWidget configuration lives here." },
+    );
+    expect(doc).toBe("Body\nWidget configuration lives here.");
   });
 });

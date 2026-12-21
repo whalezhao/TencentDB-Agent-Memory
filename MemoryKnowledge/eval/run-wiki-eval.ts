@@ -28,6 +28,7 @@ import type { ChunkExtraction } from "../src/engines/wiki/ingest-v2/index.js";
 import { embeddingFromLlmConfig, type EmbeddingConfig } from "../src/engines/wiki/embedding.js";
 import { buildEntityGraphEdges } from "../src/engines/wiki/entity-graph.js";
 import { evictWikiDb, withWriteDb, writeEntityEdges } from "../src/engines/wiki/index-db.js";
+import { generateEntityVectors } from "../src/engines/wiki/entity-vectors.js";
 import { rerankFromLlmConfig, type RerankConfig } from "../src/engines/wiki/rerank.js";
 import { rewriteFromLlmConfig, type QueryRewriteConfig } from "../src/engines/wiki/query-rewrite.js";
 import { loadConfig } from "../src/config.js";
@@ -61,7 +62,6 @@ interface EvalSet {
   queries: EvalQuery[];
 }
 
-const MOCK_DIMS = 8;
 const MOCK_CONCEPTS: RegExp[][] = [
   [/latency/i, /延迟/, /响应时间/, /尾延迟/, /response time/i, /slow/i, /慢/],
   [/cache/i, /缓存/, /命中率/, /hit ratio/i, /雪崩/, /avalanche/i],
@@ -72,18 +72,26 @@ const MOCK_CONCEPTS: RegExp[][] = [
   [/rate.?limit/i, /限流/, /token bucket/i, /令牌桶/],
   [/observab/i, /tracing/i, /metrics/i, /可观测/, /调用链/, /监控/],
 ];
+const MOCK_ENTITY_CONCEPTS: RegExp[][] = [
+  [/SharedWidget/i, /Alpha/, /Beta/, /Gateway/i, /路由中枢/, /渲染上下文/],
+  [/CachePolicy/i, /Gamma/, /Delta/, /Scheduler/i, /缓存策略/, /调度集成/],
+  [/MetricsSink/i, /Omega/, /Monitor/i, /告警通道/],
+];
 
-function mockVector(text: string): number[] {
-  const vec = new Array(MOCK_DIMS).fill(0);
-  for (let i = 0; i < MOCK_CONCEPTS.length; i++) {
-    if (MOCK_CONCEPTS[i].some((re) => re.test(text))) vec[i] = 1;
+function mockVector(text: string, concepts: RegExp[][] = MOCK_CONCEPTS): number[] {
+  const vec = new Array(concepts.length).fill(0);
+  for (let i = 0; i < concepts.length; i++) {
+    if (concepts[i].some((re) => re.test(text))) vec[i] = 1;
   }
-  if (vec.every((v) => v === 0)) vec[MOCK_DIMS - 1] = 0.2;
+  if (vec.every((v) => v === 0)) vec[concepts.length - 1] = 0.2;
   const norm = Math.sqrt(vec.reduce((a, v) => a + v * v, 0)) || 1;
   return vec.map((v) => v / norm);
 }
 
-async function startMockEmbeddingServer(): Promise<{ config: EmbeddingConfig; close: () => Promise<void> }> {
+async function startMockEmbeddingServer(
+  extraConcepts: RegExp[][] = [],
+): Promise<{ config: EmbeddingConfig; close: () => Promise<void> }> {
+  const concepts = [...MOCK_CONCEPTS, ...extraConcepts];
   const server = createServer((req, res) => {
     let body = "";
     req.on("data", (c) => (body += c));
@@ -94,7 +102,7 @@ async function startMockEmbeddingServer(): Promise<{ config: EmbeddingConfig; cl
         res.setHeader("Content-Type", "application/json");
         res.end(
           JSON.stringify({
-            data: inputs.map((text, index) => ({ index, embedding: mockVector(text) })),
+            data: inputs.map((text, index) => ({ index, embedding: mockVector(text, concepts) })),
           }),
         );
       } catch (err) {
@@ -106,7 +114,7 @@ async function startMockEmbeddingServer(): Promise<{ config: EmbeddingConfig; cl
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as { port: number }).port;
   return {
-    config: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "eval-mock-concepts", dimensions: MOCK_DIMS },
+    config: { baseUrl: `http://127.0.0.1:${port}/v1`, model: "eval-mock-concepts", dimensions: concepts.length },
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }
@@ -222,6 +230,12 @@ async function main(): Promise<void> {
   const wantRerank = process.argv.includes("--rerank");
   const wantMockRerank = process.argv.includes("--mock-rerank");
   const wantRewrite = process.argv.includes("--rewrite");
+  const rewriteModeArg = process.argv.find((a) => a.startsWith("--rewrite-mode="))?.slice("--rewrite-mode=".length);
+  const rewriteModeFlag = process.argv.includes("--hyde")
+    ? "hyde"
+    : process.argv.includes("--multiquery")
+      ? "multiquery"
+      : rewriteModeArg;
   const cfg = loadConfig();
   const rerank: RerankConfig | null = wantMockRerank
     ? mockRerankConfig()
@@ -231,10 +245,22 @@ async function main(): Promise<void> {
   if (wantRerank && !rerank) {
     throw new Error("--rerank requires LLM_RERANK_ENABLED=true and LLM_RERANK_BASE_URL/MODEL.");
   }
-  const rewrite: QueryRewriteConfig | null = wantRewrite ? rewriteFromLlmConfig(cfg.llm) : null;
-  if (wantRewrite && !rewrite) {
+  const rewriteBase: QueryRewriteConfig | null = wantRewrite ? rewriteFromLlmConfig(cfg.llm) : null;
+  if (wantRewrite && !rewriteBase) {
     throw new Error("--rewrite requires LLM_REWRITE_ENABLED=true plus chat LLM credentials.");
   }
+  const rewrite: QueryRewriteConfig | null =
+    rewriteBase && rewriteModeFlag
+      ? {
+          ...rewriteBase,
+          mode:
+            rewriteModeFlag === "hyde"
+              ? "hyde"
+              : rewriteModeFlag === "multiquery"
+                ? "multiquery"
+                : "keywords",
+        }
+      : rewriteBase;
 
   const realEmbedding = embeddingFromLlmConfig(cfg.llm);
   if (useReal && !realEmbedding) {
@@ -242,7 +268,11 @@ async function main(): Promise<void> {
       "Real-corpus eval requires LLM_EMBEDDING_BASE_URL/MODEL (and optional API_KEY); refusing to fall back to mock vectors.",
     );
   }
-  const mock = !useReal && (!realEmbedding || useMock) ? await startMockEmbeddingServer() : null;
+  const useEntityMock = evalPath.includes("entity-eval");
+  const mock =
+    !useReal && (!realEmbedding || useMock)
+      ? await startMockEmbeddingServer(useEntityMock ? MOCK_ENTITY_CONCEPTS : [])
+      : null;
   const embedding = useReal ? realEmbedding : (mock?.config ?? realEmbedding);
 
   const root = mkdtempSync(join(tmpdir(), "wiki-eval-"));
@@ -313,6 +343,7 @@ async function main(): Promise<void> {
       if (edges.length > 0) {
         withWriteDb(root, (db) => writeEntityEdges(db, edges));
         evictWikiDb("eval");
+        if (embedding) await generateEntityVectors(root, evalPages, edges, embedding);
         entityEdgeCount = edges.length;
       }
     }
@@ -351,7 +382,7 @@ async function main(): Promise<void> {
             relationQueries,
             (q) =>
               mgr.search("eval", q, relationK, {
-                embedding: null,
+                embedding,
                 hop: q.hop ?? 2,
                 graphMode: "entity-ppr",
                 seedLimit: 1,
@@ -375,7 +406,10 @@ async function main(): Promise<void> {
     console.log(`baseline BM25 : recall@5=${pct(baseline.recall)}  MRR=${baseline.mrr.toFixed(3)}  ${latencyLine(baseline)}`);
     console.log(`hybrid (RRF)  : recall@5=${pct(hybrid.recall)}  MRR=${hybrid.mrr.toFixed(3)}  ${latencyLine(hybrid)}`);
     if (hybridPlus) {
-      const label = [rerank ? (wantMockRerank ? "mock-rerank" : "rerank") : "", rewrite ? "rewrite" : ""]
+      const label = [
+        rerank ? (wantMockRerank ? "mock-rerank" : "rerank") : "",
+        rewrite ? `rewrite(${rewrite.mode ?? "keywords"})` : "",
+      ]
         .filter(Boolean)
         .join("+");
       console.log(

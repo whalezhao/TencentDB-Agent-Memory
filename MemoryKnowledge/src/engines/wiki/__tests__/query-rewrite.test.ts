@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
-import { rewriteFromLlmConfig, rewriteQuery } from "../query-rewrite.js";
+import { describe, expect, it, vi } from "vitest";
+import { expandQuery, rewriteFromLlmConfig, rewriteQuery } from "../query-rewrite.js";
+import type { ChatParams } from "../ingest-v2/llm.js";
 
 const llm = {
   mode: "custom" as const,
@@ -64,5 +65,48 @@ describe("query rewrite", () => {
       client: { chat: async () => '["LRU 缓存' },
     });
     expect(partial).toEqual(["LRU 缓存"]);
+  });
+
+  it("hyde mode returns a hypothetical passage, caches it and degrades on failure", async () => {
+    const chat = vi.fn(async (_params: ChatParams) => "LRU 缓存通过淘汰最久未使用的条目来控制容量，常用于服务端缓存。");
+    const cfg = { client: { chat }, mode: "hyde" as const };
+    const first = await expandQuery("hyde-cache-query", cfg);
+    expect(first).toEqual({
+      mode: "hyde",
+      hyde: "LRU 缓存通过淘汰最久未使用的条目来控制容量，常用于服务端缓存。",
+      variants: [],
+    });
+    const second = await expandQuery("hyde-cache-query", cfg);
+    expect(second).toEqual(first);
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(chat.mock.calls[0]?.[0]).toMatchObject({ label: "wiki-rewrite-hyde", temperature: 0 });
+
+    const failed = await expandQuery("hyde-fail-query", {
+      mode: "hyde",
+      client: { chat: async () => { throw new Error("timeout"); } },
+    });
+    expect(failed).toEqual({ mode: "hyde", variants: [] });
+    const empty = await expandQuery("hyde-empty-query", { mode: "hyde", client: { chat: async () => "   " } });
+    expect(empty).toEqual({ mode: "hyde", variants: [] });
+  });
+
+  it("multiquery mode returns 2-3 rewritten queries excluding the original and caches them", async () => {
+    const chat = vi.fn(async (_params: ChatParams) => '["LRU cache eviction", "缓存淘汰策略", "LRU 缓存 淘汰", "LRU cache eviction"]');
+    const cfg = { client: { chat }, mode: "multiquery" as const, maxKeywords: 3 };
+    const out = await expandQuery("multiquery-query", cfg);
+    expect(out.mode).toBe("multiquery");
+    expect(out.variants).toEqual(["LRU cache eviction", "缓存淘汰策略", "LRU 缓存 淘汰"]);
+    expect(chat.mock.calls[0]?.[0]).toMatchObject({ label: "wiki-rewrite-multiquery" });
+    const again = await expandQuery("multiquery-query", cfg);
+    expect(again).toEqual(out);
+    expect(chat).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewriteFromLlmConfig defaults to legacy keywords and passes hyde/multiquery mode through", () => {
+    expect(rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k" })?.mode).toBe("keywords");
+    expect(rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k", rewriteMode: "hyde" })?.mode).toBe("hyde");
+    expect(
+      rewriteFromLlmConfig({ ...llm, baseUrl: "https://x/v1", apiKey: "k", rewriteMode: "multiquery" })?.mode,
+    ).toBe("multiquery");
   });
 });

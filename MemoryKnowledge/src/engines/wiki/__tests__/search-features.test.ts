@@ -1,10 +1,13 @@
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createWikiSourceManager } from "../manager.js";
 import { buildPage } from "../ingest-v2/frontmatter.js";
 import { getReadDb, readEntityEdges, withWriteDb, writeChunkVectors, writeEntityEdges } from "../index-db.js";
+import { entityVectorsPath, readEntityVectors } from "../entity-vectors.js";
+import type { EmbeddingConfig } from "../embedding.js";
 import type { LlmConfig } from "../../../config.js";
 
 function setup() {
@@ -90,8 +93,10 @@ describe("search feature integration", () => {
     await mgr.reindex("w");
     const baseline = await mgr.search("w", "Alpha SharedWidget", 10, { embedding: null });
     expect(baseline.results.length).toBeGreaterThan(1);
+    let seenDocuments: string[] = [];
     const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
       const body = JSON.parse(String(init.body)) as { documents: string[] };
+      seenDocuments = body.documents;
       const results = body.documents.map((_, index) => ({ index, relevance_score: index })).reverse();
       return new Response(JSON.stringify({ results }), { status: 200, headers: { "content-type": "application/json" } });
     });
@@ -101,8 +106,95 @@ describe("search feature integration", () => {
       debugTimings: true,
     });
     expect(fetchImpl).toHaveBeenCalled();
+    // Rerank input carries relevant evidence chunk text, not only title+snippet.
+    expect(seenDocuments.some((doc) => doc.includes("Alpha uses SharedWidget"))).toBe(true);
+    expect(seenDocuments.every((doc) => doc.length <= 1400)).toBe(true);
     expect(res.results[0].path).not.toBe(baseline.results[0].path);
     expect(res.timings?.rerankMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("multiquery expansion recalls pages the original BM25 query misses", async () => {
+    const { root, dataDir, mgr } = setup();
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    await mgr.reindex("w");
+    expect((await mgr.search("w", "opaquequestion", 10, { embedding: null })).results).toEqual([]);
+    const rewrite = {
+      mode: "multiquery" as const,
+      client: { chat: vi.fn(async () => '["Gamma cache"]') },
+    };
+    const res = await mgr.search("w", "opaquequestion", 10, {
+      embedding: null,
+      rewrite,
+      debugTimings: true,
+    });
+    expect(res.results.some((r) => r.path === "wiki/concepts/gamma.md")).toBe(true);
+    expect(res.timings?.rewriteMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("HyDE passage vector recall finds pages with zero lexical overlap", async () => {
+    const root = mkdtempSync(join(tmpdir(), "wiki-hyde-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "wiki-hyde-data-"));
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const json = JSON.parse(body) as { input: string[] };
+        const data = json.input.map((text, index) => {
+          const lower = text.toLowerCase();
+          const match = lower.includes("golden");
+          return { index, embedding: match ? [1, 0, 0] : [0, 1, 0] };
+        });
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ data }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const embedding: EmbeddingConfig = {
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      model: "hyde-embed",
+      dimensions: 3,
+    };
+    const mgr = createWikiSourceManager(dataDir);
+    cleanup = () => {
+      mgr.remove("g");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+      void new Promise<void>((resolve) => server.close(() => resolve()));
+    };
+    mkdirSync(join(root, "wiki", "concepts"), { recursive: true });
+    mkdirSync(join(root, "raw", "sources"), { recursive: true });
+    writeFileSync(join(root, "raw", "sources", "golden.md"), "Gamma contains the golden token.");
+    writeFileSync(
+      join(root, "wiki", "concepts", "gamma.md"),
+      buildPage(
+        { type: "concept", title: "Gamma", sources: ["golden.md"] },
+        "Gamma contains the golden token.",
+      ),
+    );
+    mgr.register({ name: "g", path: root });
+    await mgr.reindex("g", embedding);
+
+    const rewrite = {
+      mode: "hyde" as const,
+      client: {
+        chat: vi.fn(async () =>
+          "A hypothetical passage describing the golden token found in the Gamma concept page.",
+        ),
+      },
+    };
+    const res = await mgr.search("g", "opaque question", 10, {
+      embedding,
+      rewrite,
+      hop: 0,
+      debugTimings: true,
+    });
+    expect(res.results.some((r) => r.path === "wiki/concepts/gamma.md")).toBe(true);
+    expect(res.timings?.rewriteMs).toBeGreaterThanOrEqual(0);
   });
 
   it("backfills synthetic entity edges idempotently and uses entity PPR for two-hop recall", async () => {
@@ -497,6 +589,87 @@ describe("search feature integration", () => {
       ),
     ).toBe(true);
     expect(await snapshot()).toEqual(before);
+  });
+
+  it("generates entity-vector sidecar on backfill/reindex and ranks vector-seeded two-hop pages", async () => {
+    const { root, dataDir, mgr } = setup();
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const json = JSON.parse(body) as { input: string[] };
+        const data = json.input.map((text, index) => {
+          const lower = text.toLowerCase();
+          const vec = [
+            lower.includes("widget") || lower.includes("shared") ? 1 : 0,
+            lower.includes("alpha") ? 1 : 0,
+            0.1,
+          ];
+          return { index, embedding: vec };
+        });
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ data }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const embedding: EmbeddingConfig = {
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      model: "mock-embed",
+      dimensions: 3,
+    };
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+      void new Promise<void>((resolve) => server.close(() => resolve()));
+    };
+    await mgr.reindex("w", embedding);
+    expect(existsSync(entityVectorsPath(root))).toBe(true);
+
+    const analysis =
+      '```json\n{"entities":[{"name":"SharedWidget","type":"component"}],"relations":[{"source":"Alpha","target":"SharedWidget","label":"uses","kind":"uses"}]}\n```';
+    const backfilled = await mgr.backfillEntityGraph("w", llm, {
+      force: true,
+      llm: { chat: vi.fn(async () => analysis) } as never,
+      embedding,
+    });
+    expect(backfilled.edgesWritten).toBeGreaterThan(0);
+    const sidecar = readEntityVectors(root);
+    expect(sidecar?.model).toBe("mock-embed");
+    expect(sidecar?.dimensions).toBe(3);
+    expect(sidecar?.entries.some((e) => e.kind === "entity" && e.text === "SharedWidget")).toBe(true);
+    expect(sidecar?.entries.some((e) => e.kind === "triple" && e.text.includes("uses"))).toBe(true);
+
+    // Reindex regenerates the sidecar from existing entity edges.
+    rmSync(entityVectorsPath(root));
+    await mgr.reindex("w", embedding);
+    expect(readEntityVectors(root)?.entries.length).toBe(sidecar?.entries.length);
+
+    // Default graph mode stays closed: entity/triple vector seeds only activate
+    // when entity-ppr is explicitly requested.
+    const closed = await mgr.search("w", "SharedWidget routing", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding,
+    });
+    expect(closed.results[0].path).toBe("wiki/concepts/alpha.md");
+    expect(closed.results.some((r) => r.path === "wiki/concepts/beta.md")).toBe(false);
+
+    // Explicit entity-ppr embeds the query, takes top-K entity/triple nodes as
+    // extra PPR seeds and ranks the two-hop Beta page into top-K.
+    const res = await mgr.search("w", "SharedWidget routing", 10, {
+      hop: 2,
+      decay: 0.8,
+      minScore: 0.01,
+      seedLimit: 1,
+      embedding,
+      graphMode: "entity-ppr",
+    });
+    expect(res.results[0].path).toBe("wiki/concepts/alpha.md");
+    expect(res.results.some((r) => r.path === "wiki/concepts/beta.md")).toBe(true);
   });
 });
 

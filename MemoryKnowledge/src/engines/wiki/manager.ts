@@ -37,10 +37,16 @@ import {
   ensureEntityNode,
   isEntityNodeId,
   entityPprSearch,
-  fuseEntityPprWithPagePpr,
+  fuseEntityPprRanked,
+  fuseEntityVectorSeeds,
 } from "./entity-graph.js";
-import { rerankFromLlmConfig, rerankHits, type RerankConfig } from "./rerank.js";
-import { rewriteFromLlmConfig, rewriteQuery, type QueryRewriteConfig } from "./query-rewrite.js";
+import {
+  generateEntityVectors,
+  rankEntityVectors,
+  readEntityVectors,
+} from "./entity-vectors.js";
+import { buildRerankDocument, rerankFromLlmConfig, rerankHits, type RerankConfig } from "./rerank.js";
+import { expandQuery, rewriteFromLlmConfig, rewriteQuery, type QueryRewriteConfig } from "./query-rewrite.js";
 import {
   initIndexDb,
   getReadDb,
@@ -75,6 +81,7 @@ import {
   embedTexts,
   vectorToBlob,
   blobToVector,
+  embeddingFromLlmConfig,
   type EmbeddingConfig,
 } from "./embedding.js";
 import {
@@ -168,7 +175,8 @@ export interface SearchOptions {
    * Graph expansion algorithm when hop>0. Default is legacy page PPR,
    * byte-compatible with baseline behavior. "bfs" is the legacy decayed BFS;
    * "ppr"/"ppr-pure" select the legacy page graph; "entity-ppr" explicitly
-   * opts into the entity-level graph (requires synthetic entity edges).
+   * opts into the entity-level graph (requires synthetic entity edges) and
+   * fuses query-matched entity/triple vector seeds + ranked top-K merging.
    */
   graphMode?: "ppr" | "ppr-pure" | "bfs" | "entity-ppr";
   /** Resolved LLM profile (answer/rewrite chat + rerank binding overrides). */
@@ -275,7 +283,13 @@ export interface WikiSourceManager {
   backfillEntityGraph(
     name: string,
     llmConfig: any,
-    opts?: { force?: boolean; llm?: LlmClient; onProgress?: ProgressFn; timeoutMs?: number },
+    opts?: {
+      force?: boolean;
+      llm?: LlmClient;
+      onProgress?: ProgressFn;
+      timeoutMs?: number;
+      embedding?: EmbeddingConfig | null;
+    },
   ): Promise<BackfillEntityResult>;
   /** True when an ingest or entity backfill is running for this wiki. */
   isOperationBusy(name: string): boolean;
@@ -1532,6 +1546,27 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     return stats;
   }
 
+  /** Async entity/triple vector sidecar refresh; never throws. */
+  async function refreshEntityVectorSidecar(
+    name: string,
+    pages: WikiPage[],
+    embedding: EmbeddingConfig | null | undefined,
+    edgesOverride?: EntityEdgeRow[],
+  ): Promise<void> {
+    if (!embedding) return;
+    const state = sources.get(name);
+    if (!state) return;
+    try {
+      const edges =
+        edgesOverride !== undefined
+          ? edgesOverride
+          : readEntityEdges(getReadDb(name, state.path));
+      await generateEntityVectors(state.path, pages, edges, embedding);
+    } catch (err) {
+      log.warn("entity-vectors sidecar 生成失败（忽略）", { name, error: String(err) });
+    }
+  }
+
   /** True when index.db exists, schema is current and pages/sources match disk. */
   function indexSignatureCurrent(name: string, pages: WikiPage[]): boolean {
     const state = sources.get(name);
@@ -1599,53 +1634,94 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     const tokens = tokenize(query);
     let bm25Ranked = rerankBm25ByTitle(db, bm25, tokens);
 
-    // ── Optional LLM query rewrite / keyword expansion ──
+    // ── Optional LLM query rewrite / expansion ──
     const rewriteCfg =
       options.rewrite !== undefined ? options.rewrite : rewriteFromLlmConfig(options.llm);
+    const rewriteMode = rewriteCfg?.mode ?? "keywords";
     const rerankCfg =
       options.rerank !== undefined ? options.rerank : rerankFromLlmConfig(options.llm);
+    /** Multiquery variant BM25 rankings, fused with a lower weight than original. */
+    const expansionBm25Lists: Array<{ ids: string[]; weight: number }> = [];
+    /** HyDE passage / multiquery variants embedded for extra vector recall. */
+    const expansionEmbedTexts: Array<{ text: string; weight: number; tokens: string[] }> = [];
     if (rewriteCfg) {
       const rewriteStarted = performance.now();
-      let keywords: string[] = [];
-      try {
-        keywords = await rewriteQuery(query, rewriteCfg);
-      } catch {
-        keywords = [];
-      }
-      rewriteMs = performance.now() - rewriteStarted;
-      if (keywords.length > 0) {
-        const expandedLists: string[][] = [];
-        for (const kw of keywords) {
-          try {
-            const kwHits = rerankBm25ByTitle(db, ftsSearch(db, kw, seedPoolSize), tokenize(kw));
-            if (kwHits.length > 0) expandedLists.push(kwHits.map((h) => h.id));
-          } catch {
-            /* a single failed expansion must not break search */
+      if (rewriteMode === "keywords") {
+        let keywords: string[] = [];
+        try {
+          keywords = await rewriteQuery(query, rewriteCfg);
+        } catch {
+          keywords = [];
+        }
+        rewriteMs = performance.now() - rewriteStarted;
+        if (keywords.length > 0) {
+          const expandedLists: string[][] = [];
+          for (const kw of keywords) {
+            try {
+              const kwHits = rerankBm25ByTitle(db, ftsSearch(db, kw, seedPoolSize), tokenize(kw));
+              if (kwHits.length > 0) expandedLists.push(kwHits.map((h) => h.id));
+            } catch {
+              /* a single failed expansion must not break search */
+            }
+          }
+          if (expandedLists.length > 0) {
+            const originalIds = bm25Ranked.map((h) => h.id);
+            const originalSet = new Set(originalIds);
+            // Expansions only supplement results the original query missed. Keep
+            // every original hit in its exact original order: 5 expanded keyword
+            // lists must never outvote and reorder the original top-K.
+            const expandedFused = rrfFuseWeighted(
+              expandedLists.map((ids) => ({ ids, weight: 1 })),
+            );
+            const extra = [...expandedFused.entries()]
+              .filter(([id]) => !originalSet.has(id))
+              .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+            if (extra.length > 0) {
+              const positiveScores = bm25Ranked.map((h) => h.score).filter((s) => s > 0);
+              const tail =
+                positiveScores.length > 0
+                  ? Math.min(...positiveScores) * 0.5
+                  : 1;
+              const maxExtra = Math.max(0, ...extra.map(([, score]) => score));
+              const scale = maxExtra > 0 ? tail / maxExtra : 1;
+              const extraHits = extra.map(([id, score]) => ({ id, score: score * scale }));
+              bm25Ranked = [...bm25Ranked, ...extraHits];
+              bm25 = bm25Ranked;
+            }
           }
         }
-        if (expandedLists.length > 0) {
-          const originalIds = bm25Ranked.map((h) => h.id);
-          const originalSet = new Set(originalIds);
-          // Expansions only supplement results the original query missed. Keep
-          // every original hit in its exact original order: 5 expanded keyword
-          // lists must never outvote and reorder the original top-K.
-          const expandedFused = rrfFuseWeighted(
-            expandedLists.map((ids) => ({ ids, weight: 1 })),
-          );
-          const extra = [...expandedFused.entries()]
-            .filter(([id]) => !originalSet.has(id))
-            .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-          if (extra.length > 0) {
-            const positiveScores = bm25Ranked.map((h) => h.score).filter((s) => s > 0);
-            const tail =
-              positiveScores.length > 0
-                ? Math.min(...positiveScores) * 0.5
-                : 1;
-            const maxExtra = Math.max(0, ...extra.map(([, score]) => score));
-            const scale = maxExtra > 0 ? tail / maxExtra : 1;
-            const extraHits = extra.map(([id, score]) => ({ id, score: score * scale }));
-            bm25Ranked = [...bm25Ranked, ...extraHits];
-            bm25 = bm25Ranked;
+      } else {
+        let expansion: Awaited<ReturnType<typeof expandQuery>> | null = null;
+        try {
+          expansion = await expandQuery(query, rewriteCfg);
+        } catch {
+          expansion = null;
+        }
+        rewriteMs = performance.now() - rewriteStarted;
+        if (rewriteMode === "hyde") {
+          if (expansion?.hyde) {
+            expansionEmbedTexts.push({
+              text: expansion.hyde,
+              weight: 0.5,
+              tokens: tokenize(expansion.hyde),
+            });
+          }
+        } else if (expansion?.variants.length) {
+          for (const variant of expansion.variants.slice(0, 3)) {
+            try {
+              const variantTokens = tokenize(variant);
+              const variantHits = rerankBm25ByTitle(
+                db,
+                ftsSearch(db, variant, seedPoolSize),
+                variantTokens,
+              );
+              if (variantHits.length > 0) {
+                expansionBm25Lists.push({ ids: variantHits.map((h) => h.id), weight: 1 });
+              }
+              expansionEmbedTexts.push({ text: variant, weight: 0.5, tokens: variantTokens });
+            } catch {
+              /* a single failed variant must not break search */
+            }
           }
         }
       }
@@ -1700,6 +1776,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       }
     }
 
+    const expansionVectorLists: Array<{ ids: string[]; weight: number }> = [];
     if (embeddingCfg) {
       try {
         const storedModel = readMeta(db, "embedding_model");
@@ -1756,6 +1833,69 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
               Math.max(seedPoolSize * 2, 40),
             );
             vectorMs += performance.now() - vectorStarted;
+
+            // HyDE passage / multiquery variants: embed in one batch and add
+            // extra vector rankings with lower weight than the original query.
+            if (expansionEmbedTexts.length > 0) {
+              try {
+                const extraStarted = performance.now();
+                const keyOf = (text: string) =>
+                  `${embeddingCfg.baseUrl}\u0000${embeddingCfg.model}\u0000${text}`;
+                const pending = [
+                  ...new Set(
+                    expansionEmbedTexts
+                      .map((e) => e.text)
+                      .filter((text) => !queryEmbeddingCache.has(keyOf(text))),
+                  ),
+                ];
+                if (pending.length > 0) {
+                  const budgetMs = embeddingCfg.queryTimeoutMs ?? 3000;
+                  try {
+                    const vecs = await embedTexts(embeddingCfg, pending, {
+                      signal: AbortSignal.timeout(Math.max(100, budgetMs)),
+                    });
+                    for (let i = 0; i < pending.length; i++) {
+                      const vec = vecs[i];
+                      if (vec && vec.length > 0) queryEmbeddingCache.set(keyOf(pending[i]!), vec);
+                    }
+                  } catch (err) {
+                    log.warn("expansion embedding 失败，仅使用原 query 向量", {
+                      name,
+                      error: String(err),
+                    });
+                  }
+                }
+                embeddingMs += performance.now() - extraStarted;
+                const extraVectorStarted = performance.now();
+                for (const item of expansionEmbedTexts) {
+                  const ev = queryEmbeddingCache.get(keyOf(item.text));
+                  if (!ev || ev.length !== qv.length) continue;
+                  const extraChunkHits = vectorRankChunks(
+                    docs,
+                    ev,
+                    Math.max(seedPoolSize * 2, 40),
+                  );
+                  const extraHits = mapChunkHitsToPages(
+                    extraChunkHits,
+                    item.tokens,
+                    metaById,
+                    Math.max(seedPoolSize * 2, 40),
+                  );
+                  if (extraHits.length > 0) {
+                    expansionVectorLists.push({
+                      ids: extraHits.map((h) => h.id),
+                      weight: item.weight,
+                    });
+                  }
+                }
+                vectorMs += performance.now() - extraVectorStarted;
+              } catch (err) {
+                log.warn("expansion 向量召回失败，仅使用原 query 向量", {
+                  name,
+                  error: String(err),
+                });
+              }
+            }
           }
         }
       } catch (err) {
@@ -1771,9 +1911,17 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       score: number;
     }
     let seeds: Seed[];
-    if (vectorHits.length > 0) {
-      const bm25Ids = bm25.map((h) => h.id);
-      const vecIds = vectorHits.map((h) => h.id);
+    if (vectorHits.length > 0 || expansionVectorLists.length > 0) {
+      const bm25Rankings = [
+        { ids: bm25.map((h) => h.id), weight: BM25_RRF_WEIGHT },
+        ...expansionBm25Lists,
+      ];
+      const vecRankings = [
+        ...(vectorHits.length > 0
+          ? [{ ids: vectorHits.map((h) => h.id), weight: 1 }]
+          : []),
+        ...expansionVectorLists,
+      ];
       // Title/entity-link ranking: a page whose title contains a long query
       // token (e.g. "ColumnDialog", "MiTransferSelector") is a strong match and
       // gets a third RRF vote; this protects exact entity pages from generic
@@ -1794,8 +1942,8 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         .sort((a, b) => b.score - a.score)
         .map((x) => x.id);
       const fused = rrfFuseWeighted([
-        { ids: bm25Ids, weight: BM25_RRF_WEIGHT },
-        { ids: vecIds, weight: 1 },
+        ...bm25Rankings,
+        ...vecRankings,
         ...(titleRanked.length > 0 ? [{ ids: titleRanked, weight: 2 }] : []),
       ]);
       const maxBm25 = bm25.reduce((m, h) => Math.max(m, h.score), 0);
@@ -1812,8 +1960,23 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         name,
         bm25: bm25.length,
         vector: vectorHits.length,
+        expandedVector: expansionVectorLists.length,
         fused: seeds.length,
       });
+    } else if (expansionBm25Lists.length > 0) {
+      // Multiquery without vectors: weighted RRF with original BM25 weighted
+      // above each variant, scaled back onto the original BM25 score range.
+      const fused = rrfFuseWeighted([
+        { ids: bm25.map((h) => h.id), weight: BM25_RRF_WEIGHT },
+        ...expansionBm25Lists,
+      ]);
+      const maxBm25 = bm25.reduce((m, h) => Math.max(m, h.score), 0);
+      const maxFused = Math.max(0, ...fused.values());
+      const scale = maxFused > 0 ? Math.max(maxBm25, 1) / maxFused : 1;
+      seeds = [...fused.entries()]
+        .map(([id, score]) => ({ id, score: score * scale }))
+        .sort((a, b) => b.score - a.score)
+        .slice(0, seedPoolSize);
     } else {
       // No embedding/vector data → BM25 with title/entity rerank.
       seeds = bm25Ranked.slice(0, seedPoolSize).map((h) => ({ id: h.id, score: h.score }));
@@ -1829,9 +1992,31 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     if (rerankCfg && seeds.length > 1) {
       const rerankStarted = performance.now();
       try {
+        const topN = Math.max(1, Math.min(rerankCfg.topN ?? 20, seeds.length));
+        const candidateIds = seeds.slice(0, topN).map((s) => s.id);
+        const rerankChunks = new Map<string, PageChunkRow[]>();
+        try {
+          for (const row of readPageChunks(db, candidateIds)) {
+            const list = rerankChunks.get(row.page_id);
+            if (list) list.push(row);
+            else rerankChunks.set(row.page_id, [row]);
+          }
+        } catch (err) {
+          log.debug("rerank 读取 evidence chunk 失败，回退摘要", { name, error: String(err) });
+        }
         const reranked = await rerankHits(rerankCfg, query, seeds, (s) => {
           const meta = metaById.get(s.id);
-          return meta ? `${meta.title}\n${meta.snippet}` : s.id;
+          if (!meta) return s.id;
+          let fallbackBody: string | undefined;
+          if (!rerankChunks.has(s.id)) {
+            try {
+              const fullPath = join(state.path, meta.relPath);
+              if (fullPath.startsWith(state.path)) fallbackBody = readFileSync(fullPath, "utf-8");
+            } catch {
+              /* use snippet fallback */
+            }
+          }
+          return buildRerankDocument(meta, rerankChunks.get(s.id) ?? [], tokens, { fallbackBody });
         });
         seeds = reranked.hits;
       } catch {
@@ -1873,7 +2058,9 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
           const maxSeed = seeds.reduce((m, s) => Math.max(m, s.score), 0);
           return rerankPprWithQuery(bfsHits, pprAll, relevance, maxSeed * decay);
         };
-        // Explicit opt-in only: default graph expansion stays identical to baseline.
+        // Explicit opt-in only: default graph expansion stays identical to
+        // baseline. entity-ppr fuses query-matched entity/triple vector seeds
+        // from the sidecar when available and ranks discoveries into top-K.
         const useEntityPpr = options.graphMode === "entity-ppr";
         if (options.graphMode === "bfs") {
           hits = bfsHits;
@@ -1881,16 +2068,44 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
           const pagePprHits = pagePprForQuery(false);
           const visiblePageIds = new Set<string>();
           for (const m of metaById.values()) if (!HIDDEN_TYPES.has(m.type)) visiblePageIds.add(m.id);
-          const entityHits = entityPprSearch(pg.entityDigraph, seeds, {
+          const vectorSeedHits: Array<{
+            kind: "entity" | "triple";
+            nodeId: string;
+            relatedNodeId?: string;
+            score: number;
+          }> = [];
+          if (embeddingCfg && queryVec && queryVec.length > 0) {
+            const sidecar = readEntityVectors(state.path);
+            if (
+              sidecar &&
+              sidecar.model === embeddingCfg.model &&
+              sidecar.dimensions === queryVec.length
+            ) {
+              for (const { entry, score } of rankEntityVectors(sidecar.entries, queryVec, 8)) {
+                vectorSeedHits.push({
+                  kind: entry.kind,
+                  nodeId: entry.nodeId,
+                  ...(entry.relatedNodeId ? { relatedNodeId: entry.relatedNodeId } : {}),
+                  score,
+                });
+              }
+            }
+          }
+          const entityPprSeeds = fuseEntityVectorSeeds(seeds, vectorSeedHits, {
+            topK: 8,
+            weight: 0.8,
+          });
+          const entityHits = entityPprSearch(pg.entityDigraph, entityPprSeeds, {
             ...bfsOpts,
             damping: 0.85,
             fallbackGraph: pg.graph,
             pageIds: visiblePageIds,
             noFallback: true,
           });
-          // Keep page-PPR order verbatim as the floor; append entity-only
-          // discoveries when page-PPR reaches fewer than `finalLimit` pages.
-          hits = fuseEntityPprWithPagePpr(pagePprHits, entityHits, finalLimit);
+          // Rank entity-PPR discoveries into top-K so two-hop pages reached via
+          // query-matched entities are no longer append-only. Page-PPR remains
+          // the fallback whenever the entity graph yields nothing.
+          hits = fuseEntityPprRanked(pagePprHits, entityHits, finalLimit);
           if (hits.length === 0) hits = bfsHits;
         } else {
           hits = pagePprForQuery(options.graphMode === "ppr-pure");
@@ -2189,6 +2404,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       reportGraphStats(name, stats);
       invalidateReadModel(name);
       evictWikiDb(name); // 丢弃可能持旧快照的读连接
+      await refreshEntityVectorSidecar(name, pages, opts?.embedding);
 
       const attempted = outcome.processed.length;
       const failed = outcome.processed.filter((p) => !p.ok);
@@ -2240,6 +2456,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       rebuildChunks: true,
       embeddingModel: embedding?.model,
     });
+    await refreshEntityVectorSidecar(name, pages, embedding);
     state.graphStats = stats;
     state.pageCount = pages.length;
     state.lastSyncAt = new Date().toISOString();
@@ -2251,7 +2468,13 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
   async function backfillEntityGraphInternal(
     name: string,
     llmConfig: any,
-    opts?: { force?: boolean; llm?: LlmClient; onProgress?: ProgressFn; timeoutMs?: number },
+    opts?: {
+      force?: boolean;
+      llm?: LlmClient;
+      onProgress?: ProgressFn;
+      timeoutMs?: number;
+      embedding?: EmbeddingConfig | null;
+    },
   ): Promise<BackfillEntityResult> {
     const state = sources.get(name);
     if (!state) throw new Error(`Not found: ${name}`);
@@ -2298,11 +2521,20 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       failedSources: [],
       edgesWritten: 0,
     };
+    const embeddingCfg =
+      opts?.embedding !== undefined
+        ? opts.embedding
+        : embeddingFromLlmConfig(llmConfig as LlmConfig | null | undefined);
     if (pending.length === 0) {
       // Even when nothing is left to extract, prune stale entity edges (e.g.
       // after a source file was deleted) before returning early.
-      withWriteDb(state.path, (db) => prune(db, new Set()));
+      let edgesForVectors: EntityEdgeRow[] = [];
+      withWriteDb(state.path, (db) => {
+        prune(db, new Set());
+        edgesForVectors = readEntityEdges(db);
+      });
       invalidateReadModel(name);
+      await refreshEntityVectorSidecar(name, pages, embeddingCfg, edgesForVectors);
       return result;
     }
     const clampedTimeoutMs =
@@ -2352,11 +2584,14 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
     );
     // Always prune, even when every pending source failed: deleted sources'
     // stale edges must go, while failed sources stay in sourceSet and keep their rows.
+    let edgesForVectors: EntityEdgeRow[] = [];
     withWriteDb(state.path, (db) => {
       prune(db, okSet);
       if (newEdges.length > 0) writeEntityEdges(db, newEdges);
+      edgesForVectors = readEntityEdges(db);
     });
     invalidateReadModel(name);
+    await refreshEntityVectorSidecar(name, pages, embeddingCfg, edgesForVectors);
     result.processedSources = succeeded.length;
     result.edgesWritten = newEdges.length;
     return result;
@@ -2442,7 +2677,13 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
   async function backfillEntityGraph(
     name: string,
     llmConfig: any,
-    opts?: { force?: boolean; llm?: LlmClient; onProgress?: ProgressFn; timeoutMs?: number },
+    opts?: {
+      force?: boolean;
+      llm?: LlmClient;
+      onProgress?: ProgressFn;
+      timeoutMs?: number;
+      embedding?: EmbeddingConfig | null;
+    },
   ): Promise<BackfillEntityResult> {
     acquireOperation(name, "backfill");
     try {

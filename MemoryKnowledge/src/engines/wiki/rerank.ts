@@ -26,9 +26,63 @@ export interface RerankHit {
   score: number;
 }
 
+export interface RerankChunk {
+  text: string;
+  source_file?: string;
+  start_line?: number;
+  end_line?: number;
+}
+
 const DEFAULT_TIMEOUT_MS = 1800;
 const DEFAULT_TOP_N = 20;
+const DEFAULT_DOC_CHARS = 1400;
 const cache = new LRUCache<string, number[]>({ max: 256 });
+
+function tokenCoverage(text: string, tokens: string[]): number {
+  if (!text || tokens.length === 0) return 0;
+  const lower = text.toLowerCase();
+  let n = 0;
+  for (const token of new Set(tokens)) {
+    if (token && lower.includes(token.toLowerCase())) n++;
+  }
+  return n;
+}
+
+/**
+ * Build a rich rerank document for one candidate page: title + the 1–2
+ * evidence chunks with the highest query-token coverage (fallback: page body /
+ * snippet). Truncated to `maxChars` so prompt/truncation limits stay bounded.
+ */
+export function buildRerankDocument(
+  meta: { title?: string; snippet?: string },
+  chunks: RerankChunk[],
+  queryTokens: string[],
+  opts: { maxChars?: number; fallbackBody?: string } = {},
+): string {
+  const maxChars = Math.max(1, opts.maxChars ?? DEFAULT_DOC_CHARS);
+  const title = (meta.title ?? "").trim();
+  const candidates = chunks
+    .map((chunk, index) => ({
+      text: (chunk.text ?? "").trim(),
+      index,
+      coverage: tokenCoverage(chunk.text ?? "", queryTokens),
+    }))
+    .filter((c) => c.text.length > 0)
+    .sort((a, b) => b.coverage - a.coverage || a.index - b.index);
+  const relevant = candidates.filter((c) => c.coverage > 0).slice(0, 2);
+  const selected = relevant.length > 0 ? relevant : candidates.slice(0, 1);
+  const stripFrontmatter = (text: string): string =>
+    text.replace(/^\uFEFF?---\n[\s\S]*?\n---\n?/, "").trim();
+  const snippet = stripFrontmatter(meta.snippet ?? "");
+  const chunkText = selected.map((c) => c.text).join("\n\n");
+  const body =
+    selected.length > 0
+      ? [snippet, chunkText].filter(Boolean).join("\n\n")
+      : [snippet, stripFrontmatter(opts.fallbackBody ?? "")].filter(Boolean).join("\n\n");
+  const full = [title, body].filter((s) => s.length > 0).join("\n");
+  if (!full) return "";
+  return full.length > maxChars ? full.slice(0, maxChars).trimEnd() : full;
+}
 
 /** Effective rerank config from LlmConfig; null unless explicitly enabled + complete. */
 export function rerankFromLlmConfig(llm: LlmConfig | null | undefined): RerankConfig | null {

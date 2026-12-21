@@ -354,7 +354,10 @@ export function entityPprSearch(
       reaches.push({ id: seedId, score, distance, via, nodes });
     }
 
-    if (!globalOrder.some((n) => !seedScore.has(n))) return fallback();
+    // Graph unusable when no seed reaches any neighbor (all isolated nodes).
+    // Note: reached nodes may all already be seeds (e.g. entity-vector page
+    // seeds cover every visible page); PPR should still score them.
+    if (!reaches.some((r) => r.nodes.length > 1)) return fallback();
     const nodes = new Set(globalOrder);
     const best = new Map<string, GraphSearchHit>();
 
@@ -468,6 +471,99 @@ export function fuseEntityPprWithPagePpr(
     out.push(hit);
   }
   return out;
+}
+
+/**
+ * Ranked merge for entity-vector PPR: union page-PPR and entity-PPR hits,
+ * keeping the stronger score and shortest hop. Entity-PPR discoveries can
+ * therefore enter the top-K (not only unused slots), while page-PPR remains
+ * the fallback baseline whenever entity-PPR has no signal.
+ */
+export function fuseEntityPprRanked(
+  pagePprHits: GraphSearchHit[],
+  entityPprHits: GraphSearchHit[],
+  limit: number,
+): GraphSearchHit[] {
+  const max = Math.max(0, limit);
+  if (max === 0) return [];
+  if (entityPprHits.length === 0) return pagePprHits.slice(0, max);
+  const merged = new Map<string, GraphSearchHit>();
+  const absorb = (hit: GraphSearchHit): void => {
+    const prev = merged.get(hit.id);
+    if (!prev) {
+      merged.set(hit.id, hit);
+      return;
+    }
+    if (hit.score > prev.score) {
+      merged.set(hit.id, {
+        ...hit,
+        hop: Math.min(prev.hop, hit.hop),
+        ...(hit.via ?? prev.via ? { via: hit.via ?? prev.via } : {}),
+      });
+    } else if (hit.hop < prev.hop) {
+      merged.set(hit.id, {
+        ...prev,
+        hop: hit.hop,
+        ...(hit.via ?? prev.via ? { via: voteVia(prev, hit) } : {}),
+      });
+    }
+  };
+  for (const hit of pagePprHits) absorb(hit);
+  for (const hit of entityPprHits) absorb(hit);
+  return [...merged.values()]
+    .sort((a, b) => b.score - a.score || a.hop - b.hop || a.id.localeCompare(b.id))
+    .slice(0, max);
+}
+
+function voteVia(a: GraphSearchHit, b: GraphSearchHit): string | undefined {
+  return a.hop <= b.hop ? a.via ?? b.via : b.via ?? a.via;
+}
+
+export interface EntityVectorSeedHit {
+  kind: "entity" | "triple";
+  nodeId: string;
+  relatedNodeId?: string;
+  score: number;
+}
+
+/**
+ * Fuse entity/triple vector hits into page PPR seeds. Existing page seeds keep
+ * their exact score/order; each vector hit becomes an extra PPR seed scaled
+ * relative to the strongest page seed (never above it) so page personalization
+ * stays dominant while query-matched entities bridge two-hop pages.
+ */
+export function fuseEntityVectorSeeds(
+  pageSeeds: GraphSearchSeed[],
+  hits: EntityVectorSeedHit[],
+  opts: { topK?: number; weight?: number } = {},
+): GraphSearchSeed[] {
+  const byId = new Map<string, number>();
+  for (const seed of pageSeeds) {
+    byId.set(seed.id, Math.max(byId.get(seed.id) ?? Number.NEGATIVE_INFINITY, seed.score));
+  }
+  const topK = Math.max(0, opts.topK ?? 8);
+  const weight = Math.max(0, opts.weight ?? 0.8);
+  const selected = hits
+    .filter((h) => Number.isFinite(h.score) && h.score > 0 && !!h.nodeId)
+    .sort((a, b) => b.score - a.score || a.nodeId.localeCompare(b.nodeId))
+    .slice(0, topK);
+  const maxPage = Math.max(0.000001, ...pageSeeds.map((s) => s.score));
+  const maxHit = selected[0]?.score ?? 0;
+  if (maxHit <= 0) return [...byId.entries()].map(([id, score]) => ({ id, score }));
+  const base = maxPage * weight;
+  for (const hit of selected) {
+    const scaled = base * (hit.score / maxHit);
+    if (scaled <= 0) continue;
+    const endpoints =
+      hit.kind === "triple" && hit.relatedNodeId ? [hit.nodeId, hit.relatedNodeId] : [hit.nodeId];
+    for (const id of endpoints) {
+      if (!id) continue;
+      // Preserve an existing page seed score; only add missing endpoints.
+      if (!byId.has(id)) byId.set(id, scaled);
+      else if (isEntityNodeId(id)) byId.set(id, Math.max(byId.get(id)!, scaled));
+    }
+  }
+  return [...byId.entries()].map(([id, score]) => ({ id, score }));
 }
 
 /**

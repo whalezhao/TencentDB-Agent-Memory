@@ -71,6 +71,8 @@ export interface LlmConfig {
   rerankTopN?: number;
   /** Optional LLM query rewrite / keyword expansion (uses the chat LLM). */
   rewriteEnabled?: boolean;
+  /** keyword (legacy, default) | hyde | multiquery. */
+  rewriteMode?: "keywords" | "hyde" | "multiquery";
   rewriteTimeoutMs?: number;
   rewriteMaxKeywords?: number;
   /** Optional answer endpoint budget / evidence cap. */
@@ -301,6 +303,12 @@ export function loadConfig(): ServiceConfig {
       rerankTimeoutMs: envInt("LLM_RERANK_TIMEOUT_MS", 1800),
       rerankTopN: envInt("LLM_RERANK_TOP_N", 20),
       rewriteEnabled: envBool("LLM_REWRITE_ENABLED", false),
+      rewriteMode:
+        env("LLM_REWRITE_MODE", "keywords") === "hyde"
+          ? "hyde"
+          : env("LLM_REWRITE_MODE", "keywords") === "multiquery"
+            ? "multiquery"
+            : "keywords",
       rewriteTimeoutMs: envInt("LLM_REWRITE_TIMEOUT_MS", 1500),
       rewriteMaxKeywords: envInt("LLM_REWRITE_MAX_KEYWORDS", 5),
       answerEnabled: envBool("LLM_ANSWER_ENABLED", true),
