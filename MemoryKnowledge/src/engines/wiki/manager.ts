@@ -32,6 +32,10 @@ import type {
 } from "./types.js";
 import { graphMultiHopSearch, pprSearch, rerankPprWithQuery, type GraphSearchHit } from "./graph-search.js";
 import {
+  multiHopSearch,
+  type MultiHopScoreWeights,
+} from "./multihop.js";
+import {
   buildEntityGraphEdges,
   addWeightedDirectedEdge,
   ensureEntityNode,
@@ -194,12 +198,15 @@ export interface SearchOptions {
    */
   embedding?: EmbeddingConfig | null;
   /**
-   * Graph expansion algorithm when hop>0. Defaults to "entity-ppr" (requires
-   * synthetic entity edges) and fuses query-matched entity/triple vector seeds
-   * + ranked top-K merging. "bfs" is the legacy decayed BFS; "ppr"/"ppr-pure"
-   * select the legacy page graph explicitly.
+   * Graph expansion algorithm when hop>0. Defaults to "entity-ppr", which now
+   * runs query-focused multi-hop retrieval (top-seed local 1/2-hop expansion +
+   * recognition-memory scoring) for hop<=2, with automatic fallback to the
+   * legacy entity-PPR implementation on error/empty and via
+   * `multihopEnabled: false`. "multihop" is an explicit alias for the new
+   * path; "bfs" is the legacy decayed BFS; "ppr"/"ppr-pure" select the legacy
+   * page graph explicitly.
    */
-  graphMode?: "ppr" | "ppr-pure" | "bfs" | "entity-ppr";
+  graphMode?: "ppr" | "ppr-pure" | "bfs" | "entity-ppr" | "multihop";
   /** Experimental weighted RRF fusion for keyword/expansion lists (default false: safe append-only). */
   rewriteWeightedFusion?: boolean;
   /** Safe keyword gate (default true): first keyword top1 outside baseline top5 replaces rank 5. */
@@ -244,6 +251,19 @@ export interface SearchOptions {
   entityPprRerank?: boolean;
   /** Candidate pool size for entity-ppr rerank (default 20). */
   entityPprRerankCandidates?: number;
+  /**
+   * Query-focused local multi-hop retrieval (LightRAG/HippoRAG-style) for
+   * `entity-ppr`/`multihop` modes. Default true for hop<=2; set false to use
+   * the legacy entity-PPR implementation. Legacy tuning overrides also keep
+   * the legacy implementation for backwards compatibility.
+   */
+  multihopEnabled?: boolean;
+  /** Number of top BM25 seeds expanded in multi-hop mode (default 20). */
+  multihopSeedK?: number;
+  /** Filter structural/source/mirror pages from multi-hop candidates (default true). */
+  multihopStructuralFilter?: boolean;
+  /** Optional weight overrides for diagnostics/tests (defaults tuned offline). */
+  multihopWeights?: Partial<MultiHopScoreWeights>;
   /** Resolved LLM profile (answer/rewrite chat + rerank binding overrides). */
   llm?: LlmConfig | null;
   /** Optional test/eval injection overrides (take precedence over llm). */
@@ -2472,7 +2492,28 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         // selects ppr/ppr-pure/bfs. entity-ppr fuses query-matched
         // entity/triple vector seeds from the sidecar and ranks discoveries
         // into top-K.
-        const useEntityPpr = graphMode === "entity-ppr";
+        const useEntityPpr = graphMode === "entity-ppr" || graphMode === "multihop";
+        const hasExplicitLegacyEntityPprTuning =
+          options.entityPprSeedWeight !== undefined ||
+          options.entityPprVectorSeedWeight !== undefined ||
+          options.entityPprSeedDecay !== undefined ||
+          options.entityPprSeedFloor !== undefined ||
+          options.entityPprPageScale !== undefined ||
+          options.entityPprEntityScale !== undefined ||
+          options.entityPprSeedTopK !== undefined ||
+          options.entityPprStructuralFilter !== undefined ||
+          options.entityPprDepth1Boost !== undefined ||
+          options.entityPprPageSeedWeight !== undefined ||
+          options.entityPprBm25Seeds !== undefined ||
+          options.entityPprRerank !== undefined ||
+          options.entityPprRerankCandidates !== undefined;
+        // Default-on for `entity-ppr`/`multihop` at hop <= 2; explicit legacy
+        // tuning options keep the original entity-PPR path untouched.
+        const useMultihop =
+          useEntityPpr &&
+          hop <= 2 &&
+          options.multihopEnabled !== false &&
+          (options.multihopEnabled === true || !hasExplicitLegacyEntityPprTuning);
         if (graphMode === "bfs") {
           hits = bfsHits;
         } else if (useEntityPpr) {
@@ -2480,6 +2521,64 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
           // reranked seeds rather than the pre-rerank baseline BM25 list.
           const graphSeeds =
             entityPprBm25Seeds && !rerankSucceeded ? entityPprBaselineSeeds : seeds;
+          let multihopHits: GraphSearchHit[] | null = null;
+          if (useMultihop) {
+            try {
+              // Page -> entity mention projection reused from the in-memory
+              // typed graph (no schema change); used by recognition scoring.
+              const mentionEntitiesByPage = new Map<string, Set<string>>();
+              try {
+                pg.entityDigraph.forEachEdge((_edge, attrs, source, target) => {
+                  if (String(attrs.kind ?? "") !== "mention") return;
+                  if (!isEntityNodeId(target)) return;
+                  let set = mentionEntitiesByPage.get(source);
+                  if (!set) {
+                    set = new Set();
+                    mentionEntitiesByPage.set(source, set);
+                  }
+                  set.add(target);
+                });
+              } catch {
+                /* mention projection is optional; scoring degrades to graph features */
+              }
+              const candidateHits = multiHopSearch({
+                seeds: graphSeeds.map((s) => ({ id: s.id, score: s.score })),
+                outAdj: pg.outAdj,
+                inDegree: (id) => pg.inAdj.get(id)?.size ?? 0,
+                outDegree: (id) => pg.outAdj.get(id)?.size ?? 0,
+                getPage: (id) => {
+                  const meta = metaById.get(id);
+                  return meta
+                    ? {
+                        id: meta.id,
+                        title: meta.title,
+                        type: meta.type,
+                        snippet: meta.snippet,
+                        relPath: meta.relPath,
+                      }
+                    : undefined;
+                },
+                getMentionEntities: (id) => mentionEntitiesByPage.get(id),
+                limit: finalLimit,
+                minScore,
+                seedK: options.multihopSeedK ?? 20,
+                maxHop: hop,
+                structuralFilter: options.multihopStructuralFilter ?? true,
+                weights: options.multihopWeights,
+              });
+              if (candidateHits.length > 0) multihopHits = candidateHits;
+            } catch (err) {
+              log.warn("multi-hop 检索失败，降级 legacy entity-ppr", {
+                name,
+                error: String(err),
+              });
+            }
+          }
+          if (multihopHits && multihopHits.length > 0) {
+            hits = multihopHits;
+            // Hybrid-safe gate uses this order when rerank is configured.
+            entityPprRankOrder = hits.map((h) => h.id);
+          } else {
           const entityBfsHits =
             graphSeeds === seeds
               ? bfsHits
@@ -2677,6 +2776,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
             hits = entityPprStructuralFilter
               ? entityBfsHits.filter((h) => !structuralPageIds.has(h.id))
               : entityBfsHits;
+          }
           }
         } else {
           hits = pagePprForQuery(graphMode === "ppr-pure");
