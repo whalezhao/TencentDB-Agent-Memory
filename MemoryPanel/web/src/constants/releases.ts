@@ -24,6 +24,18 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    id: '2.0.4.9',
+    version: '2.0.4.9',
+    date: '2026-12-22',
+    title: { zh: '非流式对话记忆写入失败不再导致报错', en: 'Non-stream chat no longer fails when memory write times out' },
+    items: [
+      {
+        zh: '修复使用 OpenAI 兼容接口进行非流式对话时，若后台记忆写入超时或失败，客户端会收到 HTTP 500 空响应的问题；现在记忆写入失败只会记录日志，不影响已生成的回答返回。',
+        en: 'Fixed an issue where non-streaming chat over OpenAI-compatible endpoints could return an empty HTTP 500 response if the background memory write timed out or failed; the generated reply is now returned normally and the failure is only logged.',
+      },
+    ],
+  },
+  {
     id: '2.0.4.8',
     version: '2.0.4.8',
     date: '2026-12-22',
