@@ -45,6 +45,24 @@ export function isValidGitUrl(raw: string): boolean {
 /** SSH 来源在「来源」下拉里的 id（与 KS 的 SSH_PROVIDER_ID 保持一致）。 */
 export const SSH_SOURCE_ID = 'ssh';
 
+/** CodeGraph 显示名称长度上限（与 KS / Panel 服务端校验保持一致）。 */
+export const CODE_GRAPH_NAME_MAX_LENGTH = 100;
+const CODE_GRAPH_NAME_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+export type CodeGraphNameError = 'empty' | 'tooLong' | 'invalid';
+
+/** 校验显示名称：去首尾空白、非空、长度上限、禁止控制字符 / "." / ".."。 */
+export function validateCodeGraphName(
+  raw: string,
+): { ok: true; name: string } | { ok: false; reason: CodeGraphNameError } {
+  const name = raw.trim();
+  if (!name) return { ok: false, reason: 'empty' };
+  if (Array.from(name).length > CODE_GRAPH_NAME_MAX_LENGTH) return { ok: false, reason: 'tooLong' };
+  if (CODE_GRAPH_NAME_CONTROL_CHARS.test(name)) return { ok: false, reason: 'invalid' };
+  if (name === '.' || name === '..') return { ok: false, reason: 'invalid' };
+  return { ok: true, name };
+}
+
 /**
  * 从 Git URL 提取可读的仓库名称。
  *

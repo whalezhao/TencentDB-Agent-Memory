@@ -1005,6 +1005,23 @@ Code-Graph ready 后由 owner 登记 meta_asset（前端兜底路径，幂等）
 
 **错误**：`MISSING_CODE_GRAPH_ID`、`INVALID_USER_KEY`、`FORBIDDEN`、`NOT_TEAM_MEMBER`、`KNOWLEDGE_NOT_FOUND`。
 
+### POST /knowledge/code-graph/update-meta
+
+修改 Code-Graph 显示名称（需 write 权限；KS 持久化 `repo_name`，并尽力同步 meta_asset 名称）。
+
+**请求体**
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| code_graph_id | string | 是 | Code-Graph ID |
+| repo_name | string | 是 | 显示名称（trim 后非空、≤ 100 字符、无控制字符，不能为 `.` / `..`） |
+
+**响应** `data`：KS `CodeGraphDetail`。
+
+**说明**：仅更新展示名，不改变 `repo_url` / `branch` / `code_graph_id` 与索引目录；传入 `repo_url` 或 `branch` 返回 `IMMUTABLE_FIELD`。
+
+**错误**：`MISSING_CODE_GRAPH_ID`、`MISSING_NAME`、`INVALID_NAME`、`NAME_TOO_LONG`、`IMMUTABLE_FIELD`、`INVALID_USER_KEY`、`FORBIDDEN`、`NOT_TEAM_MEMBER`、`KNOWLEDGE_NOT_FOUND`。
+
 ### POST /knowledge/code-graph/sync
 
 触发 Code-Graph 同步（需 write 权限）。

@@ -4,7 +4,7 @@
  */
 import { useTranslation } from 'react-i18next';
 import { Alert, Button, Card, MetricsBoard, SearchBox, Segment, StatusTip, Tag, Text } from 'tea-component';
-import { ArrowLeftIcon, CodeIcon, RefreshIcon } from 'tea-icons-react';
+import { ArrowLeftIcon, CodeIcon, EditIcon, RefreshIcon } from 'tea-icons-react';
 import { AssetMarkdown } from '@/components/asset/AssetMarkdown';
 import { formatRepoName } from '../constants/code-constants';
 import { statusLabel } from './code-ui';
@@ -16,6 +16,7 @@ export function CodeDetailView({ store }: { store: CodeSourcesStore }) {
     setSubView,
     selected,
     handleSync,
+    openRename,
     searchQuery,
     setSearchQuery,
     searching,
@@ -63,6 +64,12 @@ export function CodeDetailView({ store }: { store: CodeSourcesStore }) {
               )}
             </div>
             <div className="_codedetail-header-actions">
+              <Button type="link" onClick={() => openRename(selected)}>
+                <span className="_codedetail-inline-icon">
+                  <EditIcon size={14} />
+                  {t('code.action.rename')}
+                </span>
+              </Button>
               {/* 可见性切换：owner only（后端 owner-only 校验，非 owner 不渲染）；
                   公共仅放开跨团队只读/绑定，写仍限原团队。 */}
               {!!currentUser && selected.owner_user_id === currentUser && (

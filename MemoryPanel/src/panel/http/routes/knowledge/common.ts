@@ -42,6 +42,26 @@ export function strArray(body: Record<string, unknown>, key: string): string[] {
   return v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0);
 }
 
+/** Display-name limit for code-graph repo_name (kept in sync with Knowledge Service). */
+export const CODE_GRAPH_NAME_MAX_LENGTH = 100;
+const CODE_GRAPH_NAME_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Normalize/validate a code-graph display name before forwarding to KS.
+ * Display names are metadata only; identity/path fields stay untouched.
+ */
+export function validateCodeGraphName(
+  raw: unknown,
+): { ok: true; name: string } | { ok: false; code: 'MISSING_NAME' | 'INVALID_NAME' | 'NAME_TOO_LONG' } {
+  if (typeof raw !== 'string') return { ok: false, code: 'MISSING_NAME' };
+  const name = raw.trim();
+  if (!name) return { ok: false, code: 'MISSING_NAME' };
+  if (Array.from(name).length > CODE_GRAPH_NAME_MAX_LENGTH) return { ok: false, code: 'NAME_TOO_LONG' };
+  if (CODE_GRAPH_NAME_CONTROL_CHARS.test(name)) return { ok: false, code: 'INVALID_NAME' };
+  if (name === '.' || name === '..') return { ok: false, code: 'INVALID_NAME' };
+  return { ok: true, name };
+}
+
 export function okEnvelope<T>(c: Context, data: T): MetaEnvelope<T> {
   return { code: 0, message: 'ok', request_id: c.get('reqId') ?? '', data };
 }

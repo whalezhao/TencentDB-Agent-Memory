@@ -21,7 +21,7 @@ import { useTeams, useAgents } from '@/services';
 import { usePageActive } from '@/lib/page-active';
 import { readAuth } from '@/components/LoginGate';
 import { tea } from '@/lib/tea-bridge';
-import { isValidGitUrl, isSshGitUrl, formatRepoName, SSH_SOURCE_ID, type ScopeTab, type StatusFilter, type SubView, type ViewMode } from '../constants/code-constants';
+import { CODE_GRAPH_NAME_MAX_LENGTH, isValidGitUrl, isSshGitUrl, formatRepoName, validateCodeGraphName, SSH_SOURCE_ID, type ScopeTab, type StatusFilter, type SubView, type ViewMode } from '../constants/code-constants';
 
 export function useCodeSources() {
   const { t } = useTranslation();
@@ -39,6 +39,8 @@ export function useCodeSources() {
   // Detail view state
   const [subView, setSubView] = useState<SubView>('list');
   const [selectedCgId, setSelectedCgId] = useState('');
+  const [renameTarget, setRenameTarget] = useState<{ cgId: string; name: string } | null>(null);
+  const [renaming, setRenaming] = useState(false);
 
   // Register dialog state
   const [showRegister, setShowRegister] = useState(false);
@@ -473,6 +475,65 @@ export function useCodeSources() {
     setSubView('detail');
   };
 
+  const openRename = useCallback(
+    (source: Pick<CodeGraphDetail, 'code_graph_id' | 'repo_name' | 'repo_url'>) => {
+      setRenameTarget({
+        cgId: source.code_graph_id,
+        name: formatRepoName(source.repo_name, source.repo_url),
+      });
+    },
+    [],
+  );
+
+  const closeRename = useCallback(() => {
+    if (!renaming) setRenameTarget(null);
+  }, [renaming]);
+
+  const handleRename = useCallback(
+    async (rawName: string): Promise<boolean> => {
+      if (!renameTarget) return false;
+      const validation = validateCodeGraphName(rawName);
+      if (!validation.ok) {
+        const reasonKey = {
+          empty: 'code.rename.error.empty',
+          tooLong: 'code.rename.error.tooLong',
+          invalid: 'code.rename.error.invalid',
+        }[validation.reason];
+        tea.notify.error(
+          t(reasonKey, { max: String(CODE_GRAPH_NAME_MAX_LENGTH) }),
+        );
+        return false;
+      }
+      if (validation.name === renameTarget.name) {
+        setRenameTarget(null);
+        return true;
+      }
+      setRenaming(true);
+      try {
+        const detail = await knowledgeApi.code.updateName(renameTarget.cgId, validation.name);
+        const nextName = detail.repo_name || validation.name;
+        const patch = (source: CodeGraphDetail) =>
+          source.code_graph_id === renameTarget.cgId
+            ? { ...source, repo_name: nextName }
+            : source;
+        setSources((prev) => prev.map(patch));
+        setInFlight((prev) => prev.map(patch));
+        setSelectedCodeAsset((prev) =>
+          prev && prev.cgId === renameTarget.cgId ? { ...prev, repo: nextName } : prev,
+        );
+        setRenameTarget(null);
+        tea.notify.success(t('code.notify.renamed'));
+        return true;
+      } catch (e: unknown) {
+        tea.notify.error(e);
+        return false;
+      } finally {
+        setRenaming(false);
+      }
+    },
+    [renameTarget, t],
+  );
+
   const handleSearch = async () => {
     if (!searchQuery.trim()) return;
     setSearching(true);
@@ -571,6 +632,12 @@ export function useCodeSources() {
     exploreResult,
     setExploreResult,
     selected,
+    // rename
+    renameTarget,
+    renaming,
+    openRename,
+    closeRename,
+    handleRename,
     // fetch & handlers
     fetchSources,
     fetchFixedBindings,
