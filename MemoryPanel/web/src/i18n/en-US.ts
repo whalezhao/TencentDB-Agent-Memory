@@ -1277,6 +1277,9 @@ export const enUS = {
   'shared.bound': 'Bound {{count}}',
   'shared.selected': 'Selected {{selected}} / {{total}} total',
   'shared.selfMemory': ' · Self memory, always kept',
+  'agentAssets.searchPlaceholder': 'Search {{type}}…',
+  'agentAssets.searchEmpty': 'No matching assets',
+  'agentAssets.empty': 'No assets yet',
 
   // ===== AssetScopeManager =====
   'assetScope.title': '{{label}} · Configurable Scope',

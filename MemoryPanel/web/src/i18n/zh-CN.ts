@@ -1248,6 +1248,9 @@ export const zhCN = {
   'shared.bound': '已绑定 {{count}}',
   'shared.selected': '已选 {{selected}} / 共 {{total}}',
   'shared.selfMemory': ' · 自身记忆，固定保留',
+  'agentAssets.searchPlaceholder': '搜索{{type}}…',
+  'agentAssets.searchEmpty': '没有匹配的资产',
+  'agentAssets.empty': '暂无资产',
 
   // ===== AssetScopeManager =====
   'assetScope.title': '{{label}} · 可配置范围',

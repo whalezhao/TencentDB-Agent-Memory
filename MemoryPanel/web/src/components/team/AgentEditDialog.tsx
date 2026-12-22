@@ -22,7 +22,13 @@ import { agentsApi, skillApi, chatMemoryApi } from '@/lib/teamApi';
 import { knowledgeApi } from '@/lib/api/knowledge-api';
 import { tea } from '@/lib/tea-bridge';
 import { useTeamAssets, syncChatMemoryBindings } from './useAgentAssets';
-import { LightField, CollapseGroup, AssetCheckList } from './shared';
+import {
+  LightField,
+  CollapseGroup,
+  AssetCheckList,
+  AssetSearchBox,
+  filterAssets,
+} from './shared';
 
 export default function AgentEditDialog({
   agent,
@@ -42,6 +48,11 @@ export default function AgentEditDialog({
   const [wikiOpen, setWikiOpen] = useState(false);
   const [skillsOpen, setSkillsOpen] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
+  // 四类资产各自的列表搜索词；只影响展示，不修改已勾选集合。
+  const [wikiQuery, setWikiQuery] = useState('');
+  const [codeGraphQuery, setCodeGraphQuery] = useState('');
+  const [skillQuery, setSkillQuery] = useState('');
+  const [memoryQuery, setMemoryQuery] = useState('');
 
   // 资源可编辑：用真实绑定源填充初始勾选态。
   const [skills, setSkills] = useState<string[]>([]);
@@ -125,6 +136,22 @@ export default function AgentEditDialog({
     () => skillsAssets.filter((a) => skills.includes(a.key)),
     [skillsAssets, skills],
   );
+
+  const filteredWikis = useMemo(() => filterAssets(wikiAssets, wikiQuery), [wikiAssets, wikiQuery]);
+  const filteredCodeGraphs = useMemo(
+    () => filterAssets(codeGraphAssets, codeGraphQuery),
+    [codeGraphAssets, codeGraphQuery],
+  );
+  const filteredMemories = useMemo(
+    () => filterAssets(memoryAssets, memoryQuery),
+    [memoryAssets, memoryQuery],
+  );
+  const filteredBoundSkills = useMemo(
+    () => filterAssets(boundSkills, skillQuery),
+    [boundSkills, skillQuery],
+  );
+  const emptyTextFor = (query: string) =>
+    query.trim() ? t('agentAssets.searchEmpty') : t('agentAssets.empty');
 
   function toggle(list: string[], setList: (v: string[]) => void, key: string) {
     setList(list.includes(key) ? list.filter((k) => k !== key) : [...list, key]);
@@ -364,10 +391,16 @@ export default function AgentEditDialog({
                     open={wikiOpen}
                     onToggle={() => setWikiOpen(!wikiOpen)}
                   >
+                    <AssetSearchBox
+                      value={wikiQuery}
+                      onChange={setWikiQuery}
+                      placeholder={t('agentAssets.searchPlaceholder', { type: t('settings.module.wiki') })}
+                    />
                     <AssetCheckList
-                      assets={wikiAssets}
+                      assets={filteredWikis}
                       checkedKeys={llmWikis}
                       onToggle={(k) => toggle(llmWikis, setLlmWikis, k)}
+                      emptyText={emptyTextFor(wikiQuery)}
                     />
                   </CollapseGroup>
                   <CollapseGroup
@@ -378,10 +411,16 @@ export default function AgentEditDialog({
                     open={codeGraphOpen}
                     onToggle={() => setCodeGraphOpen(!codeGraphOpen)}
                   >
+                    <AssetSearchBox
+                      value={codeGraphQuery}
+                      onChange={setCodeGraphQuery}
+                      placeholder={t('agentAssets.searchPlaceholder', { type: t('settings.module.code') })}
+                    />
                     <AssetCheckList
-                      assets={codeGraphAssets}
+                      assets={filteredCodeGraphs}
                       checkedKeys={codeGraphs}
                       onToggle={(k) => toggle(codeGraphs, setCodeGraphs, k)}
+                      emptyText={emptyTextFor(codeGraphQuery)}
                     />
                   </CollapseGroup>
                   <CollapseGroup
@@ -392,11 +431,17 @@ export default function AgentEditDialog({
                     open={memoryOpen}
                     onToggle={() => setMemoryOpen(!memoryOpen)}
                   >
+                    <AssetSearchBox
+                      value={memoryQuery}
+                      onChange={setMemoryQuery}
+                      placeholder={t('agentAssets.searchPlaceholder', { type: t('settings.module.chatMemory') })}
+                    />
                     <AssetCheckList
-                      assets={memoryAssets}
+                      assets={filteredMemories}
                       checkedKeys={chatMemories}
                       onToggle={(k) => toggle(chatMemories, setChatMemories, k)}
                       disabledKeys={new Set([selfChatMemoryId])}
+                      emptyText={emptyTextFor(memoryQuery)}
                     />
                   </CollapseGroup>
                   {/* Skill 仍只读：其绑定是 fork 独立副本，编辑弹窗不做增删（见文件头说明） */}
@@ -412,11 +457,17 @@ export default function AgentEditDialog({
                     <div className="_memory-asset-readonly-hint">
                       {t('agentEdit.assets.skillReadonly')}
                     </div>
+                    <AssetSearchBox
+                      value={skillQuery}
+                      onChange={setSkillQuery}
+                      placeholder={t('agentAssets.searchPlaceholder', { type: t('settings.module.skill') })}
+                    />
                     <AssetCheckList
-                      assets={boundSkills}
+                      assets={filteredBoundSkills}
                       checkedKeys={skills}
                       onToggle={() => {}}
                       readOnly
+                      emptyText={emptyTextFor(skillQuery)}
                     />
                   </CollapseGroup>
                 </div>
