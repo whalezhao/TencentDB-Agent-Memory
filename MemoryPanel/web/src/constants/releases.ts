@@ -24,6 +24,22 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    id: '2.0.4.7',
+    version: '2.0.4.7',
+    date: '2026-12-22',
+    title: { zh: 'CodeGraph 支持修改显示名称', en: 'Rename CodeGraph cards' },
+    items: [
+      {
+        zh: 'Knowledge 的 Code_Graph 列表卡片、表格行和详情页新增「编辑名称」入口，可给代码图谱起一个更好认的显示名称。',
+        en: 'CodeGraph cards, table rows and the detail page in Knowledge now have an "Edit name" action so you can give each code graph a clearer display name.',
+      },
+      {
+        zh: '改名只影响展示名称，不改变仓库地址、分支、索引和同步；需要该知识资产的写权限。',
+        en: 'Renaming only changes the display name and does not affect the repository URL, branch, index or sync; write access to the knowledge asset is required.',
+      },
+    ],
+  },
+  {
     id: '2.0.4.6',
     version: '2.0.4.6',
     date: '2026-12-21',
