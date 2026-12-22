@@ -597,6 +597,7 @@ describe("search feature integration", () => {
     // Explicit legacy ppr stays unchanged: no entity-PPR traversal.
     const legacy = await mgr.search("w", "Alpha", 10, {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
@@ -608,6 +609,7 @@ describe("search feature integration", () => {
     // Entity PPR reaches Beta from Alpha via SharedWidget without any wikilink.
     const res = await mgr.search("w", "Alpha", 10, {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
@@ -624,6 +626,7 @@ describe("search feature integration", () => {
     // hop>0 without graphMode defaults to entity-ppr.
     const defaultRes = await mgr.search("w", "Alpha", 10, {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
@@ -650,6 +653,7 @@ describe("search feature integration", () => {
     // prefix; extras only fill unused slots.
     const parityRes = await mgr.search("w", "Alpha", 10, {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
@@ -659,6 +663,7 @@ describe("search feature integration", () => {
     });
     const ppr = await mgr.search("w", "Alpha", 10, {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
@@ -749,6 +754,7 @@ describe("search feature integration", () => {
 
     const res = await mgr.search("w", "Alpha", 10, {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
@@ -1058,6 +1064,7 @@ describe("search feature integration", () => {
     // 0: only entityPprVectorSeedWeight > 0 activates them.
     const closed = await mgr.search("w", "SharedWidget routing", 10, {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
@@ -1073,6 +1080,7 @@ describe("search feature integration", () => {
     // into top-K.
     const res = await mgr.search("w", "SharedWidget routing", 10, {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
@@ -1087,6 +1095,7 @@ describe("search feature integration", () => {
     // hop>0 without graphMode defaults to entity-ppr (same result as explicit).
     const defaultRes = await mgr.search("w", "SharedWidget routing", 10, {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
@@ -1100,6 +1109,7 @@ describe("search feature integration", () => {
     rmSync(entityVectorsPath(root));
     const noSidecar = await mgr.search("w", "SharedWidget routing", 10, {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
@@ -1228,12 +1238,14 @@ describe("search feature integration", () => {
 
     const defaultRes = await mgr.search("w", "SharedWidget", 5, {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0.01,
       embedding: null,
     });
     const pprRes = await mgr.search("w", "SharedWidget", 5, {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0.01,
       embedding: null,
@@ -1245,6 +1257,7 @@ describe("search feature integration", () => {
     // Default structural filter is off (2b85a9b parity): structural pages stay.
     const entityDefaultRes = await mgr.search("w", "SharedWidget", 5, {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0.01,
       embedding: null,
@@ -1257,6 +1270,7 @@ describe("search feature integration", () => {
 
     const entityRes = await mgr.search("w", "SharedWidget", 5, {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0.01,
       embedding: null,
@@ -1305,6 +1319,7 @@ describe("search feature integration", () => {
     // still reaches Alpha/Beta via the lexical entity seed (no embedding).
     const res = await mgr.search("w", "Gamma HiddenBridge", 10, {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
@@ -1319,6 +1334,7 @@ describe("search feature integration", () => {
     // entity-bridge discoveries can outrank the original BM25 seed.
     const decayed = await mgr.search("w", "Gamma HiddenBridge", 10, {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
@@ -1335,6 +1351,7 @@ describe("search feature integration", () => {
     // floor=1 preserves the original seed score so the direct BM25 seed stays top.
     const floored = await mgr.search("w", "Gamma HiddenBridge", 10, {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
@@ -1349,6 +1366,7 @@ describe("search feature integration", () => {
     // scores (defaults 1 keep parity).
     const pageScaled = await mgr.search("w", "Gamma HiddenBridge", 10, {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
@@ -1361,6 +1379,7 @@ describe("search feature integration", () => {
     expect(pageScaled.results.map((r) => r.path)[0]).toBe("wiki/concepts/gamma.md");
     const entityScaled = await mgr.search("w", "Gamma HiddenBridge", 10, {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
@@ -1443,6 +1462,7 @@ describe("search feature integration", () => {
 
     const baseOpts = {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0,
       embedding: null,
@@ -1467,6 +1487,7 @@ describe("search feature integration", () => {
 
     const defaultMode = await mgr.search("w", "decaytoken", 10, {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0,
       embedding: null,
@@ -1485,6 +1506,7 @@ describe("search feature integration", () => {
     for (const graphMode of ["ppr", "ppr-pure", "bfs"] as const) {
       const opts = {
         hop: 2,
+        multihopEnabled: false,
         decay: 0.8,
         minScore: 0.01,
         seedLimit: 1,
@@ -1595,6 +1617,7 @@ describe("search feature integration", () => {
     );
     const baseOpts = {
       hop: 2,
+      multihopEnabled: false,
       decay: 0.8,
       minScore: 0.01,
       seedLimit: 1,
@@ -1965,6 +1988,57 @@ describe("search feature integration", () => {
       server.close();
     }
   });
+  it("uses query-focused multi-hop retrieval by default for entity-ppr and supports legacy fallback", async () => {
+    const { root, dataDir, mgr } = setup();
+    cleanup = () => {
+      mgr.remove("w");
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    };
+    writeFileSync(
+      join(root, "wiki", "concepts", "seed.md"),
+      buildPage({ type: "concept", title: "Seed Page" }, "needleterm links to [[concepts/bridge]]."),
+    );
+    writeFileSync(
+      join(root, "wiki", "concepts", "bridge.md"),
+      buildPage({ type: "concept", title: "Bridge Page" }, "Bridge links to [[concepts/target]]."),
+    );
+    writeFileSync(
+      join(root, "wiki", "concepts", "target.md"),
+      buildPage({ type: "concept", title: "Target Concept" }, "Target is a related concept summary."),
+    );
+    await mgr.reindex("w");
+
+    const opts = { hop: 2, decay: 0.8, minScore: 0.01, embedding: null };
+    const multi = await mgr.search("w", "needleterm", 5, {
+      ...opts,
+      graphMode: "entity-ppr",
+    });
+    const target = multi.results.find((r) => r.path === "wiki/concepts/target.md");
+    expect(target).toBeDefined();
+    expect(target!.hop).toBe(2);
+    expect(target!.via).toBe("Bridge Page");
+
+    const alias = await mgr.search("w", "needleterm", 5, {
+      ...opts,
+      graphMode: "multihop",
+    });
+    expect(alias.results.map((r) => r.path)).toEqual(multi.results.map((r) => r.path));
+    expect(alias.results.map((r) => r.score)).toEqual(multi.results.map((r) => r.score));
+
+    const legacy = await mgr.search("w", "needleterm", 5, {
+      ...opts,
+      graphMode: "entity-ppr",
+      multihopEnabled: false,
+    });
+    expect(legacy.results.length).toBeGreaterThan(0);
+    expect(legacy.results.some((r) => r.path === "wiki/concepts/seed.md")).toBe(true);
+
+    const hop0 = await mgr.search("w", "needleterm", 5, { hop: 0, embedding: null });
+    expect(hop0.results.every((r) => r.hop === 0)).toBe(true);
+    expect(hop0.results.some((r) => r.path === "wiki/concepts/target.md")).toBe(false);
+  });
+
 });
 
 function n0(n: number): number {
