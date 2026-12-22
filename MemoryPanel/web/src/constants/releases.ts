@@ -24,6 +24,22 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    id: '2.0.4.8',
+    version: '2.0.4.8',
+    date: '2026-12-22',
+    title: { zh: 'Agent 弹窗支持搜索资产', en: 'Search assets in Agent dialogs' },
+    items: [
+      {
+        zh: '新增和编辑 Agent 时，Wiki、Code Graph、Skill、Chat Memory 四类资产列表各自提供搜索框，可按名称或标识快速筛选。',
+        en: 'When creating or editing an Agent, each of the Wiki, Code Graph, Skill and Chat Memory asset lists now has its own search box to filter by name or identifier.',
+      },
+      {
+        zh: '搜索只影响当前展示，已勾选的资产不会丢失，保存时仍按完整勾选结果提交。',
+        en: 'Searching only filters what is shown; checked assets are kept and saving still submits the full selection.',
+      },
+    ],
+  },
+  {
     id: '2.0.4.7',
     version: '2.0.4.7',
     date: '2026-12-22',
