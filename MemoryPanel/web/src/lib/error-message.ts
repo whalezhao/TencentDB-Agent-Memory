@@ -25,6 +25,7 @@ const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set([
   'NO_VALID_MESSAGES', 'MISSING_WIKI_ID', 'WIKI_NOT_FOUND', 'WIKI_EMPTY_NO_SOURCES',
   'MISSING_FILES', 'TOO_MANY_FILES', 'FILE_TOO_LARGE', 'TOTAL_TOO_LARGE',
   'MISSING_CODE_GRAPH_ID', 'CODE_GRAPH_NOT_FOUND', 'KNOWLEDGE_NOT_FOUND',
+  'MISSING_NAME', 'INVALID_NAME', 'NAME_TOO_LONG', 'IMMUTABLE_FIELD',
   'INVALID_ARGUMENT', 'VALIDATION_ERROR', 'RATE_LIMITED', 'INTERNAL_ERROR',
   // 用自持 user_key 首次登录时建号失败。必须显式登记：否则会落到下面的正则兜底，
   // 被 unauthorized: invalid_user_key 模式误配成"key 无效"，与真实原因（建号失败）

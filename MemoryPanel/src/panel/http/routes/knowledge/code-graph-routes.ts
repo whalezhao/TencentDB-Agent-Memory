@@ -18,6 +18,7 @@ import {
   okEnvelope,
   requireTeamMember,
   requireKnowledgeRead,
+  validateCodeGraphName,
   runKs,
   ensureKnowledgeAsset,
   deleteKnowledgeCascade,
@@ -176,6 +177,52 @@ export function registerKnowledgeCodeGraphRoutes(api: Hono, deps: PanelDeps): vo
     if ('error' in gate) return gate.error;
     const kc = deps.knowledgeClientFactory(ctx.instanceId);
     return runKs(c, () => kc.codeGraphGet(cgId));
+  });
+
+  // C3c update-meta — 修改显示名称（写权限；KS 持久化 repo_name，同步 meta_asset 名称）
+  api.post('/knowledge/code-graph/update-meta', mw, async (c) => {
+    const ctx = buildCtx(c);
+    const body = await readJson(c);
+    const cgId = str(body, 'code_graph_id');
+    if (!cgId) return respondControlError(c, 400, 'MISSING_CODE_GRAPH_ID');
+    if (body.repo_url !== undefined || body.branch !== undefined) {
+      return respondControlError(c, 400, 'IMMUTABLE_FIELD');
+    }
+    const validation = validateCodeGraphName(body.repo_name);
+    if (!validation.ok) return respondControlError(c, 400, validation.code);
+    const gate = await requireKnowledgeRead(deps, c, ctx, cgId, {
+      action: 'write',
+      allowInFlightCodeOwner: true,
+    });
+    if ('error' in gate) return gate.error;
+    const kc = deps.knowledgeClientFactory(ctx.instanceId);
+    let detail;
+    try {
+      detail = await kc.codeGraphUpdateMeta(cgId, { repo_name: validation.name });
+    } catch (err) {
+      return runKs(c, () => Promise.reject(err));
+    }
+    // Keep meta_asset name in sync for views that read meta directly
+    // (my-assets / agent overview). Best-effort: KS already persisted the name.
+    if (gate.asset) {
+      try {
+        const env = await deps.metaKernel.invoke(
+          'asset/update',
+          { asset_id: cgId, name: validation.name },
+          ctx,
+        );
+        if (env.code !== 0) {
+          deps.logger.warn('[code-graph/update-meta] meta asset name update failed', {
+            code_graph_id: cgId, code: env.code, message: env.message,
+          });
+        }
+      } catch (err) {
+        deps.logger.warn('[code-graph/update-meta] meta asset name update threw', {
+          code_graph_id: cgId, error: String(err),
+        });
+      }
+    }
+    return respondEnvelope(c, okEnvelope(c, detail));
   });
 
   // C4 sync — id-only

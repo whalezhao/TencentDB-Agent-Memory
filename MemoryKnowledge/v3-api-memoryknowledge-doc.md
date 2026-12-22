@@ -588,6 +588,9 @@ id-only 单查。
 
 **请求体**：`code_graph_id`、`repo_name?`、`summary?`（至少一个）。
 
+- `repo_name` 为展示名称：服务端 trim 后校验非空、长度 ≤ 100 字符、无控制字符，且不能为 `.` / `..`；
+- `repo_url` / `branch` 为仓库身份与路径依据，本接口拒绝传入（`400`），改名不影响 code_graph_id、目录与索引。
+
 **响应** `data`：`CodeGraphDetail`。
 
 **错误**：`400`、`404`。

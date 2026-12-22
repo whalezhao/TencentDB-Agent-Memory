@@ -37,6 +37,38 @@ export interface CodeGraphRouteDeps {
   publicBaseUrl: string;
 }
 
+/** Display-name limit for code-graph repo_name (kept in sync with MemoryPanel). */
+export const CODE_GRAPH_DISPLAY_NAME_MAX_LENGTH = 100;
+const CODE_GRAPH_DISPLAY_NAME_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Normalize and validate a user-editable code-graph display name.
+ *
+ * `repo_name` is display-only: repository identity and on-disk paths are keyed by
+ * code_graph_id / repo_url / branch, so renaming must never touch those fields.
+ */
+export function normalizeCodeGraphDisplayName(
+  raw: unknown,
+): { ok: true; name: string } | { ok: false; message: string } {
+  if (typeof raw !== "string") {
+    return { ok: false, message: "repo_name must be a non-empty string" };
+  }
+  const name = raw.trim();
+  if (!name) {
+    return { ok: false, message: "repo_name must be a non-empty string" };
+  }
+  if (Array.from(name).length > CODE_GRAPH_DISPLAY_NAME_MAX_LENGTH) {
+    return { ok: false, message: `repo_name must be at most ${CODE_GRAPH_DISPLAY_NAME_MAX_LENGTH} characters` };
+  }
+  if (CODE_GRAPH_DISPLAY_NAME_CONTROL_CHARS.test(name)) {
+    return { ok: false, message: "repo_name contains invalid characters" };
+  }
+  if (name === "." || name === "..") {
+    return { ok: false, message: "repo_name is invalid" };
+  }
+  return { ok: true, name };
+}
+
 // ───────────────────────── Query Specs ─────────────────────────
 
 type FieldRule =
@@ -263,12 +295,21 @@ export function createCodeGraphRoutes(deps: CodeGraphRouteDeps): Hono {
     const cgId = body.code_graph_id;
     if (!isValidIdSegment(cgId)) return c.json(wrapError(400, "code_graph_id is required"), 400);
 
+    // Identity/path fields are immutable here; rename only touches display metadata.
+    if (body.repo_url !== undefined || body.branch !== undefined) {
+      return c.json(wrapError(400, "repo_url and branch cannot be updated"), 400);
+    }
+
     const patch: { repo_name?: string; summary?: string | null } = {};
-    if (typeof body.repo_name === "string" && body.repo_name) patch.repo_name = body.repo_name;
+    if (body.repo_name !== undefined) {
+      const normalized = normalizeCodeGraphDisplayName(body.repo_name);
+      if (!normalized.ok) return c.json(wrapError(400, normalized.message), 400);
+      patch.repo_name = normalized.name;
+    }
     if (body.summary !== undefined) {
       patch.summary = typeof body.summary === "string" ? body.summary : null;
     }
-    if (!patch.repo_name && patch.summary === undefined) {
+    if (patch.repo_name === undefined && patch.summary === undefined) {
       return c.json(wrapError(400, "at least one of repo_name/summary must be provided"), 400);
     }
 

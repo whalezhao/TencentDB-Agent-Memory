@@ -670,6 +670,10 @@ export const knowledgeApi = {
     delete: (codeGraphId: string): Promise<void> =>
       panelPost('/code-graph/delete', { code_graph_ids: [codeGraphId] }),
 
+    /** 修改显示名称（仅更新展示名，不改仓库地址/分支/索引）。 */
+    updateName: (codeGraphId: string, name: string): Promise<CodeGraphDetail> =>
+      panelPost('/code-graph/update-meta', { code_graph_id: codeGraphId, repo_name: name }),
+
     /** 代码搜索（返回 { text, isError } 文本块） */
     search: (opts: { codeGraphId: string; query: string; kind?: string; limit?: number }): Promise<{ text: string; isError: boolean }> =>
       panelPost('/code-graph/search', { code_graph_id: opts.codeGraphId, query: opts.query, ...(opts.kind && opts.kind !== 'any' ? { kind: opts.kind } : {}), limit: opts.limit ?? 10 }),

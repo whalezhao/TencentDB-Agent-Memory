@@ -664,6 +664,48 @@ paths:
         default:
           $ref: '#/components/responses/ErrorResponse'
 
+  /code-graph/update-meta:
+    post:
+      tags: [Code-Graph]
+      summary: Update code graph display name / summary
+      operationId: updateCodeGraphMeta
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code_graph_id]
+              properties:
+                code_graph_id:
+                  type: string
+                repo_name:
+                  type: string
+                  maxLength: 100
+                  description: Display name only; trimmed server-side, must be non-empty and contain no control characters.
+                summary:
+                  type: string
+                  nullable: true
+              additionalProperties: false
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApiResponseEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/CodeGraphDetail'
+        '400':
+          description: Invalid input or immutable repo_url/branch provided
+        '404':
+          description: Code graph not found
+        default:
+          $ref: '#/components/responses/ErrorResponse'
+
   /code-graph/sync:
     post:
       tags: [Code-Graph]

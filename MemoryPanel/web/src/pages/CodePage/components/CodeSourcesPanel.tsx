@@ -5,7 +5,7 @@
  */
 import { useTranslation } from 'react-i18next';
 import { Alert, Button, Card, Copy, Form, Input, Justify, MetricsBoard, Modal, SearchBox, Segment, Select, StatusTip, Table, Text } from 'tea-component';
-import { ChevronRightIcon, CodeIcon, DeleteIcon, RefreshIcon, UsergroupIcon, ViewListIcon, ViewModuleIcon } from 'tea-icons-react';
+import { ChevronRightIcon, CodeIcon, DeleteIcon, EditIcon, RefreshIcon, UsergroupIcon, ViewListIcon, ViewModuleIcon } from 'tea-icons-react';
 import { knowledgeApi } from '@/lib/api/knowledge-api';
 import { isTerminalFailure } from '@/lib/codeGraphPolling';
 import { tea } from '@/lib/tea-bridge';
@@ -15,6 +15,7 @@ import { formatRepoName, formatShortTime, isSshGitUrl, isValidGitUrl, SSH_SOURCE
 import { CodeOwnerLabel, statusLabel } from './code-ui';
 import { useCodeSources } from '../hooks/useCodeSources';
 import { CodeDetailView } from './code-detail-view';
+import { CodeRenameModal } from './code-rename-modal';
 import '@/components/asset/asset-card.css';
 import '../styles/code-sources-panel.css';
 
@@ -78,13 +79,34 @@ export default function CodeSourcesPanel() {
     handleSync,
     handleDelete,
     openDetail,
+    // rename
+    renameTarget,
+    renaming,
+    openRename,
+    closeRename,
+    handleRename,
     // computed
     stats,
     filteredSources,
   } = code;
 
+  const renameModal = renameTarget ? (
+    <CodeRenameModal
+      key={renameTarget.cgId}
+      initialName={renameTarget.name}
+      saving={renaming}
+      onClose={closeRename}
+      onSubmit={handleRename}
+    />
+  ) : null;
+
   if (subView === 'detail') {
-    return <CodeDetailView store={code} />;
+    return (
+      <>
+        <CodeDetailView store={code} />
+        {renameModal}
+      </>
+    );
   }
 
   return (
@@ -295,6 +317,13 @@ export default function CodeSourcesPanel() {
                       )}
                       <Button
                         type="icon"
+                        tooltip={t('code.action.rename')}
+                        onClick={() => openRename(source)}
+                      >
+                        <EditIcon size={14} />
+                      </Button>
+                      <Button
+                        type="icon"
                         tooltip={t('code.action.sync')}
                         onClick={() => handleSync(source.code_graph_id)}
                       >
@@ -438,6 +467,9 @@ export default function CodeSourcesPanel() {
                             {t('code.action.allocate')}
                           </Button>
                         )}
+                        <Button type="link" onClick={() => openRename(source)}>
+                          {t('code.action.rename')}
+                        </Button>
                         <Button type="link" onClick={() => handleSync(source.code_graph_id)}>
                           {t('code.action.sync')}
                         </Button>
@@ -657,6 +689,9 @@ export default function CodeSourcesPanel() {
             </Modal>
           );
         })()}
+
+      {/* 修改显示名称 */}
+      {renameModal}
 
       {/* Allocate Code-Graph → Agent (固定资产) */}
       {allocateTarget && (
