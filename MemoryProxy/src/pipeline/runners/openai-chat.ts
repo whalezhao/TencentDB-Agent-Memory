@@ -1639,7 +1639,14 @@ export async function runOpenaiChatPipeline(
   if (upstreamResp.ok) {
     if (!usage) pipe.info("USAGE_MISSING", "non-stream response had no usage object");
     if (tdaiClient && isExtractionAllowed(config, "tdai-memory")) {
-      await recordTdaiTurn(tdaiClient, tdaiIdentity, tdaiUserMessage, assistantContentForTdai(assistantMessage));
+      // L0 写入是响应后的副作用：tdai memory-core 慢时 TdaiClient.postForCtx 会按
+      // timeoutMs 超时抛 AbortError，不能让它把已拿到上游 200 的非流式响应变成 500。
+      // 与 stream 分支的 TDAI_L0 处理对齐，失败只记录日志。
+      try {
+        await recordTdaiTurn(tdaiClient, tdaiIdentity, tdaiUserMessage, assistantContentForTdai(assistantMessage));
+      } catch (err: unknown) {
+        pipe.error("TDAI_L0", err);
+      }
     } else if (tdaiClient) {
       logExtractionSkipped(config, "tdai-memory", sessionKey);
     }
