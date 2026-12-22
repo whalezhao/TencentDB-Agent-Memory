@@ -24,6 +24,22 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    id: '2.0.4.10',
+    version: '2.0.4.10',
+    date: '2026-12-22',
+    title: { zh: 'Wiki 多跳检索优化', en: 'Improved multi-hop Wiki retrieval' },
+    items: [
+      {
+        zh: '优化 Wiki 的关联知识检索：面对需要经过中间页面才能找到答案的问题，会从强相关页面出发做有界 1–2 跳扩展，并结合桥接页面、概念页和实体提及重叠综合排序，减少泛化页面占位。',
+        en: 'Improved related-knowledge retrieval in Wiki: for questions whose answer requires an intermediate page, search now expands up to two hops from strongly relevant pages and ranks results using bridge pages, concept pages and shared entity mentions, reducing generic pages in the top results.',
+      },
+      {
+        zh: '常规单跳检索结果保持不变，旧的多跳算法仍可通过参数回退；隔离评测中二跳关系问题命中率与 MRR 明显提升，检索延迟同步下降。',
+        en: 'Single-hop search results remain unchanged, and the previous multi-hop algorithm is still available as a fallback; in isolated evaluation, two-hop relation queries showed higher recall and MRR with lower retrieval latency.',
+      },
+    ],
+  },
+  {
     id: '2.0.4.9',
     version: '2.0.4.9',
     date: '2026-12-22',
