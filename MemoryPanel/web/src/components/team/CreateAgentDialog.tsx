@@ -3,7 +3,7 @@
  * 支持套用/保存模板、勾选 skills/code_graph/llm_wiki/chat_memory 原子能力。
  */
 
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Button, Input, Modal, Tag } from 'tea-component';
 import { useTranslation } from 'react-i18next';
 import {
@@ -24,7 +24,14 @@ import {
 
 import type { AgentCard } from './types';
 import { useTeamAssets } from './useAgentAssets';
-import { LightField, CollapseGroup, AssetCheckList, selectableAssetKeys } from './shared';
+import {
+  LightField,
+  CollapseGroup,
+  AssetCheckList,
+  AssetSearchBox,
+  filterAssets,
+  selectableAssetKeys,
+} from './shared';
 
 export default function CreateAgentDialog({
   team,
@@ -53,6 +60,11 @@ export default function CreateAgentDialog({
   const [codeGraphs, setCodeGraphs] = useState<string[]>([]);
   const [llmWikis, setLlmWikis] = useState<string[]>([]);
   const [chatMemories, setChatMemories] = useState<string[]>([]);
+  // 四类资产各自的列表搜索词；只影响展示，不修改已勾选集合。
+  const [wikiQuery, setWikiQuery] = useState('');
+  const [codeGraphQuery, setCodeGraphQuery] = useState('');
+  const [skillQuery, setSkillQuery] = useState('');
+  const [memoryQuery, setMemoryQuery] = useState('');
 
   const [templates, setTemplates] = useState<AgentTemplate[]>(() => readAgentTemplates());
   const [appliedTemplateId, setAppliedTemplateId] = useState<string>('');
@@ -68,6 +80,19 @@ export default function CreateAgentDialog({
   // 从真实 API 拉取团队资产列表
   const assets = useTeamAssets(team.team_id);
   const { t } = useTranslation();
+
+  const filteredWikis = useMemo(() => filterAssets(assets.wikis, wikiQuery), [assets.wikis, wikiQuery]);
+  const filteredCodeGraphs = useMemo(
+    () => filterAssets(assets.codeGraphs, codeGraphQuery),
+    [assets.codeGraphs, codeGraphQuery],
+  );
+  const filteredSkills = useMemo(() => filterAssets(assets.skills, skillQuery), [assets.skills, skillQuery]);
+  const filteredChatMemories = useMemo(
+    () => filterAssets(assets.chatMemories, memoryQuery),
+    [assets.chatMemories, memoryQuery],
+  );
+  const emptyTextFor = (query: string) =>
+    query.trim() ? t('agentAssets.searchEmpty') : t('agentAssets.empty');
 
   const canSubmit = name.trim().length > 0 && !busy;
   const totalSelected = skills.length + codeGraphs.length + llmWikis.length + chatMemories.length;
@@ -338,10 +363,16 @@ export default function CreateAgentDialog({
               open={wikiOpen}
               onToggle={() => setWikiOpen(!wikiOpen)}
             >
+              <AssetSearchBox
+                value={wikiQuery}
+                onChange={setWikiQuery}
+                placeholder={t('agentAssets.searchPlaceholder', { type: t('settings.module.wiki') })}
+              />
               <AssetCheckList
-                assets={assets.wikis}
+                assets={filteredWikis}
                 checkedKeys={llmWikis}
                 onToggle={(k) => toggle(llmWikis, setLlmWikis, k)}
+                emptyText={emptyTextFor(wikiQuery)}
               />
             </CollapseGroup>
             <CollapseGroup
@@ -352,10 +383,16 @@ export default function CreateAgentDialog({
               open={codeGraphOpen}
               onToggle={() => setCodeGraphOpen(!codeGraphOpen)}
             >
+              <AssetSearchBox
+                value={codeGraphQuery}
+                onChange={setCodeGraphQuery}
+                placeholder={t('agentAssets.searchPlaceholder', { type: t('settings.module.code') })}
+              />
               <AssetCheckList
-                assets={assets.codeGraphs}
+                assets={filteredCodeGraphs}
                 checkedKeys={codeGraphs}
                 onToggle={(k) => toggle(codeGraphs, setCodeGraphs, k)}
+                emptyText={emptyTextFor(codeGraphQuery)}
               />
             </CollapseGroup>
             <CollapseGroup
@@ -366,10 +403,16 @@ export default function CreateAgentDialog({
               open={skillsOpen}
               onToggle={() => setSkillsOpen(!skillsOpen)}
             >
+              <AssetSearchBox
+                value={skillQuery}
+                onChange={setSkillQuery}
+                placeholder={t('agentAssets.searchPlaceholder', { type: t('settings.module.skill') })}
+              />
               <AssetCheckList
-                assets={assets.skills}
+                assets={filteredSkills}
                 checkedKeys={skills}
                 onToggle={(k) => toggle(skills, setSkills, k)}
+                emptyText={emptyTextFor(skillQuery)}
               />
             </CollapseGroup>
             <CollapseGroup
@@ -380,10 +423,16 @@ export default function CreateAgentDialog({
               open={memoryOpen}
               onToggle={() => setMemoryOpen(!memoryOpen)}
             >
+              <AssetSearchBox
+                value={memoryQuery}
+                onChange={setMemoryQuery}
+                placeholder={t('agentAssets.searchPlaceholder', { type: t('settings.module.chatMemory') })}
+              />
               <AssetCheckList
-                assets={assets.chatMemories}
+                assets={filteredChatMemories}
                 checkedKeys={chatMemories}
                 onToggle={(k) => toggle(chatMemories, setChatMemories, k)}
+                emptyText={emptyTextFor(memoryQuery)}
               />
             </CollapseGroup>
           </>

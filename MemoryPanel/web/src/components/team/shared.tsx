@@ -10,7 +10,7 @@
 
 import { type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Checkbox } from 'tea-component';
+import { Checkbox, SearchBox } from 'tea-component';
 import { ChevronRightIcon } from 'tea-icons-react';
 import type { MountableAsset } from './types';
 
@@ -22,6 +22,32 @@ export function isAssetSelectable(a: MountableAsset): boolean {
 /** 过滤出全部可勾选的资产 key（供「一键全选」使用，保证与列表勾选禁用状态一致）。 */
 export function selectableAssetKeys(assets: MountableAsset[]): string[] {
   return assets.filter(isAssetSelectable).map((a) => a.key);
+}
+
+/** 按用户可见字段（名称 title / 标识 slug）即时过滤资产，大小写不敏感的子串匹配。 */
+export function filterAssets(assets: MountableAsset[], keyword: string): MountableAsset[] {
+  const q = keyword.trim().toLowerCase();
+  if (!q) return assets;
+  return assets.filter(
+    (a) => a.title.toLowerCase().includes(q) || a.slug.toLowerCase().includes(q),
+  );
+}
+
+/** 每个资产分组列表顶部的搜索框。 */
+export function AssetSearchBox({
+  value,
+  onChange,
+  placeholder,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  placeholder: string;
+}) {
+  return (
+    <div className="_memory-asset-search">
+      <SearchBox size="full" value={value} onChange={onChange} placeholder={placeholder} />
+    </div>
+  );
 }
 
 export function Mounted({ label, count, loading = false }: { label: string; count: number; loading?: boolean }) {
@@ -114,14 +140,24 @@ export function AssetCheckList({
   onToggle,
   readOnly = false,
   disabledKeys = new Set<string>(),
+  emptyText,
 }: {
   assets: MountableAsset[];
   checkedKeys: string[];
   onToggle: (key: string) => void;
   readOnly?: boolean;
   disabledKeys?: Set<string>;
+  /** 列表为空（含搜索无匹配）时的空状态文案。 */
+  emptyText?: string;
 }) {
   const { t } = useTranslation();
+  if (assets.length === 0) {
+    return (
+      <div className="_memory-asset-check-empty">
+        {emptyText ?? t('agentAssets.empty')}
+      </div>
+    );
+  }
   const groups = new Map<string, MountableAsset[]>();
   for (const a of assets) {
     if (!groups.has(a.group)) groups.set(a.group, []);

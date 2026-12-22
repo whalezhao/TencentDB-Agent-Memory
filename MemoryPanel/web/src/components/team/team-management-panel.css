@@ -902,10 +902,26 @@
   padding: 8px 12px;
 }
 
+._memory-asset-search {
+  margin-bottom: 8px;
+}
+._memory-asset-search .tea-form--search,
+._memory-asset-search .tea-search {
+  width: 100%;
+  min-width: 0;
+}
+
 ._memory-asset-check-groups {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+._memory-asset-check-empty {
+  padding: 12px 0;
+  text-align: center;
+  font-size: 12px;
+  color: var(--tea-color-text-tertiary);
 }
 
 ._memory-asset-check-group-label {
