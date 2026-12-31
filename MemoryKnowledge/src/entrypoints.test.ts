@@ -18,13 +18,17 @@ import tsdownConfig from "../tsdown.config.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const config = tsdownConfig as unknown as {
-  entry: string | string[];
+  entry: string | string[] | Record<string, string>;
   outDir?: string;
   format?: string;
   fixedExtension?: boolean;
 };
 
-const entries = Array.isArray(config.entry) ? config.entry : [config.entry];
+const entries = Array.isArray(config.entry)
+  ? config.entry
+  : typeof config.entry === "string"
+    ? [config.entry]
+    : Object.values(config.entry);
 const outDir = (config.outDir ?? "./dist").replace(/^\.\//, "").replace(/\/+$/, "");
 
 function commonDir(dirs: string[]): string {
